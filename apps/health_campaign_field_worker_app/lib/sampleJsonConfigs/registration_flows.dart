@@ -574,15 +574,10 @@ final dynamic sampleFlows = {
                         "children": [
                           {
                             "type": "template",
-                            "visible": "{{fn:hasBeneficiaryId(item.individual.0.identifiers.0)}}==true",
-                            "label": "{{ item.individual.0.identifiers.0.identifierId }}",
-                            "format": "tag",
-                            "fieldName": "isHead"
-                          },
-                          {
-                            "type": "template",
-                            "visible": "{{fn:hasBeneficiaryId(item.individual.0.identifiers.0)}}==false",
-                            "label": "NO_BENEFICIARY_ID",
+                            // The token when the individual has one, otherwise
+                            // the default id. Picked by type: a DEFAULT
+                            // identifier can sit first after a sync.
+                            "label": "{{fn:getBeneficiaryId(item.individual.0.identifiers)}}",
                             "format": "tag",
                             "fieldName": "isHead"
                           }
@@ -2140,8 +2135,7 @@ final dynamic sampleFlows = {
                     "format": "expanded",
                     "child": {
                       "type": "template",
-                      "visible": "{{fn:hasBeneficiaryId(item.headIndividual.0.identifiers.0)}}==true",
-                      "value": "{{ item.headIndividual.0.identifiers.0.identifierId }}",
+                      "value": "{{fn:getBeneficiaryId(item.headIndividual.0.identifiers)}}",
                       "format": "textTemplate",
                       "fieldName": "beneficiaryId",
                       "maxLines": 2,
