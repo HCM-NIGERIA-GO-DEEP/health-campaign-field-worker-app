@@ -2609,13 +2609,18 @@ class _HomePageState extends LocalizedState<HomePage> {
           customIconSize: spacer8,
           label: i18.home.mySurveyForm,
           onPressed: () async {
-            // if (isTriggerLocalisation) {
-            final moduleName =
-                'hcm-checklist-${context.selectedProject.referenceID}';
-            await triggerLocalization(module: moduleName);
-            isTriggerLocalisation = false;
-            // }
-            context.router.push(SurveyFormWrapperRoute());
+            // The checklist details page shows the current boundary and saves
+            // it with the answers, so it is picked first, as on other tiles.
+            context.router.push(CurrentBoundaryRoute(
+              onBoundarySelected: (ctx) async {
+                final moduleName =
+                    'hcm-checklist-${context.selectedProject.referenceID}';
+                await triggerLocalization(module: moduleName);
+                isTriggerLocalisation = false;
+                if (!ctx.mounted) return;
+                ctx.router.push(SurveyFormWrapperRoute());
+              },
+            ));
           },
         ),
       ),
