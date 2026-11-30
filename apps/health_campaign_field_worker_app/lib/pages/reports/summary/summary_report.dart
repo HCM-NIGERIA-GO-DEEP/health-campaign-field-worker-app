@@ -157,7 +157,7 @@ class _SummaryReportPageState extends LocalizedState<SummaryReportPage> {
         householdClientRefByIndividualClientRef: householdRefByIndividualRef,
       );
       final tasksByProjectBeneficiaryClientRef =
-          groupTasksByProjectBeneficiaryClientRef(tasks);
+          await tasksForClosedHouseholdCheck(taskRepo, projectBeneficiaries);
 
       // Fetch stock records (received + sent for facility)
       final receivedStocks = await stockRepo

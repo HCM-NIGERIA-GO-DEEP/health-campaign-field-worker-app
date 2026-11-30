@@ -215,10 +215,8 @@ class BeneficiaryProgressBarState extends State<BeneficiaryProgressBar> {
                 householdRefByIndividualRef,
           );
           final tasksByProjectBeneficiaryClientRefForToday =
-              groupTasksByProjectBeneficiaryClientRef(
-                  await taskRepository.search(TaskSearchModel(
-            projectId: projectId,
-          )));
+              await tasksForClosedHouseholdCheck(
+                  taskRepository, todaysProjectBeneficiaries);
 
           var closedHouseholdsAlreadyInServerCount = 0;
           final openHouseholdsToday = localHouseholdsToday.where((hh) {

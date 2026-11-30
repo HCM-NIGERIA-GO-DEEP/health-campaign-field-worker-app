@@ -487,6 +487,25 @@ Map<String, List<TaskModel>> groupTasksByProjectBeneficiaryClientRef(
   return result;
 }
 
+/// The tasks of [projectBeneficiaries], grouped for [isHouseholdStillClosed].
+///
+/// Looked up by beneficiary and never by project: a Registrar's
+/// CLOSED_HOUSEHOLD task is saved under the distribution point project
+/// (`__context:beneficiaryProjectId`), not the selected one, so a
+/// project-filtered search would miss it and count the closed household as a
+/// real registration.
+Future<Map<String, List<TaskModel>>> tasksForClosedHouseholdCheck(
+  LocalRepository<TaskModel, TaskSearchModel> taskRepository,
+  Iterable<ProjectBeneficiaryModel> projectBeneficiaries,
+) async {
+  final pbRefs =
+      projectBeneficiaries.map((pb) => pb.clientReferenceId).toSet().toList();
+  if (pbRefs.isEmpty) return {};
+  return groupTasksByProjectBeneficiaryClientRef(await taskRepository.search(
+    TaskSearchModel(projectBeneficiaryClientReferenceId: pbRefs),
+  ));
+}
+
 /// A household that declined caregiver consent is still a placeholder, even
 /// if its linked task status is missing or has already changed locally.
 bool isHouseholdConsentDeclined(HouseholdModel household) {

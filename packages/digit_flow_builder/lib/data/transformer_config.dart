@@ -1539,7 +1539,7 @@ final jsonConfig = {
       "TaskModel": {
         "mappings": {
           "id": "taskDetails.id",
-          "projectId": "__context:projectId",
+          "projectId": "__context:beneficiaryProjectId",
           "projectBeneficiaryId": "taskDetails.projectBeneficiaryId",
           "projectBeneficiaryClientReferenceId":
               "__ref:ProjectBeneficiaryModel.clientReferenceId",
@@ -1780,7 +1780,7 @@ final jsonConfig = {
       "TaskModel": {
         "mappings": {
           "id": "taskDetails.id",
-          "projectId": "__context:projectId",
+          "projectId": "__context:beneficiaryProjectId",
           "projectBeneficiaryId": "taskDetails.projectBeneficiaryId",
           "projectBeneficiaryClientReferenceId":
               "__ref:ProjectBeneficiaryModel.clientReferenceId",

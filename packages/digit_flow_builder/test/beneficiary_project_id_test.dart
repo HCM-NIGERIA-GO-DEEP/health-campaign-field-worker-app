@@ -292,15 +292,31 @@ void main() {
     },
   }.entries) {
     testWidgets(
-        '${entry.key}: a REGISTRAR gets the DP project on the PB only, '
-        'its CLOSED_HOUSEHOLD task keeps the selected project', (tester) async {
+        '${entry.key}: a REGISTRAR gets the DP project on the PB and on its '
+        'CLOSED_HOUSEHOLD task', (tester) async {
+      // A Distributor downsyncs with the DP project: a task left on the
+      // health facility project never reaches them, and the closed household
+      // shows as "Not Visited" (Liberia UAT, 2026-11-30).
       setUpSingleton(roles: ['REGISTRAR']);
       final entities = await run(tester, entry.key, formData: entry.value);
 
       expect(entities.whereType<ProjectBeneficiaryModel>().single.projectId,
           dpAProjectId);
       final task = entities.whereType<TaskModel>().single;
-      expect(task.projectId, selectedProjectId);
+      expect(task.status, 'CLOSED_HOUSEHOLD');
+      expect(task.projectId, dpAProjectId);
+      expectOthersKeepSelectedProject(
+          entities.where((e) => e is! TaskModel).toList());
+    });
+
+    testWidgets(
+        '${entry.key}: without the REGISTRAR role the task keeps the selected '
+        'project', (tester) async {
+      setUpSingleton(roles: ['DISTRIBUTOR']);
+      final entities = await run(tester, entry.key, formData: entry.value);
+
+      expect(entities.whereType<TaskModel>().single.projectId,
+          selectedProjectId);
       expectOthersKeepSelectedProject(entities);
     });
   }
