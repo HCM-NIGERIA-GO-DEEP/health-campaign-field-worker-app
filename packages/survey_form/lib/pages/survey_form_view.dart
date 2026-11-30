@@ -21,6 +21,7 @@ import 'package:survey_form/utils/extensions/context_utility.dart';
 import '../router/survey_form_router.gm.dart';
 import '../utils/constants.dart';
 import '../utils/i18_key_constants.dart' as i18;
+import '../utils/location_wait.dart';
 import '../widgets/back_navigation_help_header.dart';
 import '../widgets/localized.dart';
 
@@ -63,6 +64,7 @@ class SurveyFormViewPageState extends LocalizedState<SurveyFormViewPage> {
   List<AttributesModel>? initialAttributes;
   ServiceDefinitionModel? selectedServiceDefinition;
   bool isControllersInitialized = false;
+  bool _waitingForLocation = false;
   List<int> visibleSurveyFormIndexes = [];
   GlobalKey<FormState> surveyFormKey = GlobalKey<FormState>();
 
@@ -436,14 +438,20 @@ class SurveyFormViewPageState extends LocalizedState<SurveyFormViewPage> {
                           }
                         }
 
-                        // Request location from LocationBloc
-                        context
-                            .read<LocationBloc>()
-                            .add(const LocationEvent.load());
-
-                        // Wait for the location to be obtained
-                        final locationState =
-                            context.read<LocationBloc>().state;
+                        // Wait for a position (bounded): the state read
+                        // right after add() is the one from before the load,
+                        // which saved lat/lng as null.
+                        if (_waitingForLocation) return;
+                        _waitingForLocation = true;
+                        final LocationState locationState;
+                        try {
+                          locationState = await waitForSurveyLocation(
+                            context.read<LocationBloc>(),
+                          );
+                        } finally {
+                          _waitingForLocation = false;
+                        }
+                        if (!context.mounted) return;
                         double? latitude = locationState.latitude;
                         double? longitude = locationState.longitude;
 
