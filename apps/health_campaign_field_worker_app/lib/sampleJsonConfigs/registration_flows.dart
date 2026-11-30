@@ -779,6 +779,20 @@ final dynamic sampleFlows = {
               "onAction": [
                 {
                   "condition": {
+                    "expression": "'{{contextData.0.household.HouseholdModel.additionalFields.fields.childrenCount}}' == '' || '{{contextData.0.household.HouseholdModel.additionalFields.fields.childrenCount}}' == 'null'"
+                  },
+                  "actions": [
+                    {
+                      "actionType": "SHOW_TOAST",
+                      "properties": {
+                        "message": "REGISTRATION_SEARCH_BENEFICIARY_CHILDREN_COUNT_MISSING",
+                        "type": "error"
+                      }
+                    }
+                  ]
+                },
+                {
+                  "condition": {
                     "expression": "{{fn:length(contextData.0.members)}} > {{contextData.0.household.HouseholdModel.additionalFields.fields.childrenCount}}"
                   },
                   "actions": [
@@ -855,6 +869,20 @@ final dynamic sampleFlows = {
                           "properties": {
                             "parentScreenKey": "householdOverview"
                           }
+                        },
+                        {
+                          "condition": {
+                            "expression": "'{{contextData.0.household.HouseholdModel.additionalFields.fields.childrenCount}}' == '' || '{{contextData.0.household.HouseholdModel.additionalFields.fields.childrenCount}}' == 'null'"
+                          },
+                          "actions": [
+                            {
+                              "actionType": "SHOW_TOAST",
+                              "properties": {
+                                "message": "REGISTRATION_SEARCH_BENEFICIARY_CHILDREN_COUNT_MISSING",
+                                "type": "error"
+                              }
+                            }
+                          ]
                         },
                         {
                           "condition": {
