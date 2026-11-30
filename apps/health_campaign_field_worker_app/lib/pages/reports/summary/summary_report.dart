@@ -11,6 +11,7 @@ import '../../../data/services/server_summary_report_service.dart';
 import '../../../models/entities/roles_type.dart';
 import '../../../router/app_router.dart';
 import '../../../utils/i18_key_constants.dart' as i18;
+import '../../../utils/own_facilities.dart';
 import '../../../utils/stock_calculation_utils.dart';
 import '../../../utils/utils.dart';
 import '../../../widgets/custom_table/custom_data_table.dart';
@@ -83,15 +84,12 @@ class _SummaryReportPageState extends LocalizedState<SummaryReportPage> {
       final projectFacilities = await projectFacilityRepo
           .search(ProjectFacilitySearchModel(projectId: [projectId]));
 
-      final currentFacilities = projectFacilities.where((pf) {
-        final facilityLevel = pf.additionalFields?.fields
-            .where((f) => f.key == 'facilityLevel')
-            .firstOrNull
-            ?.value;
-        return facilityLevel == null || facilityLevel == 'current';
-      }).toList();
+      // The user's own facilities: the 'current' tag, narrowed by the
+      // USER_FACILITY_MAPPING master on a project shared by several warehouses.
+      await context.loadMappedFacilityUsages();
+      final ownFacilityIds = context.ownFacilityIds(projectFacilities);
 
-      final facilityIds = currentFacilities.map((pf) => pf.facilityId).toList();
+      final facilityIds = ownFacilityIds.toList();
       final facilities =
           await facilityRepo.search(FacilitySearchModel(id: facilityIds));
 

@@ -19,6 +19,7 @@ import '../../utils/stock_calculation_utils.dart';
 import '../../models/downsync/downsync.dart';
 import '../../models/entities/roles_type.dart';
 import '../../utils/background_service.dart';
+import '../../utils/own_facilities.dart';
 import '../../utils/stock_downsync_cursor.dart';
 import '../../utils/utils.dart';
 
@@ -83,21 +84,17 @@ class StockDownSyncBloc extends Bloc<StockDownSyncEvent, StockDownSyncState> {
       ProjectFacilitySearchModel(projectId: [project.id]),
     );
 
-    // Filter to only include facilities where facilityLevel is 'current'
-    final currentFacilities = projectFacilities.where((pf) {
-      final facilityLevel = pf.additionalFields?.fields
-          .where((f) => f.key == 'facilityLevel')
-          .firstOrNull
-          ?.value;
-      return facilityLevel == null || facilityLevel == 'current';
-    }).toList();
+    // The user's own facilities: the 'current' tag, narrowed by the
+    // USER_FACILITY_MAPPING master on a project shared by several warehouses.
+    await context.loadMappedFacilityUsages();
+    final ownFacilityIds = context.ownFacilityIds(projectFacilities);
 
     List<String> receiverIds = [];
 
     if (userRoles.contains(RolesType.healthFacilitySupervisor.toValue())) {
-      receiverIds = currentFacilities.map((e) => e.facilityId).toList();
+      receiverIds = ownFacilityIds.toList();
     } else if (userRoles.contains(RolesType.warehouseManager.toValue())) {
-      receiverIds = currentFacilities.map((e) => e.facilityId).toList();
+      receiverIds = ownFacilityIds.toList();
     } else if (userRoles.contains(RolesType.communityDistributor.toValue()) ||
         userRoles.contains(RolesType.distributor.toValue())) {
       receiverIds = [userObject.uuid];
@@ -373,20 +370,16 @@ class StockDownSyncBloc extends Bloc<StockDownSyncEvent, StockDownSyncState> {
         ProjectResourceSearchModel(projectId: [projectId]),
       );
 
-      final currentFacilities = projectFacilities.where((pf) {
-        final facilityLevel = pf.additionalFields?.fields
-            .where((f) => f.key == 'facilityLevel')
-            .firstOrNull
-            ?.value;
-        return facilityLevel == null || facilityLevel == 'current';
-      }).toList();
+      // The user's own facilities: the 'current' tag, narrowed by the
+      // USER_FACILITY_MAPPING master on a project shared by several warehouses.
+      await context.loadMappedFacilityUsages();
+      final ownFacilityIds = context.ownFacilityIds(projectFacilities);
 
       List<String> facilityIds;
       if (isDistributor) {
         facilityIds = [userObject?.uuid ?? ''];
       } else {
-        facilityIds = currentFacilities
-            .map((e) => e.facilityId)
+        facilityIds = ownFacilityIds
             .whereType<String>()
             .toSet()
             .toList();
@@ -461,18 +454,14 @@ class StockDownSyncBloc extends Bloc<StockDownSyncEvent, StockDownSyncState> {
         ProjectFacilitySearchModel(projectId: [projectId]),
       );
 
-      final currentFacilities = projectFacilities.where((pf) {
-        final facilityLevel = pf.additionalFields?.fields
-            .where((f) => f.key == 'facilityLevel')
-            .firstOrNull
-            ?.value;
-        return facilityLevel == null || facilityLevel == 'current';
-      }).toList();
+      // The user's own facilities: the 'current' tag, narrowed by the
+      // USER_FACILITY_MAPPING master on a project shared by several warehouses.
+      await context.loadMappedFacilityUsages();
+      final ownFacilityIds = context.ownFacilityIds(projectFacilities);
 
       final facilityIds = isDistributor
           ? {userObject?.uuid ?? ''}
-          : currentFacilities
-              .map((e) => e.facilityId)
+          : ownFacilityIds
               .whereType<String>()
               .toSet();
 

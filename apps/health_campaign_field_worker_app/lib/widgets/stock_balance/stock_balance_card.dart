@@ -17,6 +17,7 @@ import '../../data/services/server_summary_report_service.dart';
 import '../../models/entities/roles_type.dart';
 import '../../utils/function_registries.dart';
 import '../../utils/i18_key_constants.dart' as i18;
+import '../../utils/own_facilities.dart';
 import '../../utils/stock_calculation_utils.dart';
 import '../../utils/utils.dart';
 import '../localized.dart';
@@ -93,18 +94,16 @@ class _StockBalanceCardState extends LocalizedState<StockBalanceCard> {
         ProjectFacilitySearchModel(projectId: [context.projectId]),
       );
 
-      // Filter to only show current level facilities
-      final currentFacilities = projectFacilities.where((pf) {
-        final facilityLevel = pf.additionalFields?.fields
-            .where((f) => f.key == 'facilityLevel')
-            .firstOrNull
-            ?.value;
-        // return facilityLevel == null || facilityLevel == 'current';
-        return facilityLevel == 'current';
-      }).toList();
+      // Only the user's own facilities: tagged 'current', narrowed by the
+      // USER_FACILITY_MAPPING master on a project shared by several
+      // warehouses.
+      await context.loadMappedFacilityUsages();
+      final facilityIds = context.ownFacilityIds(
+        projectFacilities,
+        nullLevelIsOwn: false,
+      );
 
       // Get facility details for names
-      final facilityIds = currentFacilities.map((pf) => pf.facilityId).toList();
       final facilityRepo =
           context.read<LocalRepository<FacilityModel, FacilitySearchModel>>();
       final facilities = await facilityRepo.search(

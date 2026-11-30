@@ -1,4 +1,3 @@
-import 'package:collection/collection.dart';
 import 'package:digit_data_model/data_model.dart';
 import 'package:digit_data_model/models/entities/user_action.dart';
 import 'package:digit_flow_builder/action_handler/action_config.dart';
@@ -10,6 +9,7 @@ import 'package:transit_post/data/repositories/local/user_action.dart';
 
 import '../models/entities/roles_type.dart';
 import '../utils/function_registries.dart';
+import '../utils/own_facilities.dart';
 import '../utils/stock_calculation_utils.dart';
 import '../utils/utils.dart';
 
@@ -102,22 +102,18 @@ class StockBalanceExecutor extends ActionExecutor {
       ProjectFacilitySearchModel(projectId: [projectId]),
     );
 
-    // Filter to only include facilities where facilityLevel is 'current'
-    final currentFacilities = projectFacilities.where((pf) {
-      final facilityLevel = pf.additionalFields?.fields
-          .where((f) => f.key == 'facilityLevel')
-          .firstOrNull
-          ?.value;
-      return facilityLevel == null || facilityLevel == 'current';
-    }).toList();
+    // The user's own facilities: the 'current' tag, narrowed by the
+    // USER_FACILITY_MAPPING master on a project shared by several warehouses.
+    await context.loadMappedFacilityUsages();
+    final ownFacilityIds = context.ownFacilityIds(projectFacilities);
 
     String? facilityId;
 
     if (isDistributor) {
       facilityId = _getLoggedInUserUuid(context);
     } else {
-      if (currentFacilities.isNotEmpty) {
-        facilityId = currentFacilities.first.facilityId;
+      if (ownFacilityIds.isNotEmpty) {
+        facilityId = ownFacilityIds.first;
       } else {
         facilityId = stockEntities.first.facilityId;
       }
@@ -265,16 +261,13 @@ class StockBalanceExecutor extends ActionExecutor {
         ProjectFacilitySearchModel(projectId: [projectId]),
       );
 
-      final currentFacilities = projectFacilities.where((pf) {
-        final facilityLevel = pf.additionalFields?.fields
-            .where((f) => f.key == 'facilityLevel')
-            .firstOrNull
-            ?.value;
-        return facilityLevel == null || facilityLevel == 'current';
-      }).toList();
+      // The user's own facilities: the 'current' tag, narrowed by the
+      // USER_FACILITY_MAPPING master on a project shared by several warehouses.
+      await context.loadMappedFacilityUsages();
+      final ownFacilityIds = context.ownFacilityIds(projectFacilities);
 
-      if (currentFacilities.isNotEmpty) {
-        facilityId = currentFacilities.first.facilityId;
+      if (ownFacilityIds.isNotEmpty) {
+        facilityId = ownFacilityIds.first;
       }
     }
 

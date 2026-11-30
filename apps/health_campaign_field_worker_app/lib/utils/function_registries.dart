@@ -13,6 +13,7 @@ import 'package:flutter/material.dart';
 import '../models/entities/roles_type.dart';
 import 'registered_child_count.dart';
 import 'task_household_details.dart';
+import 'own_facilities.dart';
 import 'utils.dart';
 
 class FunctionRegistries {
@@ -1046,6 +1047,10 @@ class FunctionRegistries {
         return context.loggedInUserUuid;
       }
       try {
+        // The regional warehouse manager shares the national project: their
+        // facility comes from the USER_FACILITY_MAPPING master.
+        final mine = context.userFacilityScope().mine;
+        if (mine.isNotEmpty) return mine.first;
         List<Map<String, dynamic>>? projectFacilities;
         projectFacilities = stateData.modelMap['ProjectFacilityModel'];
         if (projectFacilities == null || projectFacilities.isEmpty) {
@@ -1170,6 +1175,14 @@ class FunctionRegistries {
 
     FunctionRegistry.register('getCurrentFacilities', (args, stateData) {
       try {
+        // The regional warehouse manager shares the national project: their
+        // facility comes from the USER_FACILITY_MAPPING master.
+        final mine = context.userFacilityScope().mine;
+        if (mine.isNotEmpty) {
+          return [
+            for (final id in mine) <String, dynamic>{'facilityId': id},
+          ];
+        }
         List<dynamic>? projectFacilities;
 
         if (args.isNotEmpty && args.first != null) {

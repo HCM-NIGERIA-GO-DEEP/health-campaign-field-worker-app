@@ -8,10 +8,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:reactive_forms/reactive_forms.dart';
 
+import '../../blocs/app_initialization/app_initialization.dart';
 import '../../models/entities/roles_type.dart';
 import '../../sampleJsonConfigs/manage_stock.dart';
 import '../../utils/extensions/extensions.dart';
+import '../../utils/own_facilities.dart';
 import '../../utils/parent_facility_resolver.dart';
+import '../../utils/warehouse_mapping.dart';
 import '../localized.dart';
 
 class FacilityCard extends LocalizedStatefulWidget {
@@ -261,6 +264,42 @@ class _FacilityCardContent extends StatelessWidget {
     return isUuid ? facilityId : localizations.translate('FAC_$facilityId');
   }
 
+  /// Options from the WAREHOUSE_MAPPING master (see [warehouseOptions]), or
+  /// null when it has no entry for this user. Never throws: a missing bloc or
+  /// odd data must leave the dropdown as it was.
+  List<String>? _mappedFacilityIds(
+    BuildContext context, {
+    required bool Function(String level) offersLevel,
+    required List<String> mappedUserFacilityIds,
+    required List<String> ownFacilityIds,
+  }) {
+    try {
+      final entries = context.read<AppInitializationBloc>().state.maybeWhen(
+            initialized: (appConfiguration, _, __) =>
+                appConfiguration.warehouseMapping,
+            orElse: () => null,
+          );
+      if (entries == null || entries.isEmpty) return null;
+
+      final mapping = <String, List<String>>{};
+      for (final entry in entries) {
+        final id = entry.facilityId;
+        if (id == null || id.isEmpty) continue;
+        (mapping[id] ??= []).addAll(entry.children ?? const []);
+      }
+
+      return warehouseOptions(
+        mapping: mapping,
+        offersLevel: offersLevel,
+        mappedUserFacilityIds: mappedUserFacilityIds,
+        ownFacilityIds: ownFacilityIds,
+      )?.where((id) => !hiddenFacilityIds.contains(id)).toList();
+    } catch (e) {
+      debugPrint('warehouse mapping lookup failed: $e');
+      return null;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final navigationParams =
@@ -346,15 +385,14 @@ class _FacilityCardContent extends StatelessWidget {
     final upwardLevel =
         (isDistributor && !isWareHouseMgr) ? 'current' : 'parent';
 
-    // Filter facilities
-    final filteredFacilities = projectFacilities.where((e) {
-      final model = e as ProjectFacilityModel;
-      if (hiddenFacilityIds.contains(model.facilityId)) return false;
-      final facilityLevel = model.additionalFields?.fields
-          .where((f) => f.key == 'facilityLevel')
-          .firstOrNull
-          ?.value;
+    // On a project shared by several warehouses (the regional warehouse is
+    // on the national project) the 'current' tag covers every one of them.
+    // The USER_FACILITY_MAPPING master says which one the logged-in user
+    // works at. Without an entry the scope leaves every tag as it is.
+    final userFacilityScope = context.userFacilityScope();
 
+    // Whether this field lists facilities of [facilityLevel].
+    bool offersLevel(String? facilityLevel) {
       if (facilityLevel == null) return true;
 
       if (isLessExcessFlow) {
@@ -403,12 +441,51 @@ class _FacilityCardContent extends StatelessWidget {
       }
 
       return true;
+    }
+
+    // Filter facilities
+    final filteredFacilities = projectFacilities.where((e) {
+      final model = e as ProjectFacilityModel;
+      if (hiddenFacilityIds.contains(model.facilityId)) return false;
+      final level = taggedFacilityLevel(model);
+      // The national warehouse, for the regional manager.
+      if (userFacilityScope.hides(model.facilityId, level)) return false;
+      return offersLevel(
+        userFacilityScope.mine.contains(model.facilityId) ? 'current' : level,
+      );
     }).toList();
+
+    final listedFacilityIds = filteredFacilities
+        .map((e) => (e as ProjectFacilityModel).facilityId)
+        .toList();
+    // A facility the master gives to the user is theirs even when the
+    // project has no row for it.
+    if (offersLevel('current')) {
+      for (final id in userFacilityScope.mine) {
+        if (!listedFacilityIds.contains(id) &&
+            !hiddenFacilityIds.contains(id)) {
+          listedFacilityIds.add(id);
+        }
+      }
+    }
+
+    // The regional warehouse and its districts are not a boundary level, so
+    // their options come from the WAREHOUSE_MAPPING master. Null for everyone
+    // else, who keep the list filtered above.
+    final mappedIds = _mappedFacilityIds(
+      context,
+      offersLevel: offersLevel,
+      mappedUserFacilityIds: userFacilityScope.mine,
+      ownFacilityIds: userFacilityScope.ownIds(
+        facilityLevelRows(projectFacilities.whereType<ProjectFacilityModel>()),
+      ),
+    );
+    final facilityIds = mappedIds ?? listedFacilityIds;
 
     // Check if there are child facilities (for warehouse managers at lowest level)
     final hasNoChildFacilities = isToField &&
         (transactionType == 'DISPATCHED' || transactionType == 'ISSUED') &&
-        filteredFacilities.isEmpty;
+        facilityIds.isEmpty;
 
     // Build facility dropdown items
     var facilities = <DropdownItem>[];
@@ -447,9 +524,7 @@ class _FacilityCardContent extends StatelessWidget {
       ));
     }
 
-    facilities.addAll(filteredFacilities.map((e) {
-      final model = e as ProjectFacilityModel;
-      final facilityId = model.facilityId;
+    facilities.addAll(facilityIds.map((facilityId) {
       final isUuid = facilityId.contains('-') && !facilityId.startsWith('F-');
       return DropdownItem(
         code: facilityId,

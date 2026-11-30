@@ -48,6 +48,7 @@ import '../../utils/download_image.dart';
 import '../../utils/environment_config.dart';
 import '../../sampleJsonConfigs/manage_stock.dart';
 import '../../utils/least_level_boundary_singleton.dart';
+import '../../utils/own_facilities.dart';
 import '../../utils/parent_facility_resolver.dart';
 import '../../utils/runtime_hierarchy.dart';
 import '../../utils/stock_calculation_utils.dart';
@@ -666,16 +667,13 @@ class ProjectBloc extends Bloc<ProjectEvent, ProjectState> {
         .bulkCreate([...projectFacilities, ...usageParents]);
 
     // Register notification token with current level facility IDs
-    final currentFacilityIds = projectFacilities
-        .where((pf) {
-          final facilityLevel = pf.additionalFields?.fields
-              .where((f) => f.key == 'facilityLevel')
-              .firstOrNull
-              ?.value;
-          return facilityLevel == 'current';
-        })
-        .map((pf) => pf.facilityId)
-        .toList();
+    // Narrowed by the USER_FACILITY_MAPPING master on a project shared by
+    // several warehouses.
+    await context.loadMappedFacilityUsages();
+    final currentFacilityIds = context.ownFacilityIds(
+      projectFacilities,
+      nullLevelIsOwn: false,
+    );
 
     if (currentFacilityIds.isNotEmpty) {
       final serviceRegistry = await isar.serviceRegistrys.where().findAll();
@@ -1464,14 +1462,10 @@ class ProjectBloc extends Bloc<ProjectEvent, ProjectState> {
         ProjectFacilitySearchModel(projectId: [project.id]),
       );
 
-      // Filter to only include facilities where facilityLevel is 'current'
-      final currentFacilities = projectFacilities.where((pf) {
-        final facilityLevel = pf.additionalFields?.fields
-            .where((f) => f.key == 'facilityLevel')
-            .firstOrNull
-            ?.value;
-        return facilityLevel == null || facilityLevel == 'current';
-      }).toList();
+      // The user's own facilities: the 'current' tag, narrowed by the
+      // USER_FACILITY_MAPPING master on a project shared by several warehouses.
+      await context.loadMappedFacilityUsages();
+      final ownFacilityIds = context.ownFacilityIds(projectFacilities);
 
       final projectResources = await projectResourceLocalRepository.search(
         ProjectResourceSearchModel(projectId: [project.id]),
@@ -1484,9 +1478,9 @@ class ProjectBloc extends Bloc<ProjectEvent, ProjectState> {
 
       List<String> receiverIds = [];
       if (userRoles.contains(RolesType.healthFacilitySupervisor.toValue())) {
-        receiverIds = currentFacilities.map((e) => e.facilityId).toList();
+        receiverIds = ownFacilityIds.toList();
       } else if (userRoles.contains(RolesType.warehouseManager.toValue())) {
-        receiverIds = currentFacilities.map((e) => e.facilityId).toList();
+        receiverIds = ownFacilityIds.toList();
       } else if (userRoles.contains(RolesType.communityDistributor.toValue()) ||
           userRoles.contains(RolesType.distributor.toValue())) {
         receiverIds = [userObject.uuid];
@@ -1616,20 +1610,16 @@ class ProjectBloc extends Bloc<ProjectEvent, ProjectState> {
         ProjectResourceSearchModel(projectId: [project.id]),
       );
 
-      final currentFacilities = projectFacilities.where((pf) {
-        final facilityLevel = pf.additionalFields?.fields
-            .where((f) => f.key == 'facilityLevel')
-            .firstOrNull
-            ?.value;
-        return facilityLevel == null || facilityLevel == 'current';
-      }).toList();
+      // The user's own facilities: the 'current' tag, narrowed by the
+      // USER_FACILITY_MAPPING master on a project shared by several warehouses.
+      await context.loadMappedFacilityUsages();
+      final ownFacilityIds = context.ownFacilityIds(projectFacilities);
 
       List<String> facilityIds;
       if (isDistributor) {
         facilityIds = [userObject?.uuid ?? ''];
       } else {
-        facilityIds = currentFacilities
-            .map((e) => e.facilityId)
+        facilityIds = ownFacilityIds
             .whereType<String>()
             .toSet()
             .toList();

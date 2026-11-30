@@ -14,6 +14,7 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:intl/intl.dart';
 
 import '../../../utils/i18_key_constants.dart' as i18;
+import '../../utils/own_facilities.dart';
 import '../../utils/stock_calculation_utils.dart';
 import '../../utils/utils.dart';
 import '../localized.dart';
@@ -596,19 +597,10 @@ class _StockReconciliationCardState
       if (projectFacilities == null || projectFacilities.isEmpty) return [];
 
       // Filter by facilityLevel == 'current' (same as custom_facility_widgets.dart)
-      final filteredProjectFacilities = projectFacilities.where((e) {
-        final model = e as ProjectFacilityModel;
-        final facilityLevel = model.additionalFields?.fields
-            .where((f) => f.key == 'facilityLevel')
-            .firstOrNull
-            ?.value;
-        return facilityLevel == null || facilityLevel == 'current';
-      }).toList();
-
-      // Get the filtered facility IDs
-      final facilityIds = filteredProjectFacilities
-          .cast<ProjectFacilityModel>()
-          .map((pf) => pf.facilityId)
+      // Narrowed by the USER_FACILITY_MAPPING master on a project shared by
+      // several warehouses.
+      final facilityIds = context
+          .ownFacilityIds(projectFacilities.cast<ProjectFacilityModel>())
           .toSet();
 
       // Return FacilityModel entries matching filtered IDs
