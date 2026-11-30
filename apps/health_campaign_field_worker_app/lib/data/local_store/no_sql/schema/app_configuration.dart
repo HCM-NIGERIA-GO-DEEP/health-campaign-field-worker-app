@@ -110,6 +110,25 @@ class AppConfiguration {
 
   @Name('FACILITY_BOUNDARY_RELATIONSHIP')
   List<FacilityBoundaryRelationshipConfig>? facilityBoundaryRelationship;
+
+  @Name('WAREHOUSE_MAPPING')
+  List<WarehouseMappingConfig>? warehouseMapping;
+
+  @Name('USER_FACILITY_MAPPING')
+  List<UserFacilityMappingConfig>? userFacilityMapping;
+}
+
+/// One facility and the usernames of the users who work at it.
+@embedded
+class UserFacilityMappingConfig {
+  String? facilityId;
+  List<String>? children;
+}
+
+@embedded
+class WarehouseMappingConfig {
+  String? facilityId;
+  List<String>? children;
 }
 
 @embedded

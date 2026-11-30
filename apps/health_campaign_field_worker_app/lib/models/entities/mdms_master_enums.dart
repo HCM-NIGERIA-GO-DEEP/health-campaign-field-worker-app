@@ -72,5 +72,9 @@ enum MasterEnums {
   @MappableValue("FACE_AUTH_CONFIG")
   faceAuthConfig,
   @MappableValue("FACILITY_BOUNDARY_RELATIONSHIP")
-  facilityBoundaryRelationShip
+  facilityBoundaryRelationShip,
+  @MappableValue("WAREHOUSE_MAPPING")
+  warehouseMapping,
+  @MappableValue("USER_FACILITY_MAPPING")
+  userFacilityMapping
 }
