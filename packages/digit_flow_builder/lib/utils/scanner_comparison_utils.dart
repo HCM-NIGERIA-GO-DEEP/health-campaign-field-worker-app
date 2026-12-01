@@ -1,5 +1,6 @@
 import 'package:digit_crud_bloc/digit_crud_bloc.dart';
 import 'package:digit_forms_engine/forms_engine.dart';
+import 'package:digit_scanner/utils/scanned_stock.dart';
 import 'package:flutter/foundation.dart';
 
 /// Utility class for scanner duplicate detection via DB queries.
@@ -15,6 +16,10 @@ class ScannerComparisonUtils {
   /// Handles multiEntityConfig suffix stripping: form control names like
   /// `scanResource_item_0` are matched against schema key `scanResource`.
   static ComparisonConfig? findComparisonConfig(
+          SchemaObject schema, String fieldName) =>
+      _findScannerProperty(schema, fieldName)?.comparisonConfig;
+
+  static PropertySchema? _findScannerProperty(
       SchemaObject schema, String fieldName) {
     // Strip _item_N suffix added by multiEntityConfig
     final baseFieldName = fieldName.replaceAll(RegExp(r'_item_\d+$'), '');
@@ -24,7 +29,58 @@ class ScannerComparisonUtils {
       for (final entry in properties.entries) {
         if ((entry.key == fieldName || entry.key == baseFieldName) &&
             entry.value.format == PropertySchemaFormat.scanner) {
-          return entry.value.comparisonConfig;
+          return entry.value;
+        }
+      }
+    }
+    return null;
+  }
+
+  /// The bale/piece rules of a scanner field (its `scanTypes` validation).
+  static List<ScanTypeRule> _scanTypeRules(
+      SchemaObject schema, String fieldName) {
+    for (final validation
+        in _findScannerProperty(schema, fieldName)?.validations ?? const []) {
+      if (validation.type == scanTypesValidationType) {
+        return scanTypeRulesFrom(validation.value);
+      }
+    }
+    return const [];
+  }
+
+  /// "(ai)id" of a bale/piece scan as the scanner hands it over
+  /// ("00:<sscc>" or "01:…|21:<serial>"), lower-cased: the value of the AI of
+  /// the first rule the code carries. Null when no rule's AI is present.
+  static String? scanTypeId(String scanned, List<ScanTypeRule> rules) {
+    final values = <String, String>{};
+    for (final pair in scanned.split('|')) {
+      final colon = pair.indexOf(':');
+      if (colon > 0) {
+        values[pair.substring(0, colon).trim()] =
+            pair.substring(colon + 1).trim();
+      }
+    }
+    for (final rule in rules) {
+      final id = values[rule.ai];
+      if (id != null && id.isNotEmpty) return '(${rule.ai})$id'.toLowerCase();
+    }
+    return null;
+  }
+
+  /// The same "(ai)id" for a saved scan: [key] is `<saveKey>[Manual]<n>`
+  /// (numbered_scans.dart) and [value] the readable code, "(00)…" or
+  /// "(01)…(21)…" — a manual net is saved as "(21)…" only, so the camera and
+  /// manual codes of one net match. Null for any other field.
+  static String? storedScanTypeId(
+      String key, Object? value, List<ScanTypeRule> rules) {
+    if (value == null) return null;
+    final baseKey = key.replaceFirst(RegExp(r'\d+$'), '');
+    for (final rule in rules) {
+      if (!rule.owns(baseKey)) continue;
+      for (final field
+          in RegExp(r'\((\d{2,4})\)([^(]*)').allMatches(value.toString())) {
+        if (field.group(1) == rule.ai) {
+          return '(${rule.ai})${field.group(2)!.trim()}'.toLowerCase();
         }
       }
     }
@@ -121,6 +177,19 @@ class ScannerComparisonUtils {
       ...formValues,
       ...navigationParams,
     };
+
+    // Bale/piece scanner (`extractFrom: "scanTypes"`): codes are saved one per
+    // numbered key, so they are compared by "(ai)id", which filters can use
+    // as {{navigation.scannedId}}.
+    final scanRules = config.extractFrom == scanTypesValidationType
+        ? _scanTypeRules(schema, fieldName)
+        : const <ScanTypeRule>[];
+    final scannedId =
+        scanRules.isEmpty ? null : scanTypeId(scannedValue, scanRules);
+    if (scanRules.isNotEmpty) {
+      if (scannedId == null) return false;
+      mergedNavParams['scannedId'] = scannedId;
+    }
 
     // Resolve currentEntityId for multi-entity forms (e.g., stock with
     // multiple product variants). The screen_builder's navigationParams
@@ -278,6 +347,16 @@ class ScannerComparisonUtils {
           }
         }
         if (!entityFiltersMatch) continue;
+
+        if (scanRules.isNotEmpty) {
+          for (final field in additionalFields.fields) {
+            if (storedScanTypeId(field.key, field.value, scanRules) ==
+                scannedId) {
+              return !isMustMatch;
+            }
+          }
+          continue;
+        }
 
         // Entity-level filters passed — now check for barcode match
         for (final field in additionalFields.fields) {

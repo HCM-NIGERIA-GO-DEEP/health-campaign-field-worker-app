@@ -4001,6 +4001,21 @@ final dynamic sampleInventoryFlows = {
               "format": "scanner",
               "hidden": false,
               "tooltip": "",
+              "comparisonConfig": {
+                "model": "stock",
+                "extractKey": "scannedStock",
+                "extractFrom": "scanTypes",
+                "filters": [
+                  {
+                    "key": "additionalFields",
+                    "value": "{{navigation.scannedId}}",
+                    "operation": "containsAny",
+                    "switchOn": "{{navigation.incomingStockEntryType}}",
+                    "cases": {"RETURNED": ""}
+                  }
+                ],
+                "errorMessage": "INVENTORY_SCAN_ALREADY_RECORDED"
+              },
               "helpText": "INVENTORY_SCAN_STOCK_HELPTEXT",
               "infoText": "",
               "readOnly": false,

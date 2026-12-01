@@ -4,7 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:health_campaign_field_worker_app/sampleJsonConfigs/manage_stock.dart';
 
 /// Sierra Leone ITN: on the stock Accept screen every receiver may scan the
-/// bales that arrived (a record only - nothing is checked), and the screen and
+/// bales that arrived (a code saved before is refused), and the screen and
 /// its Partially-accept popup show the quantity in bales (50 pieces = 1 bale),
 /// worked out automatically and greyed out. Quantities stay in pieces.
 void main() {
@@ -43,7 +43,7 @@ void main() {
           const ComputedValueConfig(sourceField: 'quantity', divideBy: 50));
     });
 
-    test('the stock scan is optional, unlimited and records only', () {
+    test('the stock scan is optional, unlimited, refuses saved codes', () {
       final scan = PropertySchema.fromJson(property('scannedStock'));
       expect(scan.format, PropertySchemaFormat.scanner);
       expect(
@@ -52,8 +52,9 @@ void main() {
       expect(scan.validations?.where((v) => v.type == 'scanLimit'), isEmpty,
           reason: 'no limit');
       expect(scan.dynamicScanLimit, isNull, reason: 'no limit');
-      expect(scan.comparisonConfig, isNull,
-          reason: 'record only: no duplicate or must-match check');
+      // SL CR 3: stock_receipt_scan_already_recorded_test.dart.
+      expect([scan.comparisonConfig?.extractFrom, scan.comparisonConfig?.mode],
+          ['scanTypes', 'duplicate']);
       expect(scan.visibilityCondition, isNull, reason: 'every receiver sees it');
     });
 
