@@ -6557,6 +6557,7 @@ final dynamic sampleFlows = {
   "disabled": false,
   "isSelected": true,
   "initialPage": "searchBeneficiary",
+  "dailyTarget": {"registrar": 35, "distributor": 35},
   "isActive": true,
   "auditDetails": {
     "createdBy": "b43b260c-f620-45d3-a43f-f53148f87f15",
