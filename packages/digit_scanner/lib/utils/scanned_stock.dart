@@ -1,4 +1,5 @@
 import 'package:gs1_barcode_parser/gs1_barcode_parser.dart';
+import '../models/scanner_validation.dart';
 
 import 'i18_key_constants.dart' as i18;
 
@@ -25,6 +26,7 @@ class ScanTypeRule {
     required this.ai,
     required this.saveKey,
     this.label,
+    this.quantity = 1,
   });
 
   /// Kind name, e.g. "bale".
@@ -39,6 +41,10 @@ class ScanTypeRule {
 
   /// Localization key shown for this kind.
   final String? label;
+
+  /// Pieces one code of this kind counts for (`"quantity"`, e.g. 50 for a
+  /// bale); 1 when not configured.
+  final int quantity;
 
   /// Whether a stored saveKey is this rule's, scanned or typed by hand.
   bool owns(String key) =>
@@ -69,11 +75,13 @@ List<ScanTypeRule> scanTypeRulesFrom(Object? value) {
     if (type is! String || ai is! String || saveKey is! String) continue;
     if (type.isEmpty || ai.isEmpty || saveKey.isEmpty) continue;
     final label = item['label'];
+    final quantity = num.tryParse(item['quantity']?.toString() ?? '')?.toInt();
     rules.add(ScanTypeRule(
       type: type,
       ai: ai,
       saveKey: saveKey,
       label: label is String ? label : null,
+      quantity: quantity != null && quantity > 0 ? quantity : 1,
     ));
   }
   return rules;
@@ -384,3 +392,43 @@ Map<String, int> scannedStockCounts(String? value, List<ScanTypeRule> rules) {
       rule.type: entries.where((e) => rule.owns(e.saveKey)).length,
   };
 }
+
+/// Turns on the "scanned quantity must not exceed the expected quantity"
+/// check on a typed scanner:
+/// `{"type": "maxScannedQuantity", "value": "quantity", "message": "..."}`.
+/// The value names the form field holding the expected pieces (the forms
+/// engine swaps in its value, see [resolveMaxScannedQuantity]) or is a number.
+/// Remove the entry to turn the check off.
+const maxScannedQuantityValidationType = 'maxScannedQuantity';
+
+/// Whether adding [code] to [existing] takes the scanned pieces (each code
+/// counts its rule's [ScanTypeRule.quantity]) over [max]. No [max], no limit.
+bool exceedsScannedQuantity(
+  List<GS1Barcode> existing,
+  GS1Barcode code,
+  List<ScanTypeRule> rules,
+  int? max,
+) {
+  if (max == null) return false;
+  final total = [...existing, code]
+      .fold<int>(0, (sum, c) => sum + (classifyScan(c, rules)?.quantity ?? 0));
+  return total > max;
+}
+
+/// [validations] with a `maxScannedQuantity` value that names a field
+/// replaced by [readField]'s value for it; everything else unchanged.
+List<ScannerValidation>? resolveMaxScannedQuantity(
+  List<ScannerValidation>? validations,
+  Object? Function(String field) readField,
+) =>
+    validations
+        ?.map((v) => v.type == maxScannedQuantityValidationType &&
+                v.value is String &&
+                int.tryParse((v.value as String).trim()) == null
+            ? ScannerValidation(
+                type: v.type,
+                value: readField(v.value as String),
+                message: v.message,
+              )
+            : v)
+        .toList();

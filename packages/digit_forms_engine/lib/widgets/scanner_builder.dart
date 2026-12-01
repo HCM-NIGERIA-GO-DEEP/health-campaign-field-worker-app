@@ -258,7 +258,10 @@ class JsonSchemaScannerBuilder extends JsonSchemaBuilder<String> {
             }
             context.router.push(DigitScannerRoute(
               quantity: typedScanNoLimit,
-              validations: _toScannerValidations(),
+              validations: resolveMaxScannedQuantity(
+                _toScannerValidations(),
+                (field) => form.contains(field) ? form.control(field).value : null,
+              ),
               isGS1code: true,
               isEditEnabled: true,
               initialBarcodeData: formValue,

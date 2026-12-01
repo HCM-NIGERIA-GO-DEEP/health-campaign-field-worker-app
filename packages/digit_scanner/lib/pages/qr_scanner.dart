@@ -134,6 +134,22 @@ class DigitScannerPage extends LocalizedStatefulWidget {
       .firstOrNull
       ?.message;
 
+  ScannerValidation? get _maxScannedQuantityRule => validations
+      ?.where((v) => v.type == maxScannedQuantityValidationType)
+      .firstOrNull;
+
+  /// Expected pieces a typed scanner may not go over; null = no check.
+  int? get maxScannedQuantity => num.tryParse(
+          _maxScannedQuantityRule?.value?.toString().trim() ?? '')
+      ?.toInt();
+
+  String? get maxScannedQuantityMessage => _maxScannedQuantityRule?.message;
+
+  /// Whether scanning [code] after [existing] goes over [maxScannedQuantity].
+  bool goesOverScannedQuantity(List<GS1Barcode> existing, GS1Barcode code) =>
+      isTypedScan &&
+      exceedsScannedQuantity(existing, code, scanTypeRules, maxScannedQuantity);
+
   @override
   State<DigitScannerPage> createState() => DigitScannerPageState();
 }
@@ -504,6 +520,8 @@ class DigitScannerPageState extends LocalizedState<DigitScannerPage>
       duplicateCheckMessage: widget.duplicateCheckMessage,
       scanTypeRules: widget.scanTypeRules,
       unknownCodeMessage: widget.unknownCodeMessage,
+      goesOverScannedQuantity: widget.goesOverScannedQuantity,
+      maxScannedQuantityMessage: widget.maxScannedQuantityMessage,
     );
   }
 
@@ -822,6 +840,19 @@ class DigitScannerPageState extends LocalizedState<DigitScannerPage>
                                       ? localizations
                                           .translate(widget.scanLimitMessage!)
                                       : localizations.translate(
+                                          i18.scanner.scannedQtyExceed),
+                                  sentenceCaseEnabled: false,
+                                );
+                                return;
+                              }
+
+                              if (widget.goesOverScannedQuantity(
+                                  existingBarcodes, parsed)) {
+                                Toast.showToast(
+                                  context,
+                                  type: ToastType.error,
+                                  message: localizations.translate(
+                                      widget.maxScannedQuantityMessage ??
                                           i18.scanner.scannedQtyExceed),
                                   sentenceCaseEnabled: false,
                                 );

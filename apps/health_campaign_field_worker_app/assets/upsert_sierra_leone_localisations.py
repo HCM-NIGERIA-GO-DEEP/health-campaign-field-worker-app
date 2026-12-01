@@ -384,6 +384,9 @@ MESSAGES_BY_MODULE = {
         "INVENTORY_SCAN_TYPE_BALE": "Bale",
         "INVENTORY_SCAN_TYPE_PIECE": "Piece",
         "INVENTORY_SCAN_UNKNOWN_STOCK_CODE": "This code is not a bale or a piece code",
+        # SL CR 13 (2026-12-01): scan refused, bales x 50 + pieces would go
+        # over the quantity sent (maxScannedQuantity on scannedStock).
+        "INVENTORY_SCAN_EXCEEDS_EXPECTED_QUANTITY": "Scanned quantity cannot be more than the quantity sent",
     },
 
     # COMPLAINTS.json contactNumber pattern ^0\d{9}$.

@@ -198,6 +198,9 @@ class DigitScannerUtils {
     String? duplicateCheckMessage,
     List<ScanTypeRule> scanTypeRules = const [],
     String? unknownCodeMessage,
+    bool Function(List<GS1Barcode> existing, GS1Barcode code)?
+        goesOverScannedQuantity,
+    String? maxScannedQuantityMessage,
   }) async {
     // Check if processing is allowed
     if (!canProcess) return;
@@ -303,6 +306,11 @@ class DigitScannerUtils {
               // Handle error if the barcode is already scanned
               await handleError(
                   localizations.translate(i18.scanner.resourceAlreadyScanned));
+            } else if (goesOverScannedQuantity?.call(
+                    existingBarcodes, parsedResult) ??
+                false) {
+              await handleError(localizations.translate(
+                  maxScannedQuantityMessage ?? i18.scanner.scannedQtyExceed));
             } else if (regex != null &&
                 regex.trim().isNotEmpty &&
                 !RegExp(regex).hasMatch(scanned.displayValue.toString())) {

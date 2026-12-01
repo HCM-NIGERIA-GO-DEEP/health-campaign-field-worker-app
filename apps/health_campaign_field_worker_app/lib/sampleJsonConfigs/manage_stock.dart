@@ -4021,16 +4021,23 @@ final dynamic sampleInventoryFlows = {
                       "type": "bale",
                       "ai": "00",
                       "saveKey": "baleScannedStock",
-                      "label": "INVENTORY_SCAN_TYPE_BALE"
+                      "label": "INVENTORY_SCAN_TYPE_BALE",
+                      "quantity": 50
                     },
                     {
                       "type": "piece",
                       "ai": "21",
                       "saveKey": "piecesScannedStock",
-                      "label": "INVENTORY_SCAN_TYPE_PIECE"
+                      "label": "INVENTORY_SCAN_TYPE_PIECE",
+                      "quantity": 1
                     }
                   ],
                   "message": "INVENTORY_SCAN_UNKNOWN_STOCK_CODE"
+                },
+                {
+                  "type": "maxScannedQuantity",
+                  "value": "quantity",
+                  "message": "INVENTORY_SCAN_EXCEEDS_EXPECTED_QUANTITY"
                 }
               ],
               "errorMessage": "",
