@@ -6210,6 +6210,78 @@ final dynamic sampleFlows = {
             "expression": "isEdit==true && isClosedHousehold==true"
           }
         },
+        // Consent "No" on a household opened from search that had no saved
+        // consent (not closed, so the branches above do not match). Without
+        // this branch it fell to the new-registration branch below and a
+        // second household was created (SL 2026-12-02). Only the answer is
+        // saved, on the stored household (Amit's call): the consent-declined
+        // transformer is not used to save here, because on a registered
+        // household it would set memberCount to 1 and replace the head's
+        // identifiers with a new DEFAULT one. The FETCH only loads the stored
+        // records into existingModels; nothing it builds is saved. No closed
+        // task is added, so the household stays open.
+        {
+          "actions": [
+            {
+              "actionType": "FETCH_TRANSFORMER_CONFIG",
+              "properties": {
+                "configName": "householdConsentDeclinedRegistration",
+                "onError": [
+                  {
+                    "actionType": "SHOW_TOAST",
+                    "properties": {"message": "Failed to fetch config."}
+                  }
+                ]
+              }
+            },
+            {
+              "actionType": "UPDATE_EVENT",
+              "properties": {
+                "stopOnError": true,
+                "source": "existingModels",
+                "entity": "HouseholdModel",
+                "modify": [
+                  {
+                    "key": "HouseholdModel.additionalFields.fields.caregiverConsent",
+                    "value": "FALSE"
+                  }
+                ],
+                "onError": [
+                  {
+                    "actionType": "SHOW_TOAST",
+                    "properties": {"message": "Failed to update household."}
+                  }
+                ]
+              }
+            },
+            {
+              "actionType": "NAVIGATION",
+              "properties": {
+                "data": [
+                  {
+                    "key": "HouseholdClientReferenceId",
+                    "value": "{{navigation.HouseholdClientReferenceId}}"
+                  }
+                ],
+                "name": "caregiverAcknowledgement",
+                "type": "TEMPLATE",
+                "onError": [
+                  {
+                    "actionType": "SHOW_TOAST",
+                    "properties": {"message": "Navigation failed."}
+                  }
+                ],
+                "navigationMode": "popUntilAndPush",
+                "popUntilPageName": "searchBeneficiary"
+              }
+            }
+          ],
+          "condition": {
+            "type": "custom",
+            "expression":
+                "isEdit==true && caregiverConsent.consentToParticipate==FALSE"
+          }
+        },
         {
           "actions": [
             {
