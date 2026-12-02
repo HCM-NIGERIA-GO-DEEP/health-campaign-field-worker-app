@@ -233,6 +233,46 @@ class _MarkAttendancePageState extends State<MarkAttendancePage> {
     return DateTime(first.year, first.month, first.day);
   }
 
+  /// Attendees whose enrollment window contains [date] (defaults to the
+  /// currently selected date).
+  ///
+  /// The date selector is bounded by the register's startDate, which precedes
+  /// an attendee's enrollmentDate whenever staff are mapped to the register
+  /// mid-campaign. Without this the supervisor can mark someone for a day
+  /// before they existed on the register; the server rejects those logs, and
+  /// sync-up has no per-record error handling, so one rejected log fails the
+  /// whole batch.
+  List<AttendeeModel> _attendeesForSelectedDate([DateTime? date]) {
+    final attendees = widget.registerModel.attendees ?? [];
+    if (attendees.isEmpty) return [];
+
+    final selected = date ??
+        AttendanceDateTimeManagement.getFormattedDateToDateTime(
+            currentSelectedDate);
+    if (selected == null) return attendees;
+    final selectedDay = DateTime(selected.year, selected.month, selected.day);
+
+    return attendees
+        .where((a) => _isWithinEnrollmentWindow(a, selectedDay))
+        .toList();
+  }
+
+  bool _isWithinEnrollmentWindow(AttendeeModel attendee, DateTime selectedDay) {
+    final enrolled = attendee.enrollmentDate;
+    if (enrolled != null) {
+      final e = DateTime.fromMillisecondsSinceEpoch(enrolled);
+      if (selectedDay.isBefore(DateTime(e.year, e.month, e.day))) return false;
+    }
+
+    final denrolled = attendee.denrollmentDate;
+    if (denrolled != null) {
+      final d = DateTime.fromMillisecondsSinceEpoch(denrolled);
+      if (selectedDay.isAfter(DateTime(d.year, d.month, d.day))) return false;
+    }
+
+    return true;
+  }
+
   DateTime _attendanceLastDate() {
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
@@ -437,9 +477,7 @@ class _MarkAttendancePageState extends State<MarkAttendancePage> {
             create: (context) => individualLogBloc!
               ..add(
                 AttendanceIndividualLogSearchEvent(
-                  attendees: widget.registerModel.attendees!.isNotEmpty
-                      ? widget.registerModel.attendees!
-                      : [],
+                  attendees: _attendeesForSelectedDate(),
                   limit: 10,
                   offset: 0,
                   currentDate: DateTime.now().isAfter(
@@ -1504,9 +1542,7 @@ class _MarkAttendancePageState extends State<MarkAttendancePage> {
 
     individualLogBloc!.add(
       AttendanceIndividualLogSearchEvent(
-        attendees: widget.registerModel.attendees!.isNotEmpty
-            ? widget.registerModel.attendees!
-            : [],
+        attendees: _attendeesForSelectedDate(),
         limit: 10,
         offset: 0,
         currentDate: AttendanceDateTimeManagement.getFormattedDateToDateTime(
@@ -1642,9 +1678,7 @@ class _MarkAttendancePageState extends State<MarkAttendancePage> {
                     currentSelectedDate = date;
                     individualLogBloc!.add(
                       AttendanceIndividualLogSearchEvent(
-                        attendees: widget.registerModel.attendees!.isNotEmpty
-                            ? widget.registerModel.attendees!
-                            : [],
+                        attendees: _attendeesForSelectedDate(),
                         limit: 10,
                         offset: 0,
                         currentDate: AttendanceDateTimeManagement

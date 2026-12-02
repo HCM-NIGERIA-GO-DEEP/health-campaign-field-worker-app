@@ -79,11 +79,12 @@ class SurveyFormBoundaryViewPageState
               ),
               child: DigitTextFormInput(
                 readOnly: true,
+                // A throw here blanks the whole page; no boundary shows empty.
                 initialValue: localizations
-                    .translate(SurveyFormSingleton().boundary!.code.toString()),
+                    .translate(SurveyFormSingleton().boundary?.code ?? ''),
                 controller: TextEditingController(
-                  text: localizations.translate(
-                      SurveyFormSingleton().boundary!.code.toString()),
+                  text: localizations
+                      .translate(SurveyFormSingleton().boundary?.code ?? ''),
                 ),
               ),
             ),

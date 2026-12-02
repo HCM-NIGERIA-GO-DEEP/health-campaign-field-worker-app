@@ -38,9 +38,12 @@ class SurveyFormWrapperPage extends StatelessWidget {
             serviceDataRepository: service,
           ),
         ),
-        BlocProvider(create: (_) {
+        BlocProvider(lazy: false, create: (_) {
           final loc = Location();
-          final bloc = LocationBloc(location: loc);
+          // Start locating when the checklist opens, so a position is
+          // normally there by the time the user submits.
+          final bloc = LocationBloc(location: loc)
+            ..add(const LoadLocationEvent());
           bloc.stream.firstWhere((s) => s.hasPermissions).then((_) async {
             if (await loc.hasPermission() == PermissionStatus.granted) {
               await loc.changeSettings(
