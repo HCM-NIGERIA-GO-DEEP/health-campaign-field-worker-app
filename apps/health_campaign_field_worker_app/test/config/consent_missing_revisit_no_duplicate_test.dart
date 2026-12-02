@@ -254,8 +254,8 @@ void main() {
 
     for (final entry in copies.entries) {
       testWidgets(
-          '${entry.key}: only caregiverConsent FALSE is added; head and task '
-          'are not written', (tester) async {
+          '${entry.key}: caregiverConsent FALSE is added, with the stored '
+          'head’s ids; head and task are not written', (tester) async {
         final crud = _CapturingCrudService();
         CrudBlocSingleton().setData(
             crudService: crud,
@@ -283,7 +283,14 @@ void main() {
           'childrenCount': '2',
           'householdName': 'Head Name',
           'caregiverConsent': 'FALSE',
+          // Copied from the stored head, which is read and not saved
+          // (withHouseholdHeadDetails): a household that says No on a
+          // revisit still shows the ids its head has.
+          'headIndividualClientReferenceId': 'ind-1',
+          'headBeneficiaryId': '0042_token',
+          'headIdentifier_UNIQUE_BENEFICIARY_ID': '0042_token',
         });
+        expect(crud.updated, hasLength(1));
         expect(saved.memberCount, 4);
         expect(saved.clientReferenceId, 'hh-1');
       });
