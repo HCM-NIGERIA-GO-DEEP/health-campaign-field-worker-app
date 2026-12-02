@@ -6061,8 +6061,13 @@ final dynamic sampleFlows = {
         // In edit mode the transformer runs updateEntitiesFromForm against
         // the reverse-transformed existingModels, so the existing
         // Individual's id/clientReferenceId are reused rather than
-        // regenerated, and UPDATE_EVENT scoped to IndividualModel persists
-        // only that row - no new entity, no duplicate transactions.
+        // regenerated - no new entity, no duplicate transactions.
+        // The name is also copied onto the Household (householdName) and the
+        // CLOSED_HOUSEHOLD Task (headName) when the household is first saved,
+        // so all three rows are updated here; with IndividualModel alone a
+        // changed name never reached those copies (SL QA 2026-12-02). The
+        // update writes only rows that changed, and for a household saved by
+        // this flow the transformer changes only those name keys.
         {
           "actions": [
             {
@@ -6081,7 +6086,7 @@ final dynamic sampleFlows = {
               "actionType": "UPDATE_EVENT",
               "properties": {
                 "stopOnError": true,
-                "entity": "IndividualModel",
+                "entity": "HouseholdModel, IndividualModel, TaskModel",
                 "onError": [
                   {
                     "actionType": "SHOW_TOAST",
