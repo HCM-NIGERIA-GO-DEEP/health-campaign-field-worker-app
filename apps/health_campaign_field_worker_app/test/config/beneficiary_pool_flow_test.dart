@@ -64,7 +64,10 @@ void main() {
               lessThan(
                   actions.indexWhere((a) => a['actionType'] == 'NAVIGATION')));
         }
-        expect(allocating, 3);
+        // New registration, reopen of a closed household, a member added
+        // as not-a-beneficiary, and the plain revisit edit (which takes an
+        // e-token only when the head has none).
+        expect(allocating, 4);
       });
     });
   }

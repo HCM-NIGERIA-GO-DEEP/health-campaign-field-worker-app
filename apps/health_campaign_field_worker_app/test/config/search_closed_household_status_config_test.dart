@@ -64,9 +64,20 @@ void main() {
     final open = rowChildren.singleWhere(
         (child) => child['fieldName'] == 'openMemberCard') as Map<String, dynamic>;
 
-    bool disabled(String status, {int? availableIds}) {
+    // Search items carry the household as a raw SQL row (additionalFields is
+    // JSON text) and the head's identifiers as plain maps.
+    const consentSaved =
+        '{"fields":[{"key":"caregiverConsent","value":"TRUE"}]}';
+    bool disabled(String status,
+        {int? availableIds,
+        String? householdFields = consentSaved,
+        List<Map<String, String>> headIds = const []}) {
       final state = WidgetStateContext(
         itemData: {
+          'HouseholdModel': {'additionalFields': householdFields},
+          'headIndividual': [
+            {'identifiers': headIds},
+          ],
           'tasks': [
             {'status': status},
           ],
@@ -92,6 +103,33 @@ void main() {
     expect(disabled('CLOSED_HOUSEHOLD', availableIds: 1), isFalse);
     expect(disabled('PENDING', availableIds: 0), isFalse);
     expect(disabled('VISITED', availableIds: 1), isTrue);
+
+    // A household whose consent was never saved opens the HOUSEHOLD form,
+    // and its save takes an e-token when the head has none - so with no ID
+    // on the phone Open is disabled, as for a closed household.
+    const eToken = {
+      'identifierType': 'UNIQUE_BENEFICIARY_ID',
+      'identifierId': '0042_raw1'
+    };
+    const placeholder = {'identifierType': 'DEFAULT', 'identifierId': 'uuid'};
+    const voterId = {'identifierType': 'VOTER_ID', 'identifierId': 'V1'};
+    expect(
+        disabled('PENDING',
+            availableIds: 0, householdFields: null, headIds: [voterId]),
+        isTrue);
+    expect(
+        disabled('PENDING',
+            householdFields: null, headIds: [placeholder, voterId]),
+        isTrue);
+    expect(
+        disabled('PENDING',
+            availableIds: 1, householdFields: null, headIds: [voterId]),
+        isFalse);
+    expect(
+        disabled('PENDING',
+            availableIds: 0, householdFields: null, headIds: [voterId, eToken]),
+        isFalse);
+    expect(disabled('PENDING', availableIds: 0, headIds: [voterId]), isFalse);
 
     // A closed household without consent must still take the guarded route.
     final closedWithoutConsent = WidgetStateContext(

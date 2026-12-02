@@ -1941,6 +1941,11 @@ final dynamic sampleFlows = {
                           "when":
                               "{{fn:isHouseholdMarkedClosed(item.tasks)}} == true && {{fn:hasMinimumBeneficiaryId(1, widgetData.uniqueIdPoolCount)}} == false",
                           "value": true
+                        },
+                        {
+                          "when":
+                              "{{fn:isCaregiverConsentMissing(item.HouseholdModel)}} == true && '{{fn:getUniqueBeneficiaryId(item.headIndividual.0.identifiers)}}' == '' && {{fn:hasMinimumBeneficiaryId(1, widgetData.uniqueIdPoolCount)}} == false",
+                          "value": true
                         }
                       ],
                       "@default": false
@@ -6258,6 +6263,10 @@ final dynamic sampleFlows = {
         {
           "actions": [
             {
+              "actionType": "LOAD_UNIQUE_ID_POOL",
+              "properties": {"allocate": true, "stopOnError": true}
+            },
+            {
               "actionType": "FETCH_TRANSFORMER_CONFIG",
               "properties": {
                 "onError": [
@@ -6279,6 +6288,20 @@ final dynamic sampleFlows = {
                   {
                     "actionType": "SHOW_TOAST",
                     "properties": {"message": "Failed to update household."}
+                  }
+                ]
+              }
+            },
+            {
+              "actionType": "UPDATE_IDENTIFIER_STATUS",
+              "properties": {
+                "identifierType": "UNIQUE_BENEFICIARY_ID",
+                "onError": [
+                  {
+                    "actionType": "SHOW_TOAST",
+                    "properties": {
+                      "message": "Failed to update beneficiary id status."
+                    }
                   }
                 ]
               }
