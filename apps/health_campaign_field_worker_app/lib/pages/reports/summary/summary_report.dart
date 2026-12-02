@@ -231,6 +231,7 @@ class _SummaryReportPageState extends LocalizedState<SummaryReportPage> {
 
       // Local ITN distributed by date (same reasoning as households above).
       final localITNByDate = <String, int>{};
+      final syncedITNByDate = <String, int>{};
       for (final task in tasks) {
         if (task.status != 'ADMINISTRATION_SUCCESS' && task.status != 'VISITED')
           continue;
@@ -250,6 +251,10 @@ class _SummaryReportPageState extends LocalizedState<SummaryReportPage> {
           if (pvId == null || pvId.isEmpty) continue;
           final qty = (double.tryParse(res.quantity ?? '0') ?? 0).toInt();
           localITNByDate[date] = (localITNByDate[date] ?? 0) + qty;
+          // TaskModel.id is written back after a sync-up, like households.
+          if (task.id != null) {
+            syncedITNByDate[date] = (syncedITNByDate[date] ?? 0) + qty;
+          }
         }
       }
 
@@ -321,11 +326,16 @@ class _SummaryReportPageState extends LocalizedState<SummaryReportPage> {
         final baseline = await summaryReportService.baselineFor(
           date: date,
           localHouseholdCount: localForDate,
+          delivery: (
+            localItns: localITNByDate[date] ?? 0,
+            syncedItns: syncedITNByDate[date] ?? 0,
+          ),
         );
         final int serverReportHouseholdRegistration = baseline.households;
         final int serverReportPeopleInHouseholds = baseline.people;
-        int serverReportITNDistributed =
-            await summaryReportService.itnsDistributed(date: date);
+        // Baseline, like households: the live count already holds this
+        // device's synced tasks, so adding the local tasks doubled it.
+        final int serverReportITNDistributed = baseline.itns;
 
         // The server side is an opaque aggregate, not a list of
         // clientReferenceIds, so the de-duplication above cannot reach into

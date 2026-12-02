@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:digit_data_model/models/entities/project_type.dart';
 
 import '../local_store/server_summary_report_storage.dart';
@@ -188,15 +190,30 @@ class ServerSummaryReportService {
   ///
   /// Falls back to the live count when no baseline has been recorded yet,
   /// which keeps pre-upgrade installs and never-synced dates reading sensibly.
-  Future<({int households, int people})> baselineFor({
+  ///
+  /// [delivery] does the same for ITNs: the live count already includes this
+  /// device's synced delivery tasks, so the Summary Report adding its local
+  /// tasks on top read 14 delivered as 28. The ITN baseline is recorded only
+  /// while the device has no delivery tasks for [date].
+  Future<({int households, int people, int itns})> baselineFor({
     required String date,
     required int localHouseholdCount,
+    ({int localItns, int syncedItns})? delivery,
   }) async {
-    final dayData = await readActiveSummaryReportDayData(date: date);
+    var dayData = await readActiveSummaryReportDayData(date: date);
     final liveHouseholds = _toInt(dayData?['householdsRegistered']);
     final livePeople = _toInt(dayData?['peopleInHouseholds']);
+    final hasItnReport = dayData?['itnsDistributed'] != null ||
+        dayData?['stockConsumedMap'] is Map;
+    final liveItns = delivery != null && hasItnReport
+        ? await itnsDistributed(date: date)
+        : null;
 
-    if (localHouseholdCount == 0 &&
+    final captureHouseholds = localHouseholdCount == 0;
+    final captureItns =
+        delivery != null && delivery.localItns == 0 && liveItns != null;
+
+    if ((captureHouseholds || captureItns) &&
         _activeUserUuid != null &&
         _activeProjectId != null &&
         _activeCycle != null) {
@@ -205,23 +222,24 @@ class ServerSummaryReportService {
         projectId: _activeProjectId!,
         cycleIndex: _activeCycle!.id,
         date: date,
-        households: liveHouseholds,
-        people: livePeople,
+        households: captureHouseholds ? liveHouseholds : null,
+        people: captureHouseholds ? livePeople : null,
+        itnsDistributed: captureItns ? liveItns : null,
       );
       await _reloadCacheFromStorage();
-      final refreshed = await readActiveSummaryReportDayData(date: date);
-      return (
-        households: _toInt(refreshed?['baselineHouseholdsRegistered']),
-        people: _toInt(refreshed?['baselinePeopleInHouseholds']),
-      );
+      dayData = await readActiveSummaryReportDayData(date: date);
     }
 
-    final storedHouseholds = dayData?['baselineHouseholdsRegistered'];
-    final storedPeople = dayData?['baselinePeopleInHouseholds'];
+    // With no stored ITN baseline (a date first seen after its tasks were
+    // synced), the live count already includes the synced tasks: take them
+    // out, because the page adds every local task back on top.
     return (
-      households:
-          storedHouseholds != null ? _toInt(storedHouseholds) : liveHouseholds,
-      people: storedPeople != null ? _toInt(storedPeople) : livePeople,
+      households: _toNullableInt(dayData?['baselineHouseholdsRegistered']) ??
+          liveHouseholds,
+      people:
+          _toNullableInt(dayData?['baselinePeopleInHouseholds']) ?? livePeople,
+      itns: _toNullableInt(dayData?['baselineItnsDistributed']) ??
+          math.max(0, (liveItns ?? 0) - (delivery?.syncedItns ?? 0)),
     );
   }
 
