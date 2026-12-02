@@ -1330,6 +1330,16 @@ final dynamic sampleInventoryFlows = {
               "helpText": "INVENTORY_SCAN_RESOURCE_HELPTEXT",
               "infoText": "",
               "readOnly": false,
+              // SL QA 2026-12-02: no Scan Resource on Issue and Return; the
+              // page is shared, so it is shown for a receipt only.
+              "visibilityCondition": {
+                "expression": [
+                  {
+                    "condition": "navigation.stockEntryType == 'RECEIPT'",
+                    "type": "custom"
+                  }
+                ]
+              },
               "fieldName": "scanResource",
               "deleteFlag": false,
               "innerLabel": "",
