@@ -14,6 +14,7 @@ import 'package:sync_service/data/sync_entity_mapper_listener.dart';
 import 'package:sync_service/utils/utils.dart' as sync_utils;
 
 import '../utils/environment_config.dart';
+import '../utils/identifier_server_ids.dart';
 
 class SyncServiceMapper extends SyncEntityMapperListener {
   @override
@@ -174,7 +175,6 @@ class SyncServiceMapper extends SyncEntityMapperListener {
       LocalRepository<EntityModel, EntitySearchModel> local) async {
     List<EntityModel> responseEntities = [];
     const taskResourceIdKey = 'taskResourceId';
-    const individualIdentifierIdKey = 'individualIdentifierId';
     const householdAddressIdKey = 'householdAddressId';
     const individualAddressIdKey = 'individualAddressId';
     const memberRelationshipIdKey = 'memberRelationshipId';
@@ -210,19 +210,10 @@ class SyncServiceMapper extends SyncEntityMapperListener {
           final serverGeneratedId = responseEntity?.id;
           final rowVersion = responseEntity?.rowVersion;
           if (serverGeneratedId != null) {
-            final identifierAdditionalIds = responseEntity?.identifiers
-                ?.map((e) {
-                  final id = e.id;
-
-                  if (id == null) return null;
-
-                  return AdditionalId(
-                    idType: individualIdentifierIdKey,
-                    id: id,
-                  );
-                })
-                .whereNotNull()
-                .toList();
+            // Stored with their identifier type, so an upload can match each
+            // identifier to the server row of its own type.
+            final identifierAdditionalIds =
+                identifierServerIds(responseEntity?.identifiers);
 
             final addressAdditionalIds = responseEntity?.address
                 ?.map((e) {
@@ -244,8 +235,7 @@ class SyncServiceMapper extends SyncEntityMapperListener {
                 serverGeneratedId: serverGeneratedId,
                 nonRecoverableError: entity.nonRecoverableError,
                 additionalIds: [
-                  if (identifierAdditionalIds != null)
-                    ...identifierAdditionalIds,
+                  ...identifierAdditionalIds,
                   if (addressAdditionalIds != null) ...addressAdditionalIds,
                 ],
                 dataOperation: element.operation,
@@ -1037,7 +1027,6 @@ class SyncServiceMapper extends SyncEntityMapperListener {
     var updatedEntity = entity;
 
     const taskResourceIdKey = 'taskResourceId';
-    const individualIdentifierIdKey = 'individualIdentifierId';
     const householdAddressIdKey = 'householdAddressId';
     const individualAddressIdKey = 'individualAddressId';
     const memberRelationshipIdKey = 'memberRelationshipId';
@@ -1083,12 +1072,6 @@ class SyncServiceMapper extends SyncEntityMapperListener {
     }
 
     if (updatedEntity is IndividualModel) {
-      final identifierId = e.additionalIds.firstWhereOrNull(
-        (element) {
-          return element.idType == individualIdentifierIdKey;
-        },
-      )?.id;
-
       final addressId = e.additionalIds.firstWhereOrNull(
         (element) {
           return element.idType == individualAddressIdKey;
@@ -1096,11 +1079,14 @@ class SyncServiceMapper extends SyncEntityMapperListener {
       )?.id;
 
       updatedEntity = updatedEntity.copyWith(
-        identifiers: updatedEntity.identifiers?.map((e) {
-          return e.copyWith(
-            id: e.id ?? identifierId,
-          );
-        }).toList(),
+        // Each identifier gets the server id of its own type only. Filling
+        // every id-less identifier with the first stored id sent a revisit's
+        // new e-token and its picked ID under one id, and the server kept
+        // only the last of them (SL QA 2026-12-03).
+        identifiers: withIdentifierServerIds(
+          updatedEntity.identifiers,
+          e.additionalIds,
+        ),
         address: updatedEntity.address?.map((e) {
           return e.copyWith(
             id: e.id ?? addressId,
