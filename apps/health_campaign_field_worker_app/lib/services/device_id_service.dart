@@ -9,7 +9,7 @@ import '../data/local_store/secure_store/secure_store.dart';
 /// enforcement and logout tracking on the backend.
 class DeviceIdService {
   static const MethodChannel _deviceIdChannel =
-      MethodChannel('com.digit.hcm/device_id');
+      MethodChannel('org.egov.sierraleonev2/device_id');
 
   static Future<String> getDeviceId() async {
     final cached = await LocalSecureStore.instance.deviceId;

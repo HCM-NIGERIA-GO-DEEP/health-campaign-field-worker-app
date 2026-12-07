@@ -52,15 +52,14 @@ class DefaultFirebaseOptions {
     }
   }
 
-  // Values mirror android/app/google-services.json's org.egov.sierraleone
+  // Values mirror android/app/google-services.json's org.egov.sierraleonev2
   // client entry (matching applicationId in android/app/build.gradle).
   // Firebase.initializeApp reads these, not google-services.json, so the two
   // have to be kept in step - leaving them pointing at a different project
   // initialises against that project no matter what the JSON says.
   static const FirebaseOptions android = FirebaseOptions(
     apiKey: 'AIzaSyDkT1V6wknoUsh8CFDXiA8OwElZnK9sF9w',
-    appId:
-        '1:630326133351:android:207ddd592b28a8e7954ac2', // org.egov.sierraleone
+    appId: '1:630326133351:android:d02e6d85a790caad954ac2',
     messagingSenderId: '630326133351',
     projectId: 'digit-hcm-nigeria',
     storageBucket: 'digit-hcm-nigeria.firebasestorage.app',
