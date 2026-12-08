@@ -3,7 +3,6 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:http/http.dart' as http;
-import 'package:just_storage/just_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'downloader.dart';
@@ -11,7 +10,7 @@ import 'engine/chunk_planner.dart';
 import 'engine/chunk_worker.dart';
 import 'engine/download_snapshot.dart';
 import 'engine/json_key_value_store.dart';
-import 'engine/just_storage_adapter.dart';
+import 'engine/file_json_key_value_store.dart';
 import 'engine/native_background_bridge.dart';
 import 'engine/resumable_download_store.dart';
 import 'models/background_download_mode.dart';
@@ -56,8 +55,8 @@ class DigitDownloader implements Downloader {
     final injected = _injectedStore;
     if (injected != null) return injected;
     if (_resolvedStore != null) return _resolvedStore!;
-    final storage = await JustStorage.standard();
-    return _resolvedStore = JustStorageAdapter(storage);
+    final support = await getApplicationSupportDirectory();
+    return _resolvedStore = FileJsonKeyValueStore(Directory('${support.path}/digit_downloader/state'));
   }
 
   @override

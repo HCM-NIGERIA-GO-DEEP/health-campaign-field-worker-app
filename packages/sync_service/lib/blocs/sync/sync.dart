@@ -49,27 +49,33 @@ class SyncBloc extends Bloc<SyncEvent, SyncState> {
     int? length = event.count;
     emit(const SyncState.loading());
     try {
-      final entityMapper = SyncServiceSingleton().entityMapper;
-      if (entityMapper != null && length == null) {
-        final results = await Future.wait([
-          isar.opLogs
-              .filter()
-              .createdByEqualTo(event.createdBy)
-              .syncedUpEqualTo(false)
-              .findAll(),
-          isar.opLogs
-              .filter()
-              .createdByEqualTo(event.createdBy)
-              .syncedUpEqualTo(true)
-              .syncedDownEqualTo(false)
-              .findAll(),
-        ]);
-        length = entityMapper.getSyncCount(results[0]) +
-            entityMapper.getSyncCount(results[1]);
-      }
+      length ??= await pendingSyncCount(event.createdBy);
     } finally {
       emit(SyncPendingState(count: length ?? previousCount));
     }
+  }
+
+  /// Records [createdBy] still has to sync: not yet sent, or sent and still
+  /// waiting for the server's ids. Null when no entity mapper is set, so the
+  /// count is unknown.
+  Future<int?> pendingSyncCount(String createdBy) async {
+    final entityMapper = SyncServiceSingleton().entityMapper;
+    if (entityMapper == null) return null;
+    final results = await Future.wait([
+      isar.opLogs
+          .filter()
+          .createdByEqualTo(createdBy)
+          .syncedUpEqualTo(false)
+          .findAll(),
+      isar.opLogs
+          .filter()
+          .createdByEqualTo(createdBy)
+          .syncedUpEqualTo(true)
+          .syncedDownEqualTo(false)
+          .findAll(),
+    ]);
+    return entityMapper.getSyncCount(results[0]) +
+        entityMapper.getSyncCount(results[1]);
   }
 
   // This method handles the `SyncSyncUpEvent`.

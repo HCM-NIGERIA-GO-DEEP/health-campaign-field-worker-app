@@ -20,6 +20,8 @@ class DigitInstallerConfig {
     this.maxRetriesPerChunk = 3,
     this.reopenAfterInstall = false,
     this.backgroundDownloadMode = BackgroundDownloadMode.systemManaged,
+    this.expectedBaseUrl,
+    this.expectedTenantId,
   });
 
   final Uri manifestUrl;
@@ -57,4 +59,13 @@ class DigitInstallerConfig {
   /// shows a live progress notification). Passed straight through to the
   /// underlying `digit_downloader` request.
   final BackgroundDownloadMode backgroundDownloadMode;
+
+  /// When set, a manifest is refused unless its `baseUrl` is this value,
+  /// so a build never installs an APK made for another server. Compared
+  /// trimmed, without trailing '/', case-insensitive. A manifest without
+  /// `baseUrl` is refused too.
+  final String? expectedBaseUrl;
+
+  /// Same as [expectedBaseUrl], for the manifest's `tenantId`.
+  final String? expectedTenantId;
 }

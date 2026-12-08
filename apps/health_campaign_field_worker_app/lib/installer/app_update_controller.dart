@@ -5,7 +5,68 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
+import '../utils/environment_config.dart';
 import 'installer_config.dart';
+
+/// Counts the logged-in user's records that still have to sync. Null when
+/// the count is unknown.
+typedef PendingRecordCount = Future<int?> Function();
+
+/// Runs [install] only when [pendingRecords] reads exactly 0, so records
+/// that never reached the server cannot be lost to a faulty new build.
+/// Returns the count it read; anything but 0 means nothing was installed.
+/// An unknown count, or one that fails to load, blocks the install.
+Future<int?> installWhenSynced({
+  required PendingRecordCount pendingRecords,
+  required Future<void> Function() install,
+}) async {
+  int? pending;
+  try {
+    pending = await pendingRecords();
+  } catch (e) {
+    debugPrint('Could not count records waiting to sync: $e');
+  }
+  if (pending != 0) return pending;
+  await install();
+  return 0;
+}
+
+/// Identifies one release: a re-check that finds the same key found nothing new.
+String manifestKey(UpdateManifest manifest) =>
+    '${manifest.versionCode}:${manifest.sha256}';
+
+/// What a re-check does to a card that shows a refused update.
+enum RecheckOutcome {
+  /// Nothing new (still checking, the same release, offline): the refusal stays.
+  keepRefusal,
+
+  /// The refused release was withdrawn and none replaced it: hide the card.
+  hide,
+
+  /// Something new (another release, up to date, another refusal): show it.
+  show,
+}
+
+RecheckOutcome recheckOutcome(
+  UpdateState state, {
+  required String? refusedManifestKey,
+}) =>
+    switch (state) {
+      UpdateChecking() => RecheckOutcome.keepRefusal,
+      UpdateAvailable(:final manifest) =>
+        manifestKey(manifest) == refusedManifestKey
+            ? RecheckOutcome.keepRefusal
+            : RecheckOutcome.show,
+      UpdateFailed(reason: NetworkFailure(statusCode: 404)) =>
+        RecheckOutcome.hide,
+      // Any other failure (offline, TLS, a bad manifest) says nothing about
+      // the refused release: replacing the refusal would offer Try again,
+      // which downloads it again.
+      UpdateFailed(:final reason) => reason is IdentityMismatch
+          ? RecheckOutcome.show
+          : RecheckOutcome.keepRefusal,
+      _ => RecheckOutcome.show,
+    };
 
 /// Owns the app's single [DigitInstaller] and decides when to check for an
 /// update: when the home screen opens, on every auto-sync tick of the
@@ -38,6 +99,11 @@ class AppUpdateController extends ChangeNotifier {
   /// (the APK is still on disk and verified), so "Try again" can go straight
   /// back to installing instead of downloading again.
   bool _failedDuringInstall = false;
+
+  /// versionCode and sha256 of a manifest whose update was refused as not
+  /// this app's ([IdentityMismatch]). A re-check that finds the same
+  /// manifest keeps showing the refusal instead of offering it again.
+  String? _refusedManifestKey;
 
   /// Whether the last [UpdateFailed] came out of a download or install the
   /// user started. Those are shown so they can retry; a failed background
@@ -79,6 +145,10 @@ class AppUpdateController extends ChangeNotifier {
         // DigitInstallerConfig.reopenAfterInstall — so relaunch afterward
         // instead of leaving the user on the home screen.
         reopenAfterInstall: true,
+        // UAT and PROD builds share one package name, so only these keep
+        // a build from installing an APK made for another server.
+        expectedBaseUrl: envConfig.variables.baseUrl,
+        expectedTenantId: envConfig.variables.tenantId,
       ),
     );
     installer.updates.listen(_onState);
@@ -106,8 +176,9 @@ class AppUpdateController extends ChangeNotifier {
       await inFlight;
       return _state;
     }
-    // Re-checking would reset an available or downloading update.
-    if (isVisible) return _state;
+    // Re-checking would reset an available or downloading update. A refused
+    // update is re-checked, so a corrected release shows without a restart.
+    if (isVisible && !isRefused) return _state;
 
     final check = installer.checkForUpdate(
       currentVersionCode: int.tryParse(info.buildNumber) ?? 1,
@@ -122,14 +193,64 @@ class AppUpdateController extends ChangeNotifier {
     return _state;
   }
 
-  /// "Try again" after a failed download or install.
-  void retry() {
+  /// Whether the update was refused as not this app's: another package,
+  /// key, server or tenant. Trying again cannot help; a new release can.
+  bool get isRefused => switch (_state) {
+        UpdateFailed(:final reason) => reason is IdentityMismatch,
+        _ => false,
+      };
+
+  /// "Install now". Installs only when the logged-in user has no records
+  /// waiting to sync; see [installWhenSynced] for what it returns.
+  Future<int?> install(PendingRecordCount pendingRecords) async {
     final installer = _installer;
-    if (installer == null) return;
-    _failedDuringInstall ? installer.install() : installer.download();
+    if (installer == null) return null;
+    return installWhenSynced(
+      pendingRecords: pendingRecords,
+      install: installer.install,
+    );
+  }
+
+  /// "Install anyway": installs although records wait to sync. Only after
+  /// the user confirmed a warning that names the risk (a supervisor's call).
+  Future<void> installAnyway() async => _installer?.install();
+
+  /// "Try again" after a failed download or install. An install retry goes
+  /// through the same sync check as [install]; returns what [install] does,
+  /// or 0 after starting a download again.
+  Future<int?> retry(PendingRecordCount pendingRecords) async {
+    final installer = _installer;
+    if (installer == null) return null;
+    // The verified file can be gone (storage cleared): download it again.
+    if (_failedDuringInstall && installer.lastFilePath != null) {
+      return install(pendingRecords);
+    }
+    installer.download();
+    return 0;
   }
 
   void _onState(UpdateState state) {
+    if (isRefused) {
+      switch (recheckOutcome(state, refusedManifestKey: _refusedManifestKey)) {
+        case RecheckOutcome.keepRefusal:
+          return;
+        case RecheckOutcome.hide:
+          _refusedManifestKey = null;
+          _failedWhileUpdating = false;
+          _failedDuringInstall = false;
+          _state = const UpdateIdle();
+          notifyListeners();
+          return;
+        case RecheckOutcome.show:
+          break;
+      }
+    }
+    if (state is UpdateFailed &&
+        state.reason is IdentityMismatch &&
+        _state is UpdateVerifying) {
+      final manifest = _manifest;
+      _refusedManifestKey = manifest == null ? null : manifestKey(manifest);
+    }
     if (state is UpdateFailed) {
       // A retry can fail before emitting a progress state of its own, so
       // keep the previous failure's classification in that case.

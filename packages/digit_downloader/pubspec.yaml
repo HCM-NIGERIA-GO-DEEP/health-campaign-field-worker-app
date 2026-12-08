@@ -5,6 +5,8 @@ description: >
   streaming SHA-256 checksum verification, and TLS certificate pinning.
 version: 0.1.0
 homepage: https://justunknown.com
+# Used from this repo by path only.
+publish_to: none
 
 environment:
   sdk: ^3.4.3
@@ -16,7 +18,6 @@ dependencies:
   http: ^1.2.0
   crypto: ^3.0.3
   path_provider: ^2.1.0
-  just_storage: ^1.2.1
 
 dev_dependencies:
   flutter_test:

@@ -1,5 +1,6 @@
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 
+import '../models/package_identity.dart';
 import '../state/install_progress_event.dart';
 import '../state/silent_install_eligibility.dart';
 import 'method_channel_digit_installer.dart';
@@ -40,6 +41,14 @@ abstract class DigitInstallerPlatform extends PlatformInterface {
 
   Future<String?> getInstalledSigningCertSha256() {
     throw UnimplementedError('getInstalledSigningCertSha256() has not been implemented.');
+  }
+
+  /// Package name, version code and signing certificate of the APK at
+  /// [apkFilePath], or of the installed app when it is null. Null when
+  /// Android cannot read the APK. Implemented where
+  /// [supportsSignatureVerification] is true.
+  Future<PackageIdentity?> getPackageIdentity({String? apkFilePath}) {
+    throw UnimplementedError('getPackageIdentity() has not been implemented.');
   }
 
   Future<SilentInstallEligibility> checkSilentInstallEligibility() {

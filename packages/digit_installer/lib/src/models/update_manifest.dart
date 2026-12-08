@@ -11,6 +11,8 @@ class UpdateManifest {
     this.size,
     this.releaseNotes,
     this.mandatory = false,
+    this.baseUrl,
+    this.tenantId,
   });
 
   /// Human-readable version, e.g. `"1.4.0"`.
@@ -37,6 +39,12 @@ class UpdateManifest {
 
   final bool mandatory;
 
+  /// The server (`BASE_URL`) and tenant (`TENANT_ID`) the APK is built for.
+  /// Checked against [DigitInstallerConfig.expectedBaseUrl] and
+  /// [DigitInstallerConfig.expectedTenantId] when the host sets them.
+  final String? baseUrl;
+  final String? tenantId;
+
   factory UpdateManifest.fromJson(Map<String, dynamic> json) => UpdateManifest(
     version: json['version'] as String,
     versionCode: json['versionCode'] as int,
@@ -46,6 +54,8 @@ class UpdateManifest {
     size: json['size'] as int?,
     releaseNotes: json['releaseNotes'] as String?,
     mandatory: json['mandatory'] as bool? ?? false,
+    baseUrl: json['baseUrl'] as String?,
+    tenantId: json['tenantId'] as String?,
   );
 
   Map<String, dynamic> toJson() => {
@@ -57,5 +67,7 @@ class UpdateManifest {
     if (size != null) 'size': size,
     if (releaseNotes != null) 'releaseNotes': releaseNotes,
     'mandatory': mandatory,
+    if (baseUrl != null) 'baseUrl': baseUrl,
+    if (tenantId != null) 'tenantId': tenantId,
   };
 }

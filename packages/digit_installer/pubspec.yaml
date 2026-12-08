@@ -6,6 +6,8 @@ description: >
   APK-signature + TLS-pin verification. No Play Store or Play Services.
 version: 0.1.0
 homepage: https://justunknown.com
+# Used from this repo by path only.
+publish_to: none
 
 environment:
   sdk: ^3.4.3
@@ -15,8 +17,11 @@ dependencies:
   flutter:
     sdk: flutter
   plugin_platform_interface: ^2.1.8
-  digit_downloader: ^0.1.0
+  digit_downloader:
+    path: ../digit_downloader
   http: ^1.2.0
+  # Reads a downloaded APK's .env the same way the app reads its own.
+  flutter_dotenv: ^5.1.0
 
 dev_dependencies:
   flutter_test:

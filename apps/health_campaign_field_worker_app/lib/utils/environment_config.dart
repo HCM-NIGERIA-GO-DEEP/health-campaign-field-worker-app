@@ -140,6 +140,14 @@ class Variables {
     '',
   );
 
+  /// GitHub `owner/repo` whose releases this build updates from. Empty turns
+  /// in-app updates off. Each server's .env names its own repo, so a UAT
+  /// build never reads the PROD releases.
+  static const _updateReleaseRepo = EnvEntry(
+    'UPDATE_RELEASE_REPO',
+    '',
+  );
+
   const Variables({
     this.useFallbackValues = false,
     required DotEnv dotEnv,
@@ -234,6 +242,13 @@ class Variables {
       : _dotEnv.get(
           _orsZincCampaignId.key,
           fallback: _orsZincCampaignId.value,
+        );
+
+  String get updateReleaseRepo => useFallbackValues
+      ? _updateReleaseRepo.value
+      : _dotEnv.get(
+          _updateReleaseRepo.key,
+          fallback: _updateReleaseRepo.value,
         );
 
   EnvType get envType {

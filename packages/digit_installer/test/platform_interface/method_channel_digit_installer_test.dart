@@ -24,6 +24,14 @@ void main() {
           return 'apk-cert-hash';
         case 'getInstalledSigningCertSha256':
           return 'installed-cert-hash';
+        case 'getPackageIdentity':
+          final path = (call.arguments as Map)['path'];
+          if (path == '/tmp/broken.apk') return null;
+          return {
+            'packageName': path == null ? 'org.egov.app' : 'org.egov.apk',
+            'versionCode': 115,
+            'signingCertSha256': 'cert',
+          };
         case 'checkSilentInstallEligibility':
           return {'eligibility': 'eligible', 'sdkInt': 33};
         case 'canRequestPackageInstalls':
@@ -52,6 +60,23 @@ void main() {
     expect(result, 'apk-cert-hash');
     expect(log.single.method, 'getApkSigningCertSha256');
     expect(log.single.arguments, {'path': '/tmp/app.apk'});
+  });
+
+  test('getPackageIdentity sends the APK path, or null for the installed app', () async {
+    final apk = await platform.getPackageIdentity(apkFilePath: '/tmp/app.apk');
+    final installed = await platform.getPackageIdentity();
+    expect(log.map((c) => c.arguments), [
+      {'path': '/tmp/app.apk'},
+      {'path': null},
+    ]);
+    expect(apk?.packageName, 'org.egov.apk');
+    expect(apk?.versionCode, 115);
+    expect(apk?.signingCertSha256, 'cert');
+    expect(installed?.packageName, 'org.egov.app');
+  });
+
+  test('getPackageIdentity returns null when Android cannot read the APK', () async {
+    expect(await platform.getPackageIdentity(apkFilePath: '/tmp/broken.apk'), isNull);
   });
 
   test('getInstalledSigningCertSha256 returns the native result', () async {

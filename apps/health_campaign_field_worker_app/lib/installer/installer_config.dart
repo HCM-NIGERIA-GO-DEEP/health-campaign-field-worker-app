@@ -1,7 +1,21 @@
-/// Set to `'owner/repo'` to point the showcase at a real GitHub Releases
-/// feed. Leave blank to fall back to the bundled local demo server
-/// (see `demo_server.dart`).
-const String githubReleaseHost = 'egov-skb/hcm-app-installer-demo';
+import '../utils/environment_config.dart';
+
+/// GitHub `owner/repo` this build updates from: `UPDATE_RELEASE_REPO` in
+/// .env. Empty when the key is missing or not of that form, which turns
+/// in-app updates off.
+String get githubReleaseHost =>
+    releaseRepoFrom(envConfig.variables.updateReleaseRepo);
+
+final _ownerRepo = RegExp(r'^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$');
+
+/// [value] trimmed when it is a GitHub `owner/repo`, else ''.
+String releaseRepoFrom(String value) {
+  final repo = value.trim();
+  if (!_ownerRepo.hasMatch(repo)) return '';
+  // '.' and '..' would point the URL at another GitHub path.
+  final name = repo.split('/').last;
+  return name == '.' || name == '..' ? '' : repo;
+}
 
 /// Optional bearer token, only needed for a private repo's releases.
 const String githubToken = '';

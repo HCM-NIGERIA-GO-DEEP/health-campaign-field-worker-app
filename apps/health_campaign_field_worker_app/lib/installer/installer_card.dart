@@ -2,9 +2,14 @@ import 'package:digit_installer/digit_installer.dart';
 import 'package:digit_ui_components/digit_components.dart';
 import 'package:digit_ui_components/theme/digit_extended_theme.dart';
 import 'package:digit_ui_components/widgets/atoms/digit_tag.dart';
+import 'package:digit_ui_components/widgets/atoms/pop_up_card.dart';
 import 'package:digit_ui_components/widgets/molecules/digit_card.dart';
+import 'package:digit_ui_components/widgets/molecules/show_pop_up.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:sync_service/blocs/sync/sync.dart';
 
+import '../utils/extensions/extensions.dart';
 import 'app_update_controller.dart';
 
 /// Home-screen card that only appears while there's an update to act on —
@@ -25,6 +30,51 @@ class _InstallerCardState extends State<InstallerCard> {
     super.initState();
     // The "when the home screen opens" check; sync ticks cover the rest.
     _controller.checkForUpdate();
+  }
+
+  /// Read fresh at each tap, for the user logged in at that moment.
+  Future<int?> _pendingRecords() =>
+      context.read<SyncBloc>().pendingSyncCount(context.loggedInUserUuid);
+
+  Future<void> _install() => _whenSynced(_controller.install);
+
+  Future<void> _retry() => _whenSynced(_controller.retry);
+
+  Future<void> _whenSynced(
+    Future<int?> Function(PendingRecordCount) action,
+  ) async {
+    final pending = await action(_pendingRecords);
+    if (pending == 0 || !mounted) return;
+    // Bring the card's count up to date, then say why nothing happened.
+    context.read<SyncBloc>().add(SyncRefreshEvent(context.loggedInUserUuid));
+    // A record the server keeps rejecting never leaves the count, so a
+    // supervisor can still let the update through, knowing the risk.
+    final installAnyway = await showCustomPopup(
+      context: context,
+      builder: (popupContext) => Popup(
+        title: 'Records not synced',
+        description: '${pending == null ? "Couldn't check for records waiting to sync." : _waitingToSyncMessage(pending)}\n\n'
+            'If the new version has a problem, records that are not synced '
+            'can be lost. Install anyway only when your supervisor agrees.',
+        actions: [
+          DigitButton(
+            label: 'Cancel',
+            type: DigitButtonType.primary,
+            size: DigitButtonSize.large,
+            onPressed: () =>
+                Navigator.of(popupContext, rootNavigator: true).pop(false),
+          ),
+          DigitButton(
+            label: 'Install anyway',
+            type: DigitButtonType.secondary,
+            size: DigitButtonSize.large,
+            onPressed: () =>
+                Navigator.of(popupContext, rootNavigator: true).pop(true),
+          ),
+        ],
+      ),
+    );
+    if (installAnyway == true) await _controller.installAnyway();
   }
 
   @override
@@ -59,7 +109,8 @@ class _InstallerCardState extends State<InstallerCard> {
                   installer: installer,
                   manifest: _controller.manifest,
                   checkingExistingDownload: checkingExistingDownload,
-                  onRetry: _controller.retry,
+                  onInstall: _install,
+                  onRetry: _retry,
                 ),
               ),
             ),
@@ -78,6 +129,10 @@ Future<void> checkForUpdateFromMenu(BuildContext context) async {
   if (!context.mounted) return;
 
   final (message, type) = switch (state) {
+    UpdateFailed(reason: final IdentityMismatch reason) => (
+        'An update was found but refused. ${_identityMessage(reason)}',
+        ToastType.error,
+      ),
     UpdateUpToDate(:final currentVersion) => (
         "You're on the latest version ($currentVersion)",
         ToastType.success,
@@ -150,6 +205,7 @@ class _StateView extends StatelessWidget {
     required this.installer,
     required this.manifest,
     required this.checkingExistingDownload,
+    required this.onInstall,
     required this.onRetry,
   });
 
@@ -160,6 +216,7 @@ class _StateView extends StatelessWidget {
   /// See [AppUpdateController.checkingExistingDownload].
   final bool checkingExistingDownload;
 
+  final VoidCallback onInstall;
   final VoidCallback onRetry;
 
   /// "Version 1.2.3" when the in-flight manifest is known, else a generic
@@ -207,17 +264,8 @@ class _StateView extends StatelessWidget {
           ),
         ]),
       UpdateVerifying() => const _ProgressView(label: 'Verifying download…'),
-      UpdateVerified(:final manifest) => _Section(children: [
-          _BodyText(
-            'Version ${manifest.version} is downloaded and verified. '
-            'The app will close and reopen to finish installing.',
-          ),
-          _ActionButton(
-            label: 'Install now',
-            icon: Icons.install_mobile,
-            onPressed: installer.install,
-          ),
-        ]),
+      UpdateVerified(:final manifest) =>
+        _VerifiedView(manifest: manifest, onInstall: onInstall),
       UpdateInstalling(:final fraction) => _ProgressView(
           label: 'Installing ${_versionLabel('update')}',
           fraction: fraction,
@@ -230,6 +278,66 @@ class _StateView extends StatelessWidget {
     };
   }
 }
+
+/// Shown for [UpdateVerified], with a warning while the sync count shows
+/// records waiting. The tap counts again before installing and, when records
+/// wait, asks before installing anyway, so a stale count here never lets an
+/// install through unasked.
+class _VerifiedView extends StatelessWidget {
+  const _VerifiedView({required this.manifest, required this.onInstall});
+
+  final UpdateManifest manifest;
+  final VoidCallback onInstall;
+
+  @override
+  Widget build(BuildContext context) {
+    return BlocBuilder<SyncBloc, SyncState>(
+      builder: (context, syncState) {
+        final pending = syncState.maybeWhen(
+          pendingSync: (count) => count,
+          orElse: () => 0,
+        );
+        return _Section(children: [
+          _BodyText(
+            'Version ${manifest.version} is downloaded and verified. '
+            'The app will close and reopen to finish installing.',
+          ),
+          if (pending > 0)
+            InfoCard(
+              type: InfoType.warning,
+              title: 'Sync first',
+              description: _waitingToSyncMessage(pending),
+              capitalizedLetter: false,
+            ),
+          _ActionButton(
+            label: 'Install now',
+            icon: Icons.install_mobile,
+            onPressed: onInstall,
+          ),
+        ]);
+      },
+    );
+  }
+}
+
+String _waitingToSyncMessage(int pending) =>
+    '$pending ${pending == 1 ? 'record is' : 'records are'} waiting to sync. '
+    'Sync them, then install, so no data is lost.';
+
+/// Why an update is not for this app, in words a field supervisor can pass on.
+String _identityMessage(IdentityMismatch reason) => switch (reason.field) {
+      IdentityField.baseUrl =>
+        'It is for another server (${reason.actual.isEmpty ? 'not named' : reason.actual}).',
+      IdentityField.tenantId =>
+        'It is for another tenant (${reason.actual.isEmpty ? 'not named' : reason.actual}).',
+      IdentityField.packageName => reason.actual.isEmpty
+          ? 'The downloaded file could not be read as an app.'
+          : 'It is for another app.',
+      IdentityField.signingCert =>
+        'It is signed with another key than this app.',
+      IdentityField.versionCode =>
+        'The file is version code ${reason.actual}, not ${reason.expected} as announced.',
+    };
 
 /// Shown for [UpdateAvailable]: what's new, how big it is, and whether it's
 /// required — enough for a field worker on metered data to decide now.
@@ -419,6 +527,7 @@ class _FailureView extends StatelessWidget {
 
   String _title(UpdateFailure reason) => switch (reason) {
         UserCancelled() => 'Update cancelled',
+        IdentityMismatch() => 'Update refused',
         InstallUnknownAppsNotPermitted() => 'Permission needed',
         _ => 'Update failed',
       };
@@ -436,6 +545,9 @@ class _FailureView extends StatelessWidget {
           'The downloaded file failed checksum verification.',
         SignatureMismatch() =>
           "The downloaded app's signing certificate didn't match.",
+        final IdentityMismatch mismatch => '${_identityMessage(mismatch)} '
+            'Tell the team that publishes updates. The app checks again for '
+            'a corrected update.',
         CertificatePinningFailure(:final host) =>
           'The secure connection to $host could not be verified.',
         UserCancelled() => 'The update was cancelled before it finished.',
@@ -469,11 +581,13 @@ class _FailureView extends StatelessWidget {
           type: DigitButtonType.secondary,
           onPressed: installer.openInstallUnknownAppsSettings,
         ),
-      _ActionButton(
-        label: 'Try again',
-        icon: Icons.refresh,
-        onPressed: onRetry,
-      ),
+      // Trying again downloads the same refused file.
+      if (reason is! IdentityMismatch)
+        _ActionButton(
+          label: 'Try again',
+          icon: Icons.refresh,
+          onPressed: onRetry,
+        ),
     ]);
   }
 }

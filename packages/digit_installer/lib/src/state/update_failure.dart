@@ -5,9 +5,13 @@ sealed class UpdateFailure {
 }
 
 final class NetworkFailure extends UpdateFailure {
-  const NetworkFailure(this.message, [this.cause]);
+  const NetworkFailure(this.message, [this.cause, this.statusCode]);
   final String message;
   final Object? cause;
+
+  /// The HTTP status when the server answered, e.g. 404 when no release is
+  /// published. Null when no answer came (offline, timeout).
+  final int? statusCode;
 
   @override
   String toString() => 'NetworkFailure($message)';
@@ -37,6 +41,36 @@ final class SignatureMismatch extends UpdateFailure {
 
   @override
   String toString() => 'SignatureMismatch(expected: $expectedSha256, actual: $actualSha256)';
+}
+
+/// What an [IdentityMismatch] found different.
+enum IdentityField {
+  /// The manifest names another server than this build's.
+  baseUrl,
+
+  /// The manifest names another tenant than this build's.
+  tenantId,
+
+  /// The APK is another app.
+  packageName,
+
+  /// The APK is signed with another key than the installed app.
+  signingCert,
+
+  /// The APK's version code is not the one the manifest announced.
+  versionCode,
+}
+
+/// The update is not for this app on this server. Missing values count as
+/// different, so an incomplete manifest or an unreadable APK is refused.
+final class IdentityMismatch extends UpdateFailure {
+  const IdentityMismatch({required this.field, required this.expected, required this.actual});
+  final IdentityField field;
+  final String expected;
+  final String actual;
+
+  @override
+  String toString() => 'IdentityMismatch(${field.name}: expected $expected, actual $actual)';
 }
 
 final class CertificatePinningFailure extends UpdateFailure {

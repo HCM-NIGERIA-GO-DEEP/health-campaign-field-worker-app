@@ -5,9 +5,8 @@ A generic background resumable/chunked download engine for Dart & Flutter.
 This is a general-purpose downloader to download a large file safely over HTTP.
 
 - **Chunked, concurrent downloads** using HTTP `Range` requests.
-- **Pause/resume that survives app restarts** — progress is persisted via
-  [`just_storage`](https://pub.dev/packages/just_storage), not just kept in
-  memory.
+- **Pause/resume that survives app restarts** — progress is kept in small
+  JSON files in the app's support folder, not just in memory.
 - **Streaming SHA-256 checksum verification**, so a download only completes
   once its content is confirmed intact.
 - **TLS certificate pinning** with support for multiple simultaneous pins per

@@ -13,6 +13,8 @@ void main() {
         size: 1024,
         releaseNotes: 'Bug fixes',
         mandatory: true,
+        baseUrl: 'https://uat.example.org/',
+        tenantId: 'ng',
       );
 
       final decoded = UpdateManifest.fromJson(manifest.toJson());
@@ -25,6 +27,8 @@ void main() {
       expect(decoded.size, manifest.size);
       expect(decoded.releaseNotes, manifest.releaseNotes);
       expect(decoded.mandatory, isTrue);
+      expect(decoded.baseUrl, manifest.baseUrl);
+      expect(decoded.tenantId, manifest.tenantId);
     });
 
     test('optional fields are null-safe when absent from JSON', () {
@@ -39,6 +43,8 @@ void main() {
       expect(manifest.size, isNull);
       expect(manifest.releaseNotes, isNull);
       expect(manifest.mandatory, isFalse);
+      expect(manifest.baseUrl, isNull);
+      expect(manifest.tenantId, isNull);
     });
   });
 }

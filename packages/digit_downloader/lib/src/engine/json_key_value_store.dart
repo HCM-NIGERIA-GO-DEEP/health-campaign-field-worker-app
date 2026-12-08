@@ -1,7 +1,6 @@
-/// The narrow slice of `just_storage`'s `JustStandardStorage` API that the
-/// resumable-download store actually needs. Kept as an interface (rather than
-/// depending on the concrete class directly) purely as a test seam — real
-/// usage is backed by `just_storage` via `JustStorageAdapter`.
+/// The key-value store the resumable-download store needs. Kept as an
+/// interface as a test seam; real usage is backed by
+/// `FileJsonKeyValueStore`.
 abstract interface class JsonKeyValueStore {
   Future<T?> readJson<T>(String key, T Function(Map<String, dynamic> json) decoder);
 

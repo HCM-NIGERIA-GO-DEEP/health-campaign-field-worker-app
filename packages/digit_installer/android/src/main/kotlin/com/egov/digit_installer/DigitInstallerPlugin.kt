@@ -93,6 +93,11 @@ class DigitInstallerPlugin :
                 runCatching { signatureVerifier.getInstalledSigningCertSha256() }
                     .fold(result::success) { e -> result.error("signature_error", e.message, null) }
             }
+            "getPackageIdentity" -> {
+                val path = call.argument<String>("path")
+                runCatching { signatureVerifier.getPackageIdentity(path) }
+                    .fold(result::success) { e -> result.error("identity_error", e.message, null) }
+            }
             "isDeviceOwner" -> result.success(deviceOwnerChecker.isDeviceOwner())
             "checkSilentInstallEligibility" -> {
                 val eligibility =

@@ -8,6 +8,7 @@ import 'package:digit_downloader/digit_downloader.dart' as downloads;
 
 import 'models/install_mode.dart';
 import 'models/installer_config.dart';
+import 'models/package_identity.dart';
 import 'models/update_manifest.dart';
 import 'platform_interface/digit_installer_platform.dart';
 import 'state/install_progress_event.dart';
@@ -73,7 +74,11 @@ class DigitInstaller {
       final headers = await config.headersBuilder?.call() ?? <String, String>{};
       final response = await _httpClient.get(config.manifestUrl, headers: headers);
       if (response.statusCode != 200) {
-        _emit(UpdateFailed(NetworkFailure('Unexpected status ${response.statusCode} fetching manifest')));
+        _emit(
+          UpdateFailed(
+            NetworkFailure('Unexpected status ${response.statusCode} fetching manifest', null, response.statusCode),
+          ),
+        );
         return;
       }
 
@@ -93,11 +98,25 @@ class DigitInstaller {
         return;
       }
 
-      _lastManifest = manifest;
+      // Nothing newer is offered, so an older manifest is never "refused".
       if (manifest.versionCode <= currentVersionCode) {
         _emit(UpdateUpToDate(currentVersion));
         return;
       }
+
+      final mismatch = targetMismatch(
+        expectedBaseUrl: config.expectedBaseUrl,
+        expectedTenantId: config.expectedTenantId,
+        baseUrl: manifest.baseUrl,
+        tenantId: manifest.tenantId,
+      );
+      if (mismatch != null) {
+        _emit(UpdateFailed(mismatch));
+        return;
+      }
+
+      // Only an accepted manifest can be downloaded.
+      _lastManifest = manifest;
       _emit(UpdateAvailable(manifest));
     } catch (e, st) {
       _emit(UpdateFailed(_mapNetworkError(e, st)));
@@ -114,6 +133,9 @@ class DigitInstaller {
       _emit(const UpdateFailed(UnsupportedPlatform(platform: 'web', operation: 'download')));
       return;
     }
+
+    // A file verified for an earlier manifest must not be installed for this one.
+    _lastFilePath = null;
 
     final request = downloads.DownloadRequest(
       url: manifest.downloadUrl,
@@ -138,7 +160,6 @@ class DigitInstaller {
         case downloads.DownloadPaused(:final progress):
           _emit(UpdatePaused(progress));
         case downloads.DownloadCompleted(:final filePath):
-          _lastFilePath = filePath;
           await _verify(filePath, manifest);
         case downloads.DownloadFailed(:final reason):
           _emit(UpdateFailed(_mapDownloadFailure(reason)));
@@ -150,19 +171,61 @@ class DigitInstaller {
     _emit(UpdateVerifying(filePath));
     final platform = DigitInstallerPlatform.instance;
 
-    if (manifest.signingCertSha256 != null && platform.supportsSignatureVerification) {
-      final actual = await platform.getApkSigningCertSha256(filePath);
-      if (actual == null || actual != manifest.signingCertSha256) {
-        _emit(
-          UpdateFailed(
-            SignatureMismatch(expectedSha256: manifest.signingCertSha256, actualSha256: actual ?? ''),
-          ),
-        );
-        return;
-      }
+    final UpdateFailure? failure;
+    try {
+      failure = await _verifyFailure(platform, filePath, manifest);
+    } catch (e, st) {
+      // Not a refusal: the file may be fine, so keep it for the next try.
+      _emit(UpdateFailed(UnknownFailure(e, st)));
+      return;
+    }
+    if (failure != null) {
+      await _deleteRejected(filePath);
+      _emit(UpdateFailed(failure));
+      return;
     }
 
+    // Only a verified file can be installed.
+    _lastFilePath = filePath;
     _emit(UpdateVerified(filePath, manifest));
+  }
+
+  Future<UpdateFailure?> _verifyFailure(
+    DigitInstallerPlatform platform,
+    String filePath,
+    UpdateManifest manifest,
+  ) async {
+    // Desktop and iOS cannot read or install an APK, so there is nothing to compare.
+    if (!platform.supportsSignatureVerification) return null;
+
+    final apk = await platform.getPackageIdentity(apkFilePath: filePath);
+    final installed = await platform.getPackageIdentity();
+    final mismatch = apkMismatch(
+      apk: apk,
+      installed: installed,
+      manifest: manifest,
+      expectedBaseUrl: config.expectedBaseUrl,
+      expectedTenantId: config.expectedTenantId,
+    );
+    if (mismatch != null) return mismatch;
+
+    if (manifest.signingCertSha256 != null) {
+      final actual = await platform.getApkSigningCertSha256(filePath);
+      if (actual == null || actual != manifest.signingCertSha256) {
+        return SignatureMismatch(expectedSha256: manifest.signingCertSha256, actualSha256: actual ?? '');
+      }
+    }
+    return null;
+  }
+
+  /// A refused APK must not stay in storage or be offered for install again.
+  Future<void> _deleteRejected(String filePath) async {
+    try {
+      final file = File(filePath);
+      if (await file.exists()) await file.delete();
+    } catch (_) {
+      // Best effort: the next download writes the same path again.
+    }
   }
 
   Future<void> pauseDownload() async {
@@ -224,7 +287,15 @@ class DigitInstaller {
       await platform.ensureNotificationPermission();
     }
 
-    final sizeBytes = await File(filePath).length();
+    final int sizeBytes;
+    try {
+      sizeBytes = await File(filePath).length();
+    } catch (e, st) {
+      // The verified file is gone (for example, app storage was cleared).
+      _lastFilePath = null;
+      _emit(UpdateFailed(UnknownFailure(e, st)));
+      return;
+    }
     await for (final event in platform.install(
       apkFilePath: filePath,
       sizeBytes: sizeBytes,
@@ -306,4 +377,66 @@ class DigitInstaller {
       downloads.DownloadUnknownFailure(:final error, :final stackTrace) => UnknownFailure(error, stackTrace),
     };
   }
+}
+
+/// Why an update built for [baseUrl] and [tenantId] must not reach this
+/// app, or null when it may. Only the expected values that are set are
+/// checked; a missing actual value counts as different.
+IdentityMismatch? targetMismatch({
+  required String? expectedBaseUrl,
+  required String? expectedTenantId,
+  required String? baseUrl,
+  required String? tenantId,
+}) {
+  for (final (field, expected, actual) in [
+    (IdentityField.baseUrl, expectedBaseUrl, baseUrl),
+    (IdentityField.tenantId, expectedTenantId, tenantId),
+  ]) {
+    if (expected == null) continue;
+    if (actual == null || _normalized(actual) != _normalized(expected)) {
+      return IdentityMismatch(field: field, expected: expected, actual: actual ?? '');
+    }
+  }
+  return null;
+}
+
+String _normalized(String value) => value.trim().replaceAll(RegExp(r'/+$'), '').toLowerCase();
+
+/// Why the downloaded APK must not replace the installed app, or null when
+/// it may. The package name and the server and tenant in the APK's own .env
+/// (covered by its signature, unlike the manifest) must be readable and the
+/// same. Certificates are compared only when Android returns both: when it
+/// does not, Android itself still refuses an update signed with another key.
+IdentityMismatch? apkMismatch({
+  required PackageIdentity? apk,
+  required PackageIdentity? installed,
+  required UpdateManifest manifest,
+  String? expectedBaseUrl,
+  String? expectedTenantId,
+}) {
+  if (apk == null || installed == null || apk.packageName != installed.packageName) {
+    return IdentityMismatch(
+      field: IdentityField.packageName,
+      expected: installed?.packageName ?? '',
+      actual: apk?.packageName ?? '',
+    );
+  }
+  final apkCert = apk.signingCertSha256;
+  final installedCert = installed.signingCertSha256;
+  if (apkCert != null && installedCert != null && apkCert != installedCert) {
+    return IdentityMismatch(field: IdentityField.signingCert, expected: installedCert, actual: apkCert);
+  }
+  if (apk.versionCode != manifest.versionCode) {
+    return IdentityMismatch(
+      field: IdentityField.versionCode,
+      expected: '${manifest.versionCode}',
+      actual: '${apk.versionCode}',
+    );
+  }
+  return targetMismatch(
+    expectedBaseUrl: expectedBaseUrl,
+    expectedTenantId: expectedTenantId,
+    baseUrl: apk.env?['BASE_URL'],
+    tenantId: apk.env?['TENANT_ID'],
+  );
 }

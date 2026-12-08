@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 
+import '../models/package_identity.dart';
 import '../state/install_progress_event.dart';
 import '../state/silent_install_eligibility.dart';
 import 'digit_installer_platform.dart';
@@ -40,6 +41,15 @@ class MethodChannelDigitInstaller extends DigitInstallerPlatform {
   @override
   Future<String?> getInstalledSigningCertSha256() {
     return _channel.invokeMethod<String>('getInstalledSigningCertSha256');
+  }
+
+  @override
+  Future<PackageIdentity?> getPackageIdentity({String? apkFilePath}) async {
+    final map = await _channel.invokeMapMethod<Object?, Object?>(
+      'getPackageIdentity',
+      {'path': apkFilePath},
+    );
+    return PackageIdentity.fromMap(map);
   }
 
   @override
