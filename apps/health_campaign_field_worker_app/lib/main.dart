@@ -27,6 +27,7 @@ import 'pages/error_boundary.dart';
 import 'router/app_router.dart';
 import 'utils/background_service.dart';
 import 'utils/environment_config.dart';
+import 'utils/project_config_refresh.dart';
 import 'utils/utils.dart';
 import 'widgets/db_error_handler.dart';
 
@@ -46,6 +47,16 @@ void main() async {
 
   Bloc.observer = AppBlocObserver();
   await AppSharedPreferences().init();
+  // Before isFirstLaunch is cleared below: a fresh install needs no refresh.
+  final build = '${info.version}+${info.buildNumber}';
+  if (configRefreshDue(
+    firstLaunch: AppSharedPreferences().isFirstLaunch,
+    lastRunBuild: AppSharedPreferences().lastRunBuild,
+    currentBuild: build,
+  )) {
+    await AppSharedPreferences().setConfigRefreshPending(true);
+  }
+  await AppSharedPreferences().setLastRunBuild(build);
   if (AppSharedPreferences().isFirstLaunch) {
     AppLogger.instance.info('App Launched First Time', title: 'main');
     await AppSharedPreferences().appLaunchedFirstTime();

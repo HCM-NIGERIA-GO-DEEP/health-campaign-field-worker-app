@@ -46,6 +46,24 @@ class AppSharedPreferences {
     );
   }
 
+  static const String lastRunBuildKey = 'lastRunBuild';
+  static const String configRefreshPendingKey = 'configRefreshPending';
+
+  /// `version+buildNumber` of the build that ran last. Survives an app
+  /// update; gone after clear storage.
+  String? get lastRunBuild => sharedPreferences.getString(lastRunBuildKey);
+
+  Future<void> setLastRunBuild(String build) =>
+      sharedPreferences.setString(lastRunBuildKey, build);
+
+  /// Set when the build changed; cleared once the project configs are
+  /// fetched again (see ProjectConfigRefresher).
+  bool get configRefreshPending =>
+      sharedPreferences.getBool(configRefreshPendingKey) ?? false;
+
+  Future<void> setConfigRefreshPending(bool pending) =>
+      sharedPreferences.setBool(configRefreshPendingKey, pending);
+
   int? getStockDownsyncTime(String key) => sharedPreferences.getInt(key);
 
   Future<void> setStockDownsyncTime(String key, int value) async {

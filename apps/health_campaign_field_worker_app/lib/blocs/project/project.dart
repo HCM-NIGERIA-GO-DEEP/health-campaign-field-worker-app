@@ -1,6 +1,5 @@
 // GENERATED using mason_cli
 import 'dart:async';
-import 'dart:convert';
 import 'dart:core';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
@@ -14,11 +13,11 @@ import 'package:digit_dss/digit_dss.dart';
 import 'package:digit_ui_components/utils/app_logger.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:isar/isar.dart';
 import 'package:recase/recase.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:survey_form/survey_form.dart';
 import 'package:transit_post/data/repositories/local/user_action.dart';
 import 'package:transit_post/data/repositories/remote/user_action.dart';
@@ -42,6 +41,7 @@ import '../../utils/background_service.dart';
 import '../../utils/download_image.dart';
 import '../../utils/environment_config.dart';
 import '../../utils/least_level_boundary_singleton.dart';
+import '../../utils/project_config_refresh.dart';
 import '../../utils/stock_calculation_utils.dart';
 import '../../utils/stock_downsync_cursor.dart';
 import '../../utils/utils.dart';
@@ -170,6 +170,32 @@ class ProjectBloc extends Bloc<ProjectEvent, ProjectState> {
         super(const ProjectState()) {
     on(_handleProjectInit);
     on(_handleProjectSelection);
+    // Offline at the first start after an update: retry the config refresh
+    // at each background-sync tick until it succeeds.
+    _syncTicks = FlutterBackgroundService()
+        .on('serviceRunning')
+        .listen((_) => configRefresher.refreshIfPending());
+  }
+
+  /// Fetches the project configs again after an app update; see
+  /// [ProjectConfigRefresher].
+  late final configRefresher = ProjectConfigRefresher(
+    mdmsRepository: mdmsRepository,
+    isar: isar,
+    localSecureStore: localSecureStore,
+    isOnline: () async {
+      final result = await Connectivity().checkConnectivity();
+      return result.contains(ConnectivityResult.wifi) ||
+          result.contains(ConnectivityResult.mobile);
+    },
+  );
+
+  StreamSubscription<Map<String, dynamic>?>? _syncTicks;
+
+  @override
+  Future<void> close() async {
+    await _syncTicks?.cancel();
+    return super.close();
   }
 
   FutureOr<void> _handleProjectInit(
@@ -200,6 +226,8 @@ class ProjectBloc extends Bloc<ProjectEvent, ProjectState> {
       await _loadOnline(emit);
     } else {
       await _loadOffline(emit);
+      // Not awaited: the user goes on with the cached configs meanwhile.
+      unawaited(configRefresher.refreshIfPending());
     }
   }
 
@@ -803,45 +831,18 @@ class ProjectBloc extends Bloc<ProjectEvent, ProjectState> {
         debugPrint(e.toString());
       }
 
-      String? campaignID = event.model.referenceID;
-      var projectTypeString = event.model.projectType;
-
-      if (projectTypeString == "SMC-RI" &&
-          envConfig.variables.smcRiCampaignId != "") {
-        campaignID = envConfig.variables.smcRiCampaignId;
-      }
-      if (projectTypeString == "ORS-Zinc" &&
-          envConfig.variables.orsZincCampaignId != "") {
-        campaignID = envConfig.variables.orsZincCampaignId;
-      }
+      final campaignID = campaignIdFor(
+        event.model,
+        smcRiCampaignId: envConfig.variables.smcRiCampaignId,
+        orsZincCampaignId: envConfig.variables.orsZincCampaignId,
+      );
 
       try {
-        final formConfigResult = await mdmsRepository.searchMDMS(
-          envConfig.variables.mdmsApiPath,
-          MdmsRequestModel(
-            mdmsCriteria: MdmsCriteriaModel(
-              tenantId: envConfig.variables.tenantId,
-              moduleDetails: [
-                MdmsModuleDetailModel(
-                  moduleName: 'HCM-ADMIN-CONSOLE',
-                  masterDetails: [
-                    MdmsMasterDetailModel(
-                      'FormConfig',
-                      filter:
-                          "[?(@.project=='$campaignID' && @.isSelected==true)]",
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ).toJson(),
+        // All configs fetched and enriched first, then one write: a failure
+        // leaves the cached configs as they were.
+        await storeFormConfigs(
+          await configRefresher.fetchFormConfigs(campaignID),
         );
-
-        final formConfigs = formConfigResult['HCM-ADMIN-CONSOLE']['FormConfig'];
-
-        for (final config in formConfigs) {
-          await enrichFormSchemasWithEnumsForForms(config);
-        }
       } catch (e) {
         emit(
           state.copyWith(
@@ -893,17 +894,10 @@ class ProjectBloc extends Bloc<ProjectEvent, ProjectState> {
         isar,
       );
 
-      String? additionalProjectTypeId =
-          event.model.additionalDetails?.projectType?.id;
-
-      final selectedProjectType = projectType.projectTypeWrapper?.projectTypes
-          .where(
-            (element) =>
-                element.id ==
-                (additionalProjectTypeId ?? event.model.projectTypeId),
-          )
-          .toList()
-          .firstOrNull;
+      final selectedProjectType = projectTypeFor(
+        event.model,
+        projectType.projectTypeWrapper?.projectTypes,
+      );
       final currentRunningCycle = selectedProjectType?.cycles
           ?.where(
             (e) =>
@@ -913,17 +907,12 @@ class ProjectBloc extends Bloc<ProjectEvent, ProjectState> {
           )
           .firstOrNull;
 
-      final cycles = List<Cycle>.from(
-        selectedProjectType?.cycles ?? [],
-      );
-      cycles.sort((a, b) => a.id.compareTo(b.id));
-
       await _loadSummaryReportData(
         project: event.model,
         selectedProjectType: selectedProjectType,
       );
 
-      final reqProjectType = selectedProjectType?.copyWith(cycles: cycles);
+      final reqProjectType = withCyclesSorted(selectedProjectType);
 
       final rowversionList = await isar.rowVersionLists
           .filter()
@@ -1000,6 +989,8 @@ class ProjectBloc extends Bloc<ProjectEvent, ProjectState> {
             .setAllProjectTypes(projectType.projectTypeWrapper?.projectTypes);
       }
       await localSecureStore.setProjectSetUpComplete(event.model.id, true);
+      // This setup fetched the configs an update refresh would fetch.
+      await AppSharedPreferences().setConfigRefreshPending(false);
     } catch (_) {
       emit(state.copyWith(
         selectedProject: event.model,
@@ -1310,122 +1301,6 @@ class ProjectBloc extends Bloc<ProjectEvent, ProjectState> {
     } catch (e) {
       debugPrint('Stock balance downsync error: $e');
     }
-  }
-
-  Future<void> storeSchema(dynamic schemaJson) async {
-    final prefs = await SharedPreferences.getInstance();
-    const schemaKey = 'app_config_schemas';
-
-    // Get the unique name and version from schema
-    final schemaName = schemaJson['name'];
-
-    // Load existing schemas
-    final existingSchemasRaw = prefs.getString(schemaKey);
-    final Map<String, dynamic> existingSchemas =
-        existingSchemasRaw != null ? json.decode(existingSchemasRaw) : {};
-
-    final updatedEntry = {
-      'data': schemaJson,
-    };
-
-    // Update the map
-    existingSchemas[schemaName] = updatedEntry;
-
-    // Save updated schemas
-    await prefs.setString(schemaKey, json.encode(existingSchemas));
-  }
-
-  Future<void> enrichFormSchemasWithEnumsForForms(
-    dynamic formConfigs,
-  ) async {
-    // Filter only FORM type screens
-    final formTypeConfigs = formConfigs['flows']
-        .where((config) => config['screenType'] == 'FORM')
-        .toList();
-
-    // Nothing to enrich
-    if (formTypeConfigs.isEmpty) {
-      await storeSchema(formConfigs);
-      return;
-    }
-
-    // Collect all module.master pairs across all form pages
-    final Map<String, Set<String>> moduleToMasters = {};
-
-    for (final formConfig in formTypeConfigs) {
-      final pages = formConfig['pages'] ?? [];
-      for (final page in pages) {
-        final properties = page['properties'] ?? [];
-        for (final property in properties) {
-          final schemaCode = property['schemaCode'];
-          if (schemaCode != null && schemaCode.toString().isNotEmpty) {
-            final parts = schemaCode.split('.');
-            if (parts.length == 2) {
-              final module = parts[0];
-              final master = parts[1];
-              moduleToMasters.putIfAbsent(module, () => <String>{}).add(master);
-            }
-          }
-        }
-      }
-    }
-
-    // ✅ If no schemaCode found, just store as-is
-    if (moduleToMasters.isEmpty) {
-      await storeSchema(formConfigs);
-      return;
-    }
-
-    // Prepare module details for MDMS request
-    final moduleDetails = moduleToMasters.entries.map((entry) {
-      return MdmsModuleDetailModel(
-        moduleName: entry.key,
-        masterDetails:
-            entry.value.map((m) => MdmsMasterDetailModel(m)).toList(),
-      );
-    }).toList();
-
-    // Fetch all master data in a single MDMS call
-    final mdmsResponse = await mdmsRepository.searchMDMS(
-      envConfig.variables.mdmsApiPath,
-      MdmsRequestModel(
-        mdmsCriteria: MdmsCriteriaModel(
-          tenantId: envConfig.variables.tenantId,
-          moduleDetails: moduleDetails,
-        ),
-      ).toJson(),
-    );
-
-    // ✅ Now enrich all FORM screens with enums
-    for (final formConfig in formTypeConfigs) {
-      final pages = formConfig['pages'] ?? [];
-      for (final page in pages) {
-        final properties = page['properties'] ?? [];
-        for (final property in properties) {
-          final schemaCode = property['schemaCode'];
-          if (schemaCode != null && schemaCode.toString().isNotEmpty) {
-            final parts = schemaCode.split('.');
-            if (parts.length == 2) {
-              final module = parts[0];
-              final master = parts[1];
-              final enumValues = mdmsResponse[module]?[master];
-
-              if (enumValues != null) {
-                property['enums'] = enumValues
-                    .map((e) => {
-                          'code': e['code'],
-                          'name': e['name'] ?? e['code'],
-                        })
-                    .toList();
-              }
-            }
-          }
-        }
-      }
-    }
-
-    // ✅ Finally, store the full formConfigs (including updated FORM ones)
-    await storeSchema(formConfigs);
   }
 
   FutureOr<int> _getBatchSize() async {
