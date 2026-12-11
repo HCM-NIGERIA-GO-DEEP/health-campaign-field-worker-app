@@ -141,6 +141,14 @@ class DigitInstallerPlugin :
                 sessionManager.abandonSession(sessionId)
                 result.success(null)
             }
+            "openInstallConfirmation" -> {
+                val sessionId = call.argument<Int>("sessionId")
+                if (sessionId == null) {
+                    result.error("invalid_args", "sessionId is required", null)
+                    return
+                }
+                result.success(sessionManager.openConfirmation(sessionId, activity))
+            }
             else -> result.notImplemented()
         }
     }

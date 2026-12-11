@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import io.flutter.plugin.common.EventChannel
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Receives the result of a [PackageInstaller.Session.commit] broadcast.
@@ -23,6 +24,14 @@ class InstallResultReceiver : BroadcastReceiver() {
 
     companion object {
         var eventSink: EventChannel.EventSink? = null
+
+        /**
+         * Android's confirmation screen of each session that waits for the
+         * user. Android sends nothing when that screen is left with Home or
+         * hidden behind the app, so it is kept here to be shown again
+         * ([InstallSessionManager.openConfirmation]).
+         */
+        val pendingConfirmations = ConcurrentHashMap<Int, Intent>()
     }
 
     @Suppress("DEPRECATION")
@@ -33,11 +42,18 @@ class InstallResultReceiver : BroadcastReceiver() {
 
         if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
             val confirmIntent = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
-            confirmIntent?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            confirmIntent?.let { context.startActivity(it) }
+            if (confirmIntent != null) {
+                confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                pendingConfirmations[sessionId] = confirmIntent
+                // Android can refuse to open it (for example while the app
+                // is in the background); the app then offers it again.
+                runCatching { context.startActivity(confirmIntent) }
+            }
+            eventSink?.success(mapOf("sessionId" to sessionId, "kind" to "waitingForUser"))
             return
         }
 
+        pendingConfirmations.remove(sessionId)
         eventSink?.success(
             mapOf(
                 "sessionId" to sessionId,

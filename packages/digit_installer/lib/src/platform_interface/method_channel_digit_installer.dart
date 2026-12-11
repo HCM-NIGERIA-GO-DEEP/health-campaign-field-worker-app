@@ -108,6 +108,10 @@ class MethodChannelDigitInstaller extends DigitInstallerPlatform {
               controller.add(InstallProgress((map['progress'] as num).toDouble()));
               return;
             }
+            if (map['kind'] == 'waitingForUser') {
+              controller.add(InstallWaitingForUser(map['sessionId'] as int));
+              return;
+            }
 
             final status = map['status'] as int;
             if (status == 0) {
@@ -142,4 +146,12 @@ class MethodChannelDigitInstaller extends DigitInstallerPlatform {
 
     return controller.stream;
   }
+
+  @override
+  Future<bool> openInstallConfirmation(int sessionId) async {
+    return (await _channel.invokeMethod<bool>('openInstallConfirmation', {'sessionId': sessionId})) ?? false;
+  }
+
+  @override
+  Future<void> abandonInstall(int sessionId) => _channel.invokeMethod('abandonSession', {'sessionId': sessionId});
 }

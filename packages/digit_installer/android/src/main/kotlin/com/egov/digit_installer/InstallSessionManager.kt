@@ -1,5 +1,6 @@
 package com.egov.digit_installer
 
+import android.app.Activity
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -49,11 +50,10 @@ class InstallSessionManager(private val context: Context) : EventChannel.StreamH
                     sessionId: Int,
                     progress: Float,
                 ) {
-                    // This phase (verification + apply, post-commit) picks
-                    // up where the copy phase in commitSession() left off,
-                    // so it's rescaled into the remaining share instead of
-                    // restarting the progress bar from zero.
-                    postProgress(sessionId, COPY_PHASE_WEIGHT + (1f - COPY_PHASE_WEIGHT) * progress)
+                    // Only the install share: the copy phase in
+                    // commitSession() already reports the writes, and
+                    // mixing both made the bar jump back and forth.
+                    installPhaseProgress(progress, COPY_PHASE_WEIGHT)?.let { postProgress(sessionId, it) }
                 }
 
                 override fun onFinished(
@@ -96,6 +96,10 @@ class InstallSessionManager(private val context: Context) : EventChannel.StreamH
         sizeBytes: Long,
         silent: Boolean,
     ): Int {
+        // A session left by an earlier try (its confirmation screen left
+        // with Home, or the app restarted while it waited) would otherwise
+        // keep a second confirmation screen alive. Only one install runs.
+        for (old in packageInstaller.mySessions) abandonSession(old.sessionId)
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
         if (sizeBytes > 0) params.setSize(sizeBytes)
         if (silent && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -165,11 +169,34 @@ class InstallSessionManager(private val context: Context) : EventChannel.StreamH
     }
 
     fun abandonSession(sessionId: Int) {
+        InstallResultReceiver.pendingConfirmations.remove(sessionId)
         try {
-            packageInstaller.openSession(sessionId).abandon()
+            // Unlike openSession(id).abandon(), this also works for a
+            // committed session that waits for the user.
+            packageInstaller.abandonSession(sessionId)
         } catch (_: Exception) {
-            // Session already gone (committed/abandoned) — nothing else to do.
+            // Session already gone (installed/abandoned) — nothing else to do.
         }
+    }
+
+    /**
+     * Shows Android's confirmation screen of [sessionId] again. False when
+     * the session no longer waits for the user (nothing kept, or Android
+     * dropped the session), so the caller can offer the install again.
+     */
+    fun openConfirmation(
+        sessionId: Int,
+        activity: Activity?,
+    ): Boolean {
+        val confirmIntent = InstallResultReceiver.pendingConfirmations[sessionId] ?: return false
+        if (packageInstaller.getSessionInfo(sessionId) == null) {
+            InstallResultReceiver.pendingConfirmations.remove(sessionId)
+            return false
+        }
+        mainHandler.post {
+            runCatching { (activity ?: context).startActivity(confirmIntent) }
+        }
+        return true
     }
 
     fun dispose() {
@@ -187,4 +214,26 @@ class InstallSessionManager(private val context: Context) : EventChannel.StreamH
          */
         const val COPY_PHASE_WEIGHT = 0.5f
     }
+}
+
+/**
+ * Share of Android's own session progress spent on the bytes written into
+ * the session (AOSP PackageInstallerSession.computeProgressLocked: writes
+ * 0–0.8, install 0.8–1). The install share only moves after the user
+ * confirms, so a session that waits for the user sits at exactly this value.
+ */
+internal const val SESSION_WRITE_SHARE = 0.8f
+
+/**
+ * Android's session [sessionProgress] as overall progress after a copy
+ * phase of [copyPhaseWeight], or null while it only counts written bytes,
+ * which the copy phase reports itself.
+ */
+internal fun installPhaseProgress(
+    sessionProgress: Float,
+    copyPhaseWeight: Float,
+): Float? {
+    if (sessionProgress <= SESSION_WRITE_SHARE) return null
+    val installed = ((sessionProgress - SESSION_WRITE_SHARE) / (1f - SESSION_WRITE_SHARE)).coerceAtMost(1f)
+    return copyPhaseWeight + (1f - copyPhaseWeight) * installed
 }

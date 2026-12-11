@@ -22,7 +22,13 @@ class DigitInstallerConfig {
     this.backgroundDownloadMode = BackgroundDownloadMode.systemManaged,
     this.expectedBaseUrl,
     this.expectedTenantId,
+    this.checkTimeout = const Duration(seconds: 15),
   });
+
+  /// How long a manifest fetch may take. Without a limit, a connection
+  /// with no data (weak signal, wifi without internet) keeps the check
+  /// running for minutes. Ends in a `NetworkFailure` without a status code.
+  final Duration checkTimeout;
 
   final Uri manifestUrl;
 

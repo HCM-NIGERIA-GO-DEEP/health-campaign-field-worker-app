@@ -11,6 +11,7 @@ import 'package:sync_service/blocs/sync/sync.dart';
 
 import '../utils/extensions/extensions.dart';
 import 'app_update_controller.dart';
+import 'update_decisions.dart';
 
 /// Home-screen card that only appears while there's an update to act on —
 /// available, downloading, ready to install, or a failed download/install.
@@ -36,15 +37,42 @@ class _InstallerCardState extends State<InstallerCard> {
   Future<int?> _pendingRecords() =>
       context.read<SyncBloc>().pendingSyncCount(context.loggedInUserUuid);
 
-  Future<void> _install() => _whenSynced(_controller.install);
+  /// Every tap goes through the controller: internet first, then a fresh
+  /// check that the release on the card is still the one offered.
+  Future<void> _run(UpdateAction action, {UpdateManifest? shownAtTap}) async {
+    final shown = shownAtTap ?? _controller.manifest;
+    final result = await _controller.runAction(
+      action,
+      pendingRecords: _pendingRecords,
+      shownAtTap: shown,
+    );
+    if (!mounted) return;
+    if (result.outcome == UpdateOutcome.recordsWaiting) {
+      final installAnyway = await _askInstallAnyway(result.pending);
+      // Checked again after the popup: it can stay open a long time.
+      if (installAnyway && mounted) {
+        await _run(UpdateAction.installAnyway, shownAtTap: shown);
+      }
+      return;
+    }
+    final message =
+        actionMessage(result.outcome, version: _controller.manifest?.version);
+    if (message == null) return;
+    Toast.showToast(
+      context,
+      message: message,
+      type: switch (result.outcome) {
+        UpdateOutcome.newer ||
+        UpdateOutcome.replaced ||
+        UpdateOutcome.upToDate ||
+        UpdateOutcome.notFound =>
+          ToastType.info,
+        _ => ToastType.error,
+      },
+    );
+  }
 
-  Future<void> _retry() => _whenSynced(_controller.retry);
-
-  Future<void> _whenSynced(
-    Future<int?> Function(PendingRecordCount) action,
-  ) async {
-    final pending = await action(_pendingRecords);
-    if (pending == 0 || !mounted) return;
+  Future<bool> _askInstallAnyway(int? pending) async {
     // Bring the card's count up to date, then say why nothing happened.
     context.read<SyncBloc>().add(SyncRefreshEvent(context.loggedInUserUuid));
     // A record the server keeps rejecting never leaves the count, so a
@@ -74,7 +102,7 @@ class _InstallerCardState extends State<InstallerCard> {
         ],
       ),
     );
-    if (installAnyway == true) await _controller.installAnyway();
+    return installAnyway == true;
   }
 
   @override
@@ -104,16 +132,28 @@ class _InstallerCardState extends State<InstallerCard> {
                   children: [...previous, if (current != null) current],
                 ),
                 child: _StateView(
-                  key: ValueKey((state.runtimeType, checkingExistingDownload)),
+                  key: ValueKey((
+                    state.runtimeType,
+                    checkingExistingDownload,
+                    _controller.fromSaved,
+                  )),
                   state: state,
                   installer: installer,
                   manifest: _controller.manifest,
                   checkingExistingDownload: checkingExistingDownload,
-                  onInstall: _install,
-                  onRetry: _retry,
+                  fromSaved: _controller.fromSaved,
+                  savedFileReady: _controller.savedFileReady,
+                  busy: _controller.busy,
+                  onDownload: () => _run(UpdateAction.download),
+                  onInstall: () => _run(UpdateAction.install),
+                  onRetry: () => _run(UpdateAction.retry),
+                  onOpenInstallScreen: _controller.openInstallConfirmation,
+                  onCancelInstall: _controller.cancelInstall,
                 ),
               ),
             ),
+            if (_controller.checkingBeforeAction)
+              const _ProgressView(label: 'Checking for the latest version…'),
           ],
         );
       },
@@ -125,30 +165,33 @@ class _InstallerCardState extends State<InstallerCard> {
 /// toast, since the card itself stays hidden unless there's an update.
 Future<void> checkForUpdateFromMenu(BuildContext context) async {
   final controller = AppUpdateController.instance;
-  final state = await controller.checkForUpdate();
+  final outcome = await controller.checkNow();
   if (!context.mounted) return;
 
-  final (message, type) = switch (state) {
-    UpdateFailed(reason: final IdentityMismatch reason) => (
-        'An update was found but refused. ${_identityMessage(reason)}',
+  final state = controller.state;
+  final message = outcome == UpdateOutcome.refused &&
+          state is UpdateFailed &&
+          state.reason is IdentityMismatch
+      ? 'An update was found but refused. '
+          '${_identityMessage(state.reason as IdentityMismatch)}'
+      : menuMessage(
+          outcome,
+          cardShown: controller.isVisible,
+          version: controller.manifest?.version,
+          currentVersion: controller.packageInfo?.version ?? '',
+        );
+  Toast.showToast(
+    context,
+    message: message,
+    type: switch (outcome) {
+      UpdateOutcome.upToDate => ToastType.success,
+      UpdateOutcome.noInternet ||
+      UpdateOutcome.unreachable ||
+      UpdateOutcome.refused =>
         ToastType.error,
-      ),
-    UpdateUpToDate(:final currentVersion) => (
-        "You're on the latest version ($currentVersion)",
-        ToastType.success,
-      ),
-    _ when controller.isVisible => (
-        'Version ${controller.manifest?.version ?? ''} is available. '
-            'Open Home to update.',
-        ToastType.info,
-      ),
-    _ => (
-        "Couldn't check for updates. Check your internet connection and "
-            'try again.',
-        ToastType.error,
-      ),
-  };
-  Toast.showToast(context, message: message, type: type);
+      _ => ToastType.info,
+    },
+  );
 }
 
 class _Header extends StatelessWidget {
@@ -205,8 +248,14 @@ class _StateView extends StatelessWidget {
     required this.installer,
     required this.manifest,
     required this.checkingExistingDownload,
+    required this.fromSaved,
+    required this.savedFileReady,
+    required this.busy,
+    required this.onDownload,
     required this.onInstall,
     required this.onRetry,
+    required this.onOpenInstallScreen,
+    required this.onCancelInstall,
   });
 
   final UpdateState state;
@@ -216,8 +265,18 @@ class _StateView extends StatelessWidget {
   /// See [AppUpdateController.checkingExistingDownload].
   final bool checkingExistingDownload;
 
+  /// See [AppUpdateController.fromSaved] and [AppUpdateController.savedFileReady].
+  final bool fromSaved;
+  final bool savedFileReady;
+
+  /// A tap is being handled: buttons are disabled.
+  final bool busy;
+
+  final VoidCallback onDownload;
   final VoidCallback onInstall;
   final VoidCallback onRetry;
+  final VoidCallback onOpenInstallScreen;
+  final VoidCallback onCancelInstall;
 
   /// "Version 1.2.3" when the in-flight manifest is known, else a generic
   /// fallback — keeps every in-progress label naming what's being fetched.
@@ -237,7 +296,14 @@ class _StateView extends StatelessWidget {
         const SizedBox.shrink(),
       UpdateAvailable(:final manifest) => checkingExistingDownload
           ? const _ProgressView(label: 'Checking for a previous download…')
-          : _AvailableView(manifest: manifest, onDownload: installer.download),
+          : _AvailableView(
+              manifest: manifest,
+              fromSaved: fromSaved,
+              savedFileReady: savedFileReady,
+              busy: busy,
+              onDownload: onDownload,
+              onInstall: onInstall,
+            ),
       UpdateInitializing() => const _ProgressView(label: 'Preparing download…'),
       UpdateDownloading(:final progress) => _ProgressView(
           label: 'Downloading ${_versionLabel('update')}',
@@ -260,12 +326,32 @@ class _StateView extends StatelessWidget {
           _ActionButton(
             label: 'Resume download',
             icon: Icons.play_arrow,
-            onPressed: installer.download,
+            enabled: !busy,
+            onPressed: onDownload,
           ),
         ]),
       UpdateVerifying() => const _ProgressView(label: 'Verifying download…'),
       UpdateVerified(:final manifest) =>
-        _VerifiedView(manifest: manifest, onInstall: onInstall),
+        _VerifiedView(manifest: manifest, busy: busy, onInstall: onInstall),
+      // Android may show nothing and report nothing (its screen left with
+      // Home or hidden behind the app), so the card offers a way on.
+      UpdateInstalling(waitingForUser: true) => _Section(children: [
+          _BodyText(
+            'Confirm the update of ${_versionLabel('the app')} on the '
+            'Android screen. If you cannot see that screen, open it again.',
+          ),
+          _ActionButton(
+            label: 'Open install screen',
+            icon: Icons.open_in_new,
+            onPressed: onOpenInstallScreen,
+          ),
+          _ActionButton(
+            label: 'Cancel install',
+            icon: Icons.close,
+            type: DigitButtonType.secondary,
+            onPressed: onCancelInstall,
+          ),
+        ]),
       UpdateInstalling(:final fraction) => _ProgressView(
           label: 'Installing ${_versionLabel('update')}',
           fraction: fraction,
@@ -273,6 +359,7 @@ class _StateView extends StatelessWidget {
       UpdateFailed(:final reason) => _FailureView(
           reason: reason,
           installer: installer,
+          busy: busy,
           onRetry: onRetry,
         ),
     };
@@ -284,9 +371,14 @@ class _StateView extends StatelessWidget {
 /// wait, asks before installing anyway, so a stale count here never lets an
 /// install through unasked.
 class _VerifiedView extends StatelessWidget {
-  const _VerifiedView({required this.manifest, required this.onInstall});
+  const _VerifiedView({
+    required this.manifest,
+    required this.busy,
+    required this.onInstall,
+  });
 
   final UpdateManifest manifest;
+  final bool busy;
   final VoidCallback onInstall;
 
   @override
@@ -312,6 +404,7 @@ class _VerifiedView extends StatelessWidget {
           _ActionButton(
             label: 'Install now',
             icon: Icons.install_mobile,
+            enabled: !busy,
             onPressed: onInstall,
           ),
         ]);
@@ -342,10 +435,26 @@ String _identityMessage(IdentityMismatch reason) => switch (reason.field) {
 /// Shown for [UpdateAvailable]: what's new, how big it is, and whether it's
 /// required — enough for a field worker on metered data to decide now.
 class _AvailableView extends StatelessWidget {
-  const _AvailableView({required this.manifest, required this.onDownload});
+  const _AvailableView({
+    required this.manifest,
+    required this.fromSaved,
+    required this.savedFileReady,
+    required this.busy,
+    required this.onDownload,
+    required this.onInstall,
+  });
 
   final UpdateManifest manifest;
+
+  /// Found in an earlier run and not yet confirmed: every action needs
+  /// internet first, so the card says so before the tap.
+  final bool fromSaved;
+
+  /// The saved release's file is already on the phone.
+  final bool savedFileReady;
+  final bool busy;
   final VoidCallback onDownload;
+  final VoidCallback onInstall;
 
   @override
   Widget build(BuildContext context) {
@@ -384,12 +493,32 @@ class _AvailableView extends StatelessWidget {
           const SizedBox(height: spacer3),
           _ReleaseNotes(releaseNotes),
         ],
+        if (fromSaved) ...[
+          const SizedBox(height: spacer3),
+          InfoCard(
+            type: InfoType.info,
+            title: savedFileReady ? 'Downloaded' : 'Found earlier',
+            description: savedFileReady
+                ? 'Version ${manifest.version} is on this phone. Internet is '
+                    'needed to check it is still the latest, then install.'
+                : 'Internet is needed to download this update.',
+            capitalizedLetter: false,
+          ),
+        ],
         const SizedBox(height: spacer4),
-        _ActionButton(
-          label: 'Download update',
-          icon: Icons.download,
-          onPressed: onDownload,
-        ),
+        fromSaved && savedFileReady
+            ? _ActionButton(
+                label: 'Install now',
+                icon: Icons.install_mobile,
+                enabled: !busy,
+                onPressed: onInstall,
+              )
+            : _ActionButton(
+                label: 'Download update',
+                icon: Icons.download,
+                enabled: !busy,
+                onPressed: onDownload,
+              ),
       ],
     );
   }
@@ -518,11 +647,13 @@ class _FailureView extends StatelessWidget {
   const _FailureView({
     required this.reason,
     required this.installer,
+    required this.busy,
     required this.onRetry,
   });
 
   final UpdateFailure reason;
   final DigitInstaller installer;
+  final bool busy;
   final VoidCallback onRetry;
 
   String _title(UpdateFailure reason) => switch (reason) {
@@ -536,9 +667,11 @@ class _FailureView extends StatelessWidget {
   /// so a new [UpdateFailure] variant fails to compile here instead of
   /// silently falling back to a raw `toString()`.
   String _message(UpdateFailure reason) => switch (reason) {
-        NetworkFailure(:final message) =>
-          "Couldn't reach the update server. Check your internet connection "
-              'and try again.\n($message)',
+        // Only downloads show failures on the card; the download keeps
+        // what it has and continues from there.
+        NetworkFailure() =>
+          'The internet connection was lost. Tap Try again to continue the '
+              'download from where it stopped.',
         ManifestParseFailure() =>
           'The update information from the server was malformed.',
         ChecksumMismatch() =>
@@ -586,6 +719,7 @@ class _FailureView extends StatelessWidget {
         _ActionButton(
           label: 'Try again',
           icon: Icons.refresh,
+          enabled: !busy,
           onPressed: onRetry,
         ),
     ]);
@@ -638,12 +772,14 @@ class _ActionButton extends StatelessWidget {
     required this.icon,
     required this.onPressed,
     this.type = DigitButtonType.primary,
+    this.enabled = true,
   });
 
   final String label;
   final IconData icon;
   final VoidCallback onPressed;
   final DigitButtonType type;
+  final bool enabled;
 
   @override
   Widget build(BuildContext context) {
@@ -653,6 +789,7 @@ class _ActionButton extends StatelessWidget {
       type: type,
       size: DigitButtonSize.large,
       mainAxisSize: MainAxisSize.max,
+      isDisabled: !enabled,
       onPressed: onPressed,
     );
   }

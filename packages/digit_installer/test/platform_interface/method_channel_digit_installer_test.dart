@@ -146,4 +146,47 @@ void main() {
     expect(events.single, isA<InstallFailed>());
     expect((events.single as InstallFailed).userCancelled, isTrue);
   });
+
+  test('install() maps "waitingForUser" of its own session to InstallWaitingForUser', () async {
+    messenger.setMockStreamHandler(
+      eventChannel,
+      MockStreamHandler.inline(
+        onListen: (arguments, events) {
+          events.success({'sessionId': 99, 'kind': 'waitingForUser'});
+          events.success({'sessionId': 42, 'kind': 'progress', 'progress': 0.5});
+          events.success({'sessionId': 42, 'kind': 'waitingForUser'});
+          events.success({'sessionId': 42, 'kind': 'status', 'status': 0});
+        },
+      ),
+    );
+
+    final events = await platform.install(apkFilePath: '/tmp/app.apk', sizeBytes: 100, silent: false, reopenAfterInstall: false).toList();
+
+    expect(events.length, 3, reason: 'the other session is filtered out');
+    expect(events[1], isA<InstallWaitingForUser>());
+    expect((events[1] as InstallWaitingForUser).sessionId, 42);
+    expect(events[2], isA<InstallSucceeded>());
+  });
+
+  test('openInstallConfirmation sends the session and returns the native answer', () async {
+    messenger.setMockMethodCallHandler(methodChannel, (call) async {
+      log.add(call);
+      return call.method == 'openInstallConfirmation' && (call.arguments as Map)['sessionId'] == 42;
+    });
+
+    expect(await platform.openInstallConfirmation(42), isTrue);
+    expect(await platform.openInstallConfirmation(7), isFalse);
+    expect(log.first.method, 'openInstallConfirmation');
+  });
+
+  test('openInstallConfirmation reads a null answer as false', () async {
+    messenger.setMockMethodCallHandler(methodChannel, (call) async => null);
+    expect(await platform.openInstallConfirmation(42), isFalse);
+  });
+
+  test('abandonInstall calls abandonSession with the session', () async {
+    await platform.abandonInstall(42);
+    expect(log.single.method, 'abandonSession');
+    expect((log.single.arguments as Map)['sessionId'], 42);
+  });
 }

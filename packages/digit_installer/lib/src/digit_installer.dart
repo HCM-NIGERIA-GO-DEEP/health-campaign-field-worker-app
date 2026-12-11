@@ -41,6 +41,14 @@ class DigitInstaller {
   UpdateManifest? _lastManifest;
   String? _lastFilePath;
 
+  /// The running [install]'s events, and the end of that [install] call.
+  StreamSubscription<InstallProgressEvent>? _installEvents;
+  Completer<void>? _installDone;
+
+  /// The install session that waits for the user on Android's screen.
+  int? _waitingSessionId;
+  double _installFraction = 0;
+
   Stream<UpdateState> get updates => _stateController.stream;
 
   UpdateManifest? get lastManifest => _lastManifest;
@@ -52,7 +60,24 @@ class DigitInstaller {
   /// via this path.
   String? get lastFilePath => _lastFilePath;
 
-  String _taskIdFor(UpdateManifest manifest) => 'digit_installer.${manifest.versionCode}.${manifest.sha256}';
+  /// The download task (and file name) for [manifest]'s update file.
+  static String taskIdFor(UpdateManifest manifest) => '$taskIdPrefix${manifest.versionCode}.${manifest.sha256}';
+
+  /// Start of every update file name this package downloads.
+  static const taskIdPrefix = 'digit_installer.';
+
+  String _taskIdFor(UpdateManifest manifest) => taskIdFor(manifest);
+
+  /// Makes [manifest] the update that [download] and [install] act on. A
+  /// file verified for another release is forgotten, so [install] can never
+  /// put an old file in under a new release's name.
+  void adopt(UpdateManifest manifest) {
+    final previous = _lastManifest;
+    if (previous == null || _taskIdFor(previous) != _taskIdFor(manifest)) {
+      _lastFilePath = null;
+    }
+    _lastManifest = manifest;
+  }
 
   /// Whether [manifest]'s update file is already downloaded and
   /// checksum-verified at its expected destination — e.g. left over from a
@@ -70,39 +95,36 @@ class DigitInstaller {
 
   Future<void> checkForUpdate({required int currentVersionCode, required String currentVersion}) async {
     _emit(const UpdateChecking());
+    final result = await fetchLatest(currentVersionCode: currentVersionCode, currentVersion: currentVersion);
+    // Only an accepted manifest can be downloaded.
+    if (result is UpdateAvailable) adopt(result.manifest);
+    _emit(result);
+  }
+
+  /// Fetches the manifest and says what it offers — [UpdateAvailable],
+  /// [UpdateUpToDate] or [UpdateFailed] — without emitting anything or
+  /// changing what [download] and [install] act on. A host that must decide
+  /// before acting (is it still the release on screen?) calls this, then
+  /// [adopt]. Gives up after [DigitInstallerConfig.checkTimeout].
+  Future<UpdateState> fetchLatest({required int currentVersionCode, required String currentVersion}) async {
     try {
       final headers = await config.headersBuilder?.call() ?? <String, String>{};
-      final response = await _httpClient.get(config.manifestUrl, headers: headers);
+      final response = await _httpClient.get(config.manifestUrl, headers: headers).timeout(config.checkTimeout);
       if (response.statusCode != 200) {
-        _emit(
-          UpdateFailed(
-            NetworkFailure('Unexpected status ${response.statusCode} fetching manifest', null, response.statusCode),
-          ),
+        return UpdateFailed(
+          NetworkFailure('Unexpected status ${response.statusCode} fetching manifest', null, response.statusCode),
         );
-        return;
-      }
-
-      final Map<String, dynamic> json;
-      try {
-        json = jsonDecode(response.body) as Map<String, dynamic>;
-      } catch (e) {
-        _emit(UpdateFailed(ManifestParseFailure(e.toString())));
-        return;
       }
 
       final UpdateManifest manifest;
       try {
-        manifest = UpdateManifest.fromJson(json);
+        manifest = UpdateManifest.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
       } catch (e) {
-        _emit(UpdateFailed(ManifestParseFailure(e.toString())));
-        return;
+        return UpdateFailed(ManifestParseFailure(e.toString()));
       }
 
       // Nothing newer is offered, so an older manifest is never "refused".
-      if (manifest.versionCode <= currentVersionCode) {
-        _emit(UpdateUpToDate(currentVersion));
-        return;
-      }
+      if (manifest.versionCode <= currentVersionCode) return UpdateUpToDate(currentVersion);
 
       final mismatch = targetMismatch(
         expectedBaseUrl: config.expectedBaseUrl,
@@ -110,16 +132,10 @@ class DigitInstaller {
         baseUrl: manifest.baseUrl,
         tenantId: manifest.tenantId,
       );
-      if (mismatch != null) {
-        _emit(UpdateFailed(mismatch));
-        return;
-      }
-
-      // Only an accepted manifest can be downloaded.
-      _lastManifest = manifest;
-      _emit(UpdateAvailable(manifest));
+      if (mismatch != null) return UpdateFailed(mismatch);
+      return UpdateAvailable(manifest);
     } catch (e, st) {
-      _emit(UpdateFailed(_mapNetworkError(e, st)));
+      return UpdateFailed(_mapNetworkError(e, st));
     }
   }
 
@@ -296,25 +312,117 @@ class DigitInstaller {
       _emit(UpdateFailed(UnknownFailure(e, st)));
       return;
     }
-    await for (final event in platform.install(
-      apkFilePath: filePath,
-      sizeBytes: sizeBytes,
-      silent: silent,
-      reopenAfterInstall: config.reopenAfterInstall,
-    )) {
-      switch (event) {
-        case InstallProgress(:final fraction):
-          _emit(UpdateInstalling(fraction));
-        case InstallSucceeded():
-          _emit(UpdateInstalled(manifest.version));
-        case InstallFailed(:final userCancelled, :final nativeStatusCode, :final message):
-          if (userCancelled) {
-            _emit(const UpdateFailed(UserCancelled()));
-          } else {
-            _emit(UpdateFailed(InstallerError(nativeStatusCode: nativeStatusCode, message: message ?? 'Install failed')));
-          }
-      }
+    // Listened to rather than `await for`, so [cancelInstall] and
+    // [openInstallConfirmation] can end this call while Android waits.
+    final done = Completer<void>();
+    _installDone = done;
+    _installFraction = 0;
+    _waitingSessionId = null;
+    _installEvents = platform
+        .install(
+          apkFilePath: filePath,
+          sizeBytes: sizeBytes,
+          silent: silent,
+          reopenAfterInstall: config.reopenAfterInstall,
+        )
+        .listen(
+          (event) {
+            switch (event) {
+              case InstallProgress(:final fraction):
+                // Progress after the wait means the user confirmed.
+                _waitingSessionId = null;
+                _installFraction = fraction;
+                _emit(UpdateInstalling(fraction));
+              case InstallWaitingForUser(:final sessionId):
+                _waitingSessionId = sessionId;
+                _emit(UpdateInstalling(_installFraction, waitingForUser: true));
+              case InstallSucceeded():
+                _emit(UpdateInstalled(manifest.version));
+              case InstallFailed(:final userCancelled, :final nativeStatusCode, :final message):
+                if (userCancelled) {
+                  _emit(const UpdateFailed(UserCancelled()));
+                } else {
+                  _emit(
+                    UpdateFailed(InstallerError(nativeStatusCode: nativeStatusCode, message: message ?? 'Install failed')),
+                  );
+                }
+            }
+          },
+          onDone: () {
+            _endInstall(done);
+            if (!done.isCompleted) done.complete();
+          },
+          onError: (Object e, StackTrace st) {
+            _endInstall(done);
+            if (!done.isCompleted) done.completeError(e, st);
+          },
+          cancelOnError: true,
+        );
+    await done.future;
+  }
+
+  void _endInstall(Completer<void> done) {
+    if (identical(_installDone, done)) {
+      _installEvents = null;
+      _installDone = null;
+      _waitingSessionId = null;
     }
+  }
+
+  /// Whether an [install] waits for the user on Android's confirmation
+  /// screen (see [UpdateInstalling.waitingForUser]).
+  bool get waitingForInstallConfirmation => _waitingSessionId != null;
+
+  /// Shows Android's confirmation screen again while [install] waits for
+  /// the user. When Android dropped the session meanwhile, the install ends
+  /// with an [InstallerError] so the host can offer it again. Returns
+  /// whether the screen was shown.
+  Future<bool> openInstallConfirmation() async {
+    final sessionId = _waitingSessionId;
+    if (sessionId == null) return false;
+    bool opened;
+    try {
+      opened = await DigitInstallerPlatform.instance.openInstallConfirmation(sessionId);
+    } catch (_) {
+      opened = false;
+    }
+    if (opened || _waitingSessionId != sessionId) return opened;
+    await _stopWaitingInstall(
+      sessionId,
+      const UpdateFailed(InstallerError(message: 'The install was stopped. Try again.')),
+    );
+    return false;
+  }
+
+  /// Drops the install that waits for the user and goes back to
+  /// [UpdateVerified], so it can be started again.
+  Future<void> cancelInstall() async {
+    final sessionId = _waitingSessionId;
+    final filePath = _lastFilePath;
+    final manifest = _lastManifest;
+    if (sessionId == null) return;
+    await _stopWaitingInstall(
+      sessionId,
+      filePath != null && manifest != null ? UpdateVerified(filePath, manifest) : const UpdateFailed(UserCancelled()),
+    );
+  }
+
+  Future<void> _stopWaitingInstall(int sessionId, UpdateState then) async {
+    final events = _installEvents;
+    final done = _installDone;
+    _waitingSessionId = null;
+    _installEvents = null;
+    _installDone = null;
+    // Stop listening first: dropping the session makes Android report
+    // "aborted", which must not reach the card afterwards.
+    await events?.cancel();
+    try {
+      await DigitInstallerPlatform.instance.abandonInstall(sessionId);
+    } catch (_) {
+      // Already gone: nothing is left to drop.
+    }
+    _emit(then);
+    if (done != null && !done.isCompleted) done.complete();
   }
 
   Future<void> openInstallUnknownAppsSettings() => DigitInstallerPlatform.instance.openInstallUnknownAppsSettings();

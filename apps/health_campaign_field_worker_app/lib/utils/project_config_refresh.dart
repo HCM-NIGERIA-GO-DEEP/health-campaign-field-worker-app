@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:digit_data_model/data_model.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:isar/isar.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -153,8 +155,21 @@ class ProjectConfigRefresher {
   /// come several times a minute; each attempt downloads every flow config.
   static const retryAfter = Duration(minutes: 15);
 
+  /// The wait after the connection dropped or timed out: the network, not
+  /// the server, failed, so try again soon once it is back.
+  static const connectionRetryAfter = Duration(minutes: 1);
+
+  /// How long to wait after [error] before trying again.
+  static Duration retryDelayAfter(Object error) =>
+      (error is DioException && error.response == null) ||
+              error is SocketException ||
+              error is TimeoutException
+          ? connectionRetryAfter
+          : retryAfter;
+
   Future<bool>? _running;
   DateTime? _lastFailedAttempt;
+  Duration _retryDelay = retryAfter;
 
   /// Refreshes when due. True when configs were refreshed. Calls made while
   /// one runs share it.
@@ -169,12 +184,13 @@ class ProjectConfigRefresher {
         return false;
       }
       final lastFailed = _lastFailedAttempt;
-      if (lastFailed != null && _now().difference(lastFailed) < retryAfter) {
+      if (lastFailed != null && _now().difference(lastFailed) < _retryDelay) {
         return false;
       }
       if (!await isOnline()) return false;
-      // Set now, cleared on success: any failure below waits [retryAfter].
+      // Set now, cleared on success; a failure below sets how long to wait.
       _lastFailedAttempt = _now();
+      _retryDelay = retryAfter;
 
       final variables = envConfig.variables;
       final campaignId = campaignIdFor(
@@ -185,6 +201,10 @@ class ProjectConfigRefresher {
 
       // Fetch everything before writing anything.
       final configs = await fetchFormConfigs(campaignId);
+      // An empty answer would clear the flag without changing anything.
+      if (configs.isEmpty && await _hasCachedFormConfigs()) {
+        throw StateError('No flow configs in the MDMS answer');
+      }
       final projectTypes = await mdmsRepository.searchProjectType(
         variables.mdmsApiPath,
         MdmsRequestModel(
@@ -223,9 +243,17 @@ class ProjectConfigRefresher {
       return true;
     } catch (e) {
       // Keep the old configs and the pending flag: the next call retries.
+      _retryDelay = retryDelayAfter(e);
       debugPrint('Config refresh after update failed: $e');
       return false;
     }
+  }
+
+  Future<bool> _hasCachedFormConfigs() async {
+    final raw = (await SharedPreferences.getInstance()).getString(appConfigSchemasKey);
+    if (raw == null) return false;
+    final Object? schemas = json.decode(raw);
+    return schemas is Map && schemas.isNotEmpty;
   }
 
   /// The campaign's selected flow configs, enriched with their enums.

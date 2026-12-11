@@ -68,8 +68,13 @@ final class UpdateVerified extends UpdateState {
 }
 
 final class UpdateInstalling extends UpdateState {
-  const UpdateInstalling(this.fraction);
+  const UpdateInstalling(this.fraction, {this.waitingForUser = false});
   final double fraction;
+
+  /// Android waits for the user to confirm on its own screen, which may
+  /// not be visible. See [DigitInstaller.openInstallConfirmation] and
+  /// [DigitInstaller.cancelInstall].
+  final bool waitingForUser;
 }
 
 final class UpdateInstalled extends UpdateState {

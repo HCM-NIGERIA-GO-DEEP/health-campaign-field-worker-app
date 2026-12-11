@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -165,6 +166,60 @@ void main() {
       await installer.checkForUpdate(currentVersionCode: 1, currentVersion: '1.0.0');
 
       expect(states.last, isA<UpdateFailed>());
+      expect((states.last as UpdateFailed).reason, isA<NetworkFailure>());
+    });
+  });
+
+  group('fetchLatest', () {
+    test('says what is offered without emitting or choosing it for download', () async {
+      final installer = DigitInstaller(
+        DigitInstallerConfig(manifestUrl: Uri.parse('https://example.com/manifest.json')),
+        httpClient: _manifestClient(_manifest().toJson()),
+        downloader: _FakeDownloader(const []),
+      );
+      final states = <UpdateState>[];
+      installer.updates.listen(states.add);
+
+      final result = await installer.fetchLatest(currentVersionCode: 1, currentVersion: '1.0.0');
+
+      expect((result as UpdateAvailable).manifest.versionCode, 2);
+      expect(states, isEmpty);
+      expect(installer.lastManifest, isNull);
+      await installer.download();
+      expect(((states.single as UpdateFailed).reason as UnknownFailure).error.toString(),
+          contains('before an update was available'));
+    });
+
+    test('a server that does not answer in time is a NetworkFailure without a status code', () async {
+      final installer = DigitInstaller(
+        DigitInstallerConfig(
+          manifestUrl: Uri.parse('https://example.com/manifest.json'),
+          checkTimeout: const Duration(milliseconds: 50),
+        ),
+        httpClient: MockClient((request) => Completer<http.Response>().future),
+      );
+
+      final result = await installer.fetchLatest(currentVersionCode: 1, currentVersion: '1.0.0');
+
+      final reason = (result as UpdateFailed).reason;
+      expect(reason, isA<NetworkFailure>());
+      expect((reason as NetworkFailure).statusCode, isNull);
+    });
+
+    test('checkForUpdate gives up after the timeout too', () async {
+      final installer = DigitInstaller(
+        DigitInstallerConfig(
+          manifestUrl: Uri.parse('https://example.com/manifest.json'),
+          checkTimeout: const Duration(milliseconds: 50),
+        ),
+        httpClient: MockClient((request) => Completer<http.Response>().future),
+      );
+      final states = <UpdateState>[];
+      installer.updates.listen(states.add);
+
+      await installer.checkForUpdate(currentVersionCode: 1, currentVersion: '1.0.0');
+
+      expect(states.first, isA<UpdateChecking>());
       expect((states.last as UpdateFailed).reason, isA<NetworkFailure>());
     });
   });
@@ -551,6 +606,27 @@ void main() {
           apkIdentity: const PackageIdentity(packageName: 'org.other.app', versionCode: 2, signingCertSha256: 'key-a'));
       await installer.download();
       expect(installer.lastFilePath, isNull);
+    });
+
+    test('a check that finds another release forgets the verified file, so install() cannot use it', () async {
+      final (states, installer) = await downloadWith();
+      expect(installer.lastFilePath, tempApkPath);
+      installer.adopt(UpdateManifest(
+        version: '3.0.0',
+        versionCode: 3,
+        downloadUrl: Uri.parse('https://example.com/app3.apk'),
+        sha256: 'other-sha',
+      ));
+      expect(installer.lastFilePath, isNull);
+      await installer.install();
+      expect(((states.last as UpdateFailed).reason as UnknownFailure).error.toString(),
+          contains('before an update was verified'));
+    });
+
+    test('adopting the same release keeps the verified file', () async {
+      final (_, installer) = await downloadWith();
+      installer.adopt(_manifest());
+      expect(installer.lastFilePath, tempApkPath);
     });
 
     test('install() reports a verified file that disappeared instead of throwing', () async {

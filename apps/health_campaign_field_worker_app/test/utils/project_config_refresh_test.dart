@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:digit_data_model/data_model.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:health_campaign_field_worker_app/data/local_store/app_shared_preferences.dart';
 import 'package:health_campaign_field_worker_app/data/local_store/secure_store/secure_store.dart';
@@ -354,6 +356,53 @@ void main() {
       answerMdms([_formConfig('REGISTRATION')]);
       clock = clock.add(const Duration(minutes: 2));
       expect(await refresher.refreshIfPending(), isTrue);
+    });
+
+    test('a dropped connection (no answer) tries again after 1 minute, not 15', () async {
+      when(() => mdms.searchMDMS(any(), any())).thenThrow(
+        DioException(requestOptions: RequestOptions(path: '/mdms'), type: DioExceptionType.connectionError),
+      );
+      await refresher.refreshIfPending();
+      clearInteractions(mdms);
+
+      clock = clock.add(const Duration(seconds: 30));
+      expect(await refresher.refreshIfPending(), isFalse);
+      verifyZeroInteractions(mdms);
+
+      answerMdms([_formConfig('REGISTRATION')]);
+      clock = clock.add(const Duration(seconds: 31));
+      expect(await refresher.refreshIfPending(), isTrue);
+    });
+
+    test('a timeout counts as a dropped connection too', () {
+      expect(ProjectConfigRefresher.retryDelayAfter(TimeoutException('slow')),
+          ProjectConfigRefresher.connectionRetryAfter);
+    });
+
+    test('a server error answer still waits 15 minutes', () {
+      final serverError = DioException(
+        requestOptions: RequestOptions(path: '/mdms'),
+        response: Response(requestOptions: RequestOptions(path: '/mdms'), statusCode: 500),
+        type: DioExceptionType.badResponse,
+      );
+      expect(ProjectConfigRefresher.retryDelayAfter(serverError), ProjectConfigRefresher.retryAfter);
+      expect(ProjectConfigRefresher.retryDelayAfter(StateError('no project type')), ProjectConfigRefresher.retryAfter);
+    });
+
+    test('an empty FormConfig answer keeps the old configs and the flag', () async {
+      answerMdms([]);
+      expect(await refresher.refreshIfPending(), isFalse);
+      expect(await cachedSchemas(), oldSchemas);
+      verifyNever(() => store.setSelectedProjectType(any()));
+      expect(AppSharedPreferences().configRefreshPending, isTrue);
+    });
+
+    test('an empty answer is fine when the phone had no flow configs either', () async {
+      SharedPreferences.setMockInitialValues({AppSharedPreferences.configRefreshPendingKey: true});
+      await AppSharedPreferences().init();
+      answerMdms([]);
+      expect(await refresher.refreshIfPending(), isTrue);
+      expect(AppSharedPreferences().configRefreshPending, isFalse);
     });
 
     test('being offline does not start the wait', () async {

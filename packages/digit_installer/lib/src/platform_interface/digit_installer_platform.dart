@@ -84,6 +84,17 @@ abstract class DigitInstallerPlatform extends PlatformInterface {
     throw UnimplementedError('install() has not been implemented.');
   }
 
+  /// Shows Android's confirmation screen of install session [sessionId]
+  /// again. False when the session no longer waits for the user.
+  Future<bool> openInstallConfirmation(int sessionId) {
+    throw UnimplementedError('openInstallConfirmation() has not been implemented.');
+  }
+
+  /// Drops install session [sessionId], also one that waits for the user.
+  Future<void> abandonInstall(int sessionId) {
+    throw UnimplementedError('abandonInstall() has not been implemented.');
+  }
+
   /// Desktop-only. The package never calls this on its own initiative — it
   /// is only ever invoked in direct response to an explicit host-app call
   /// (e.g. a user tapping "Install"), never automatically after a download

@@ -11,6 +11,14 @@ final class InstallProgress extends InstallProgressEvent {
   final double fraction;
 }
 
+/// Android has the whole APK and shows its confirmation screen; nothing
+/// moves until the user answers it. Android reports nothing when that
+/// screen is left with Home or hidden behind the app.
+final class InstallWaitingForUser extends InstallProgressEvent {
+  const InstallWaitingForUser(this.sessionId);
+  final int sessionId;
+}
+
 final class InstallSucceeded extends InstallProgressEvent {
   const InstallSucceeded();
 }
