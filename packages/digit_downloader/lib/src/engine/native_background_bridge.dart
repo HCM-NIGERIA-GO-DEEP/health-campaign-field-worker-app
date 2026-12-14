@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 
 import '../models/download_request.dart';
@@ -67,6 +68,8 @@ class NativeBackgroundBridge {
             'headers': headers,
             'certificatePins': _encodeCertificatePins(request),
             'notification': request.notificationConfig.toJson(),
+            'freeSpaceCopies': request.freeSpaceRule?.fileCopies ?? 0,
+            'freeSpaceExtraBytes': request.freeSpaceRule?.extraBytes ?? 0,
           });
         } catch (e) {
           controller.add(DownloadFailed(DownloadUnknownFailure(e)));
@@ -132,7 +135,11 @@ class NativeBackgroundBridge {
     chunksCompleted: event['chunksCompleted'] as int? ?? 0,
   );
 
-  DownloadFailure _mapFailure(Map<String, dynamic> event) {
+  /// The failure a native `failed` event stands for.
+  @visibleForTesting
+  static DownloadFailure failureFromEvent(Map<String, dynamic> event) => _mapFailure(event);
+
+  static DownloadFailure _mapFailure(Map<String, dynamic> event) {
     switch (event['failureKind'] as String?) {
       case 'checksumMismatch':
         return DownloadChecksumMismatch(
@@ -147,6 +154,11 @@ class NativeBackgroundBridge {
         return DownloadIncomplete(
           bytesReceived: event['bytesReceived'] as int? ?? 0,
           totalBytes: event['totalBytes'] as int? ?? 0,
+        );
+      case 'insufficientStorage':
+        return DownloadInsufficientStorage(
+          neededBytes: (event['neededBytes'] as num?)?.toInt(),
+          availableBytes: (event['availableBytes'] as num?)?.toInt(),
         );
       case 'network':
       default:

@@ -660,6 +660,7 @@ class _FailureView extends StatelessWidget {
         UserCancelled() => 'Update cancelled',
         IdentityMismatch() => 'Update refused',
         InstallUnknownAppsNotPermitted() => 'Permission needed',
+        InsufficientStorage() => 'Not enough storage',
         _ => 'Update failed',
       };
 
@@ -689,6 +690,11 @@ class _FailureView extends StatelessWidget {
               '"Allow from this source", then come back and tap Try again.',
         UnsupportedPlatform(:final operation, :final platform) =>
           "$operation isn't supported on $platform.",
+        InsufficientStorage(:final neededBytes, :final availableBytes) =>
+          insufficientStorageMessage(
+            neededBytes: neededBytes,
+            availableBytes: availableBytes,
+          ),
         InstallerError(:final message) => 'Installation failed: $message',
         DownloadIncomplete(:final bytesReceived, :final totalBytes) =>
           'The download stopped early (${_formatBytes(bytesReceived)} of '
@@ -810,6 +816,19 @@ String _transferDetail(
   return bytesPerSecond > 0
       ? '$amount · ${_formatBytes(bytesPerSecond)}/s'
       : amount;
+}
+
+/// The card text for [InsufficientStorage]: the amounts when known, what
+/// to do, and that saved records are not touched (nothing of the update
+/// is installed and the partial download is already deleted).
+@visibleForTesting
+String insufficientStorageMessage({int? neededBytes, int? availableBytes}) {
+  final amounts = neededBytes != null && availableBytes != null
+      ? 'The update needs ${_formatBytes(neededBytes)} of free space. This '
+          'phone has ${_formatBytes(availableBytes)} free. '
+      : 'This phone does not have enough free space for the update. ';
+  return '${amounts}Delete files or apps you do not need, then tap Try '
+      'again. Your saved records are not affected.';
 }
 
 String _formatBytes(num bytes) {

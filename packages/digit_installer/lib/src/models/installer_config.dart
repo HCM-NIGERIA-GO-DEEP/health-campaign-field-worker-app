@@ -1,5 +1,5 @@
 import 'package:digit_downloader/digit_downloader.dart'
-    show BackgroundDownloadMode, CertificatePinSet;
+    show BackgroundDownloadMode, CertificatePinSet, FreeSpaceRule;
 
 import 'install_mode.dart';
 
@@ -23,7 +23,17 @@ class DigitInstallerConfig {
     this.expectedBaseUrl,
     this.expectedTenantId,
     this.checkTimeout = const Duration(seconds: 15),
+    this.freeSpaceRule = defaultFreeSpaceRule,
   });
+
+  /// Two copies of the APK (the download, and Android's copy in its install
+  /// session) plus 100 MB left for the app's own data.
+  static const defaultFreeSpaceRule =
+      FreeSpaceRule(fileCopies: 2, extraBytes: 100 * 1024 * 1024);
+
+  /// Free storage a download needs before it starts; null skips the check.
+  /// Read only by the Android background download engine.
+  final FreeSpaceRule? freeSpaceRule;
 
   /// How long a manifest fetch may take. Without a limit, a connection
   /// with no data (weak signal, wifi without internet) keeps the check

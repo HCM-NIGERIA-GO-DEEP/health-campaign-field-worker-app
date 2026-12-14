@@ -117,6 +117,19 @@ final class InstallerError extends UpdateFailure {
   String toString() => 'InstallerError($nativeStatusCode: $message)';
 }
 
+/// The device has too little free storage for the update: before the
+/// download, while it ran, or while Android installed it. A partial
+/// download is already deleted. The numbers are null when not known (an
+/// install refused by Android gives none).
+final class InsufficientStorage extends UpdateFailure {
+  const InsufficientStorage({this.neededBytes, this.availableBytes});
+  final int? neededBytes;
+  final int? availableBytes;
+
+  @override
+  String toString() => 'InsufficientStorage(needed: $neededBytes, available: $availableBytes)';
+}
+
 final class DownloadIncomplete extends UpdateFailure {
   const DownloadIncomplete({required this.bytesReceived, required this.totalBytes});
   final int bytesReceived;

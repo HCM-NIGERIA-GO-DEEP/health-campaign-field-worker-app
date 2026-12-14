@@ -50,6 +50,22 @@ final class DownloadIncomplete extends DownloadFailure {
   String toString() => 'DownloadIncomplete($bytesReceived/$totalBytes)';
 }
 
+/// The device has too little free storage: either found before the
+/// download started, or the disk filled up while it ran. The partial file
+/// has been deleted, so its space is free again.
+final class DownloadInsufficientStorage extends DownloadFailure {
+  const DownloadInsufficientStorage({this.neededBytes, this.availableBytes});
+
+  /// Free bytes the download needs; null when not known.
+  final int? neededBytes;
+
+  /// Free bytes on the device when it stopped; null when not known.
+  final int? availableBytes;
+
+  @override
+  String toString() => 'DownloadInsufficientStorage(needed: $neededBytes, available: $availableBytes)';
+}
+
 final class DownloadUnknownFailure extends DownloadFailure {
   const DownloadUnknownFailure(this.error, [this.stackTrace]);
   final Object error;

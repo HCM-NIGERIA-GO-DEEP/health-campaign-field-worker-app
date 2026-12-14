@@ -163,6 +163,7 @@ class DigitInstaller {
       expectedSha256: manifest.sha256,
       certificatePins: config.certificatePins,
       backgroundMode: config.backgroundDownloadMode,
+      freeSpaceRule: config.freeSpaceRule,
     );
 
     await for (final state in _downloader.start(request)) {
@@ -342,9 +343,7 @@ class DigitInstaller {
                 if (userCancelled) {
                   _emit(const UpdateFailed(UserCancelled()));
                 } else {
-                  _emit(
-                    UpdateFailed(InstallerError(nativeStatusCode: nativeStatusCode, message: message ?? 'Install failed')),
-                  );
+                  _emit(UpdateFailed(installFailure(nativeStatusCode: nativeStatusCode, message: message)));
                 }
             }
           },
@@ -482,9 +481,35 @@ class DigitInstaller {
         bytesReceived: bytesReceived,
         totalBytes: totalBytes,
       ),
+      downloads.DownloadInsufficientStorage(:final neededBytes, :final availableBytes) => InsufficientStorage(
+        neededBytes: neededBytes,
+        availableBytes: availableBytes,
+      ),
       downloads.DownloadUnknownFailure(:final error, :final stackTrace) => UnknownFailure(error, stackTrace),
     };
   }
+}
+
+/// Android `PackageInstaller.STATUS_FAILURE_STORAGE`.
+const _statusFailureStorage = 6;
+
+/// The failure for an install that Android ended with [nativeStatusCode]
+/// and [message]. Too little storage shows as [InsufficientStorage]: as
+/// Android's storage status, or as a full disk while the APK was copied
+/// into the install session (an error message only).
+UpdateFailure installFailure({int? nativeStatusCode, String? message}) {
+  if (nativeStatusCode == _statusFailureStorage || _saysOutOfSpace(message)) {
+    return const InsufficientStorage();
+  }
+  return InstallerError(nativeStatusCode: nativeStatusCode, message: message ?? 'Install failed');
+}
+
+bool _saysOutOfSpace(String? message) {
+  if (message == null) return false;
+  final text = message.toLowerCase();
+  return text.contains('enospc') ||
+      text.contains('no space left on device') ||
+      text.contains('insufficient_storage');
 }
 
 /// Why an update built for [baseUrl] and [tenantId] must not reach this

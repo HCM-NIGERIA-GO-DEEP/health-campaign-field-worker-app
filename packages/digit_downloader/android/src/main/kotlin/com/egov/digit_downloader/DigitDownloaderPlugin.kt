@@ -112,6 +112,8 @@ class DigitDownloaderPlugin :
                         headers = headers,
                         pinsByHost = pins,
                         notificationConfig = notificationConfig,
+                        freeSpaceCopies = call.argument<Int>("freeSpaceCopies") ?: 0,
+                        freeSpaceExtraBytes = (call.argument<Number>("freeSpaceExtraBytes") ?: 0).toLong(),
                     )
                 BackgroundDownloadService.enqueueStart(applicationContext, spec)
                 result.success(null)

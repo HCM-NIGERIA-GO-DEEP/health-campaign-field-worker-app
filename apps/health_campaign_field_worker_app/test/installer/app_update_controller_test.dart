@@ -7,6 +7,7 @@ import 'package:digit_downloader/digit_downloader.dart' as downloads;
 import 'package:digit_installer/digit_installer.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:health_campaign_field_worker_app/installer/app_update_controller.dart';
+import 'package:health_campaign_field_worker_app/installer/installer_card.dart';
 import 'package:health_campaign_field_worker_app/installer/update_decisions.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -395,6 +396,85 @@ void main() {
       expect((await tap(c, UpdateAction.download)).outcome, UpdateOutcome.done);
       await settle();
       expect(downloader.started.last, DigitInstaller.taskIdFor(_release(117)));
+    });
+  });
+
+  // QA case: "Not enough storage for the download". The card said the
+  // internet connection was lost.
+  group('not enough storage', () {
+    const mb = 1024 * 1024;
+
+    test('the download stops for storage: the card says so, and Try again downloads again', () async {
+      final c = await confirmedCard(_release(116));
+      downloader.nextStates = [
+        const downloads.DownloadStarting(),
+        const downloads.DownloadFailed(
+          downloads.DownloadInsufficientStorage(neededBytes: 220 * mb, availableBytes: 45 * mb),
+        ),
+      ];
+      await tap(c, UpdateAction.download);
+      await settle();
+
+      final reason = (c.state as UpdateFailed).reason;
+      expect(reason, isA<InsufficientStorage>());
+      expect(c.isVisible, isTrue);
+      expect(platform.installs, 0, reason: 'nothing is installed');
+
+      // Space was freed.
+      downloader.nextStates = null;
+      expect((await tap(c, UpdateAction.retry)).outcome, UpdateOutcome.done);
+      await settle();
+      expect(downloader.started, hasLength(2));
+      expect(c.state, isA<UpdateVerified>());
+      expect(platform.installs, 0);
+    });
+
+    test('Android refuses the install for storage: the card says so, and Try again installs the same file',
+        () async {
+      final c = await confirmedCard(_release(116));
+      await tap(c, UpdateAction.download);
+      await settle();
+      expect(c.state, isA<UpdateVerified>());
+
+      platform.installEvents = StreamController<InstallProgressEvent>()
+        ..add(const InstallFailed(
+          nativeStatusCode: 6,
+          message: 'INSTALL_FAILED_INSUFFICIENT_STORAGE',
+          userCancelled: false,
+        ))
+        ..close();
+      await tap(c, UpdateAction.install);
+      await settle();
+      expect((c.state as UpdateFailed).reason, isA<InsufficientStorage>());
+
+      platform.installEvents = null;
+      await tap(c, UpdateAction.retry);
+      await settle();
+      expect(platform.installs, 2);
+      expect(downloader.started, hasLength(1), reason: 'the verified file is installed, not downloaded again');
+    });
+
+    test('the card text names both amounts, what to do, and that records are safe', () {
+      expect(
+        insufficientStorageMessage(neededBytes: 220 * mb, availableBytes: 45 * mb),
+        'The update needs 220.0 MB of free space. This phone has 45.0 MB free. '
+        'Delete files or apps you do not need, then tap Try again. '
+        'Your saved records are not affected.',
+      );
+    });
+
+    test('without the amounts (Android install refusal) the card still says what to do', () {
+      for (final text in [
+        insufficientStorageMessage(),
+        insufficientStorageMessage(neededBytes: 220 * mb),
+      ]) {
+        expect(
+          text,
+          'This phone does not have enough free space for the update. '
+          'Delete files or apps you do not need, then tap Try again. '
+          'Your saved records are not affected.',
+        );
+      }
     });
   });
 

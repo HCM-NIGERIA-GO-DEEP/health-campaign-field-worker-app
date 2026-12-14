@@ -130,7 +130,13 @@ class DigitInstallerPlugin :
                     return
                 }
                 runCatching { sessionManager.commitSession(sessionId, apkFilePath) }
-                    .fold({ result.success(null) }, { e -> result.error("session_error", e.message, null) })
+                    .fold({ result.success(null) }, { e ->
+                        // A half-written session keeps its copy of the APK
+                        // (and the space it takes, which matters when the
+                        // disk is full) until it is abandoned.
+                        sessionManager.abandonSession(sessionId)
+                        result.error("session_error", e.message, null)
+                    })
             }
             "abandonSession" -> {
                 val sessionId = call.argument<Int>("sessionId")

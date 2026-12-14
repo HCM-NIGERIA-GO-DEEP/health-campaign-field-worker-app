@@ -8,6 +8,7 @@ export 'src/models/byte_range.dart';
 export 'src/models/cert_pin.dart';
 export 'src/models/download_notification_config.dart' show DownloadNotificationConfig, DownloadNotificationImportance;
 export 'src/models/download_request.dart';
+export 'src/models/free_space_rule.dart';
 export 'src/state/download_failure.dart';
 export 'src/state/download_progress.dart';
 export 'src/state/download_state.dart';

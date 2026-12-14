@@ -1,6 +1,7 @@
 import 'background_download_mode.dart';
 import 'cert_pin.dart';
 import 'download_notification_config.dart';
+import 'free_space_rule.dart';
 
 /// Describes a single download: what to fetch, where to put it, and how to
 /// authenticate/verify it.
@@ -21,6 +22,7 @@ class DownloadRequest {
     this.certificatePins,
     this.backgroundMode = BackgroundDownloadMode.appLifecycle,
     this.notificationConfig = const DownloadNotificationConfig(),
+    this.freeSpaceRule,
   });
 
   final Uri url;
@@ -58,4 +60,10 @@ class DownloadRequest {
   /// Only relevant under [BackgroundDownloadMode.systemManaged] — see
   /// [DownloadNotificationConfig].
   final DownloadNotificationConfig notificationConfig;
+
+  /// If set, the download is refused before any byte is written when free
+  /// storage is below what this rule needs. Only the native engine
+  /// ([BackgroundDownloadMode.systemManaged] on Android) can read free
+  /// space; the Dart engine ignores it.
+  final FreeSpaceRule? freeSpaceRule;
 }

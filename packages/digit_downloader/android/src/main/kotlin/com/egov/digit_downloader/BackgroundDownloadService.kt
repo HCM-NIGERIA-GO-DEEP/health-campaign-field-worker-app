@@ -169,6 +169,7 @@ class BackgroundDownloadService : Service() {
             "checksumMismatch" -> "Checksum did not match"
             "certificatePinningFailure" -> "Certificate did not match the pinned certificate"
             "incomplete" -> "Download stopped early"
+            "insufficientStorage" -> "Not enough storage. Free up space and try again."
             else -> event["message"] as? String ?: "Network error"
         }
 
@@ -309,6 +310,9 @@ data class DownloadSpec(
     val headers: Map<String, String>,
     val pinsByHost: Map<String, Set<String>>,
     val notificationConfig: NotificationConfig,
+    /** [StorageCheck.neededBytes] copies; 0 = no free-space check. */
+    val freeSpaceCopies: Int = 0,
+    val freeSpaceExtraBytes: Long = 0,
 ) {
     fun applyTo(intent: Intent) {
         intent.putExtra(BackgroundDownloadService.EXTRA_TASK_ID, taskId)
@@ -324,6 +328,8 @@ data class DownloadSpec(
             JSONObject(pinsByHost.mapValues { org.json.JSONArray(it.value.toList()) } as Map<*, *>).toString(),
         )
         intent.putExtra("notification", notificationConfigToJson(notificationConfig).toString())
+        intent.putExtra("freeSpaceCopies", freeSpaceCopies)
+        intent.putExtra("freeSpaceExtraBytes", freeSpaceExtraBytes)
     }
 
     companion object {
@@ -352,6 +358,8 @@ data class DownloadSpec(
                 headers = headers,
                 pinsByHost = pins,
                 notificationConfig = notificationConfig,
+                freeSpaceCopies = intent.getIntExtra("freeSpaceCopies", 0),
+                freeSpaceExtraBytes = intent.getLongExtra("freeSpaceExtraBytes", 0L),
             )
         }
 
@@ -395,15 +403,19 @@ class DownloadJob(
     fun requestCancel() = cancelRequested.set(true)
 
     fun run() {
+        var partialFile: File? = null
+        var totalBytesSeen = -1L
         try {
             val url = URL(spec.url)
             val destinationPath = spec.destinationPath ?: defaultDestinationPath(context, spec.taskId)
             val file = File(destinationPath)
+            partialFile = file
             file.parentFile?.mkdirs()
 
             val head = openConnection(url, "HEAD")
             // Parsed by hand: URLConnection.getHeaderFieldLong() is API 24+.
             val totalBytes = head.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
+            totalBytesSeen = totalBytes
             val etag = head.getHeaderField("ETag")
             val acceptsRanges = head.getHeaderField("Accept-Ranges") == "bytes"
             head.disconnect()
@@ -426,6 +438,15 @@ class DownloadJob(
                     existingSnapshot.etag == etag &&
                     file.exists() &&
                     file.length() == totalBytes
+
+            // Starting clean: the old file's space counts as free.
+            if (!canResume && file.exists()) file.delete()
+            val bytesOnDisk = if (canResume) existingSnapshot!!.chunkReceivedBytes.sum() else 0L
+            val neededBytes = StorageCheck.neededBytes(totalBytes, bytesOnDisk, spec.freeSpaceCopies, spec.freeSpaceExtraBytes)
+            if (neededBytes > 0 && freeBytes(file) < neededBytes) {
+                failForStorage(file, totalBytes)
+                return
+            }
 
             val ranges: List<ByteRange>
             val received: LongArray
@@ -489,6 +510,11 @@ class DownloadJob(
                 return
             }
 
+            if (failures.any { StorageCheck.isOutOfSpace(it) }) {
+                failForStorage(file, totalBytes)
+                return
+            }
+
             if (failures.isNotEmpty()) {
                 onTerminal(
                     spec.taskId,
@@ -539,11 +565,43 @@ class DownloadJob(
             snapshotStore.delete(spec.taskId)
             onTerminal(spec.taskId, mapOf("taskId" to spec.taskId, "kind" to "completed", "filePath" to file.path))
         } catch (e: Exception) {
+            val partial = partialFile
+            if (partial != null && StorageCheck.isOutOfSpace(e)) {
+                failForStorage(partial, totalBytesSeen)
+                return
+            }
             onTerminal(
                 spec.taskId,
                 mapOf("taskId" to spec.taskId, "kind" to "failed", "failureKind" to "network", "message" to (e.message ?: e.toString())),
             )
         }
+    }
+
+    /** Free bytes where [file] is written. */
+    private fun freeBytes(file: File): Long = (file.parentFile ?: file).usableSpace
+
+    /**
+     * Ends the download for lack of storage. The partial file is deleted
+     * first, so its space is free again for the app's own data.
+     */
+    private fun failForStorage(
+        file: File,
+        totalBytes: Long,
+    ) {
+        runCatching { if (file.exists()) file.delete() }
+        snapshotStore.delete(spec.taskId)
+        // Without a rule the file itself must still fit once.
+        val needed = StorageCheck.neededBytes(totalBytes, 0, spec.freeSpaceCopies.coerceAtLeast(1), spec.freeSpaceExtraBytes)
+        onTerminal(
+            spec.taskId,
+            mapOf(
+                "taskId" to spec.taskId,
+                "kind" to "failed",
+                "failureKind" to "insufficientStorage",
+                "neededBytes" to (if (needed > 0) needed else null),
+                "availableBytes" to freeBytes(file),
+            ),
+        )
     }
 
     private fun downloadChunk(
@@ -565,7 +623,7 @@ class DownloadJob(
                     return
                 } catch (e: Exception) {
                     attempt++
-                    if (attempt > spec.maxRetriesPerChunk) throw e
+                    if (StorageCheck.isOutOfSpace(e) || attempt > spec.maxRetriesPerChunk) throw e
                     Thread.sleep(300L * attempt)
                 }
             }
