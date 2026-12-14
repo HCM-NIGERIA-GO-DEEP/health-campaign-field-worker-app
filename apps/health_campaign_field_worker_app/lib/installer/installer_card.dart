@@ -168,22 +168,11 @@ Future<void> checkForUpdateFromMenu(BuildContext context) async {
   final outcome = await controller.checkNow();
   if (!context.mounted) return;
 
-  final state = controller.state;
-  final message = outcome == UpdateOutcome.refused &&
-          state is UpdateFailed &&
-          state.reason is IdentityMismatch
-      ? 'An update was found but refused. '
-          '${_identityMessage(state.reason as IdentityMismatch)}'
-      : menuMessage(
-          outcome,
-          cardShown: controller.isVisible,
-          version: controller.manifest?.version,
-          currentVersion: controller.packageInfo?.version ?? '',
-        );
   Toast.showToast(
     context,
-    message: message,
+    message: menuCheckMessage(outcome, controller),
     type: switch (outcome) {
+      _ when _menuShowsRefusal(outcome, controller) => ToastType.error,
       UpdateOutcome.upToDate => ToastType.success,
       UpdateOutcome.noInternet ||
       UpdateOutcome.unreachable ||
@@ -193,6 +182,33 @@ Future<void> checkForUpdateFromMenu(BuildContext context) async {
     },
   );
 }
+
+/// The side-menu toast after a check that ended in [outcome]. A refused
+/// update on the card is named as refused: the check finds the same
+/// release again, which alone would read as "available".
+String menuCheckMessage(UpdateOutcome outcome, AppUpdateController controller) {
+  final state = controller.state;
+  if (_menuShowsRefusal(outcome, controller) &&
+      state is UpdateFailed &&
+      state.reason is IdentityMismatch) {
+    return 'An update was found but refused. '
+        '${_identityMessage(state.reason as IdentityMismatch)}';
+  }
+  return menuMessage(
+    outcome,
+    // A refused card offers nothing to update to.
+    cardShown: controller.isVisible && !controller.isRefused,
+    version: controller.manifest?.version,
+    currentVersion: controller.packageInfo?.version ?? '',
+  );
+}
+
+/// No answer (offline, server not reached) says nothing new: it is shown
+/// as such, even over a refused card.
+bool _menuShowsRefusal(UpdateOutcome outcome, AppUpdateController controller) =>
+    controller.isRefused &&
+    outcome != UpdateOutcome.noInternet &&
+    outcome != UpdateOutcome.unreachable;
 
 class _Header extends StatelessWidget {
   const _Header({required this.currentVersion});
@@ -430,6 +446,9 @@ String _identityMessage(IdentityMismatch reason) => switch (reason.field) {
         'It is signed with another key than this app.',
       IdentityField.versionCode =>
         'The file is version code ${reason.actual}, not ${reason.expected} as announced.',
+      IdentityField.installRefused => reason.actual.isEmpty
+          ? 'Android refused to install it over this app.'
+          : 'Android refused to install it over this app (${reason.actual}).',
     };
 
 /// Shown for [UpdateAvailable]: what's new, how big it is, and whether it's
@@ -643,6 +662,57 @@ class _ProgressView extends StatelessWidget {
   }
 }
 
+/// The failure card's title for [reason].
+String updateFailureTitle(UpdateFailure reason) => switch (reason) {
+      UserCancelled() => 'Update cancelled',
+      IdentityMismatch() => 'Update refused',
+      InstallUnknownAppsNotPermitted() => 'Permission needed',
+      InsufficientStorage() => 'Not enough storage',
+      ChecksumMismatch() || SignatureMismatch() => 'Verification failed',
+      _ => 'Update failed',
+    };
+
+/// The failure card's text for [reason] — pattern-matched exhaustively so
+/// a new [UpdateFailure] variant fails to compile here instead of silently
+/// falling back to a raw `toString()`.
+String updateFailureMessage(UpdateFailure reason) => switch (reason) {
+      // Only downloads show failures on the card; the download keeps
+      // what it has and continues from there.
+      NetworkFailure() =>
+        'The internet connection was lost. Tap Try again to continue the '
+            'download from where it stopped.',
+      ManifestParseFailure() =>
+        'The update information from the server was malformed.',
+      // The downloader deletes the file before reporting this.
+      ChecksumMismatch() =>
+        'The downloaded file does not match the published update, so it was '
+            'deleted. Tap Try again to download it again. If this happens '
+            'again, tell the team that publishes updates.',
+      SignatureMismatch() =>
+        "The downloaded app's signing certificate didn't match.",
+      final IdentityMismatch mismatch => '${_identityMessage(mismatch)} '
+          'Tell the team that publishes updates. The app checks again for '
+          'a corrected update.',
+      CertificatePinningFailure(:final host) =>
+        'The secure connection to $host could not be verified.',
+      UserCancelled() => 'The update was cancelled before it finished.',
+      InstallUnknownAppsNotPermitted() =>
+        'Allow this app to install updates: tap Open settings, turn on '
+            '"Allow from this source", then come back and tap Try again.',
+      UnsupportedPlatform(:final operation, :final platform) =>
+        "$operation isn't supported on $platform.",
+      InsufficientStorage(:final neededBytes, :final availableBytes) =>
+        insufficientStorageMessage(
+          neededBytes: neededBytes,
+          availableBytes: availableBytes,
+        ),
+      InstallerError(:final message) => 'Installation failed: $message',
+      DownloadIncomplete(:final bytesReceived, :final totalBytes) =>
+        'The download stopped early (${_formatBytes(bytesReceived)} of '
+            '${_formatBytes(totalBytes)}).',
+      UnknownFailure(:final error) => 'Unexpected error: $error',
+    };
+
 class _FailureView extends StatelessWidget {
   const _FailureView({
     required this.reason,
@@ -656,59 +726,13 @@ class _FailureView extends StatelessWidget {
   final bool busy;
   final VoidCallback onRetry;
 
-  String _title(UpdateFailure reason) => switch (reason) {
-        UserCancelled() => 'Update cancelled',
-        IdentityMismatch() => 'Update refused',
-        InstallUnknownAppsNotPermitted() => 'Permission needed',
-        InsufficientStorage() => 'Not enough storage',
-        _ => 'Update failed',
-      };
-
-  /// Human-readable message per failure kind — pattern-matched exhaustively
-  /// so a new [UpdateFailure] variant fails to compile here instead of
-  /// silently falling back to a raw `toString()`.
-  String _message(UpdateFailure reason) => switch (reason) {
-        // Only downloads show failures on the card; the download keeps
-        // what it has and continues from there.
-        NetworkFailure() =>
-          'The internet connection was lost. Tap Try again to continue the '
-              'download from where it stopped.',
-        ManifestParseFailure() =>
-          'The update information from the server was malformed.',
-        ChecksumMismatch() =>
-          'The downloaded file failed checksum verification.',
-        SignatureMismatch() =>
-          "The downloaded app's signing certificate didn't match.",
-        final IdentityMismatch mismatch => '${_identityMessage(mismatch)} '
-            'Tell the team that publishes updates. The app checks again for '
-            'a corrected update.',
-        CertificatePinningFailure(:final host) =>
-          'The secure connection to $host could not be verified.',
-        UserCancelled() => 'The update was cancelled before it finished.',
-        InstallUnknownAppsNotPermitted() =>
-          'Allow this app to install updates: tap Open settings, turn on '
-              '"Allow from this source", then come back and tap Try again.',
-        UnsupportedPlatform(:final operation, :final platform) =>
-          "$operation isn't supported on $platform.",
-        InsufficientStorage(:final neededBytes, :final availableBytes) =>
-          insufficientStorageMessage(
-            neededBytes: neededBytes,
-            availableBytes: availableBytes,
-          ),
-        InstallerError(:final message) => 'Installation failed: $message',
-        DownloadIncomplete(:final bytesReceived, :final totalBytes) =>
-          'The download stopped early (${_formatBytes(bytesReceived)} of '
-              '${_formatBytes(totalBytes)}).',
-        UnknownFailure(:final error) => 'Unexpected error: $error',
-      };
-
   @override
   Widget build(BuildContext context) {
     return _Section(children: [
       InfoCard(
         type: reason is UserCancelled ? InfoType.warning : InfoType.error,
-        title: _title(reason),
-        description: _message(reason),
+        title: updateFailureTitle(reason),
+        description: updateFailureMessage(reason),
         // Its default sentence-casing lowercases hostnames, versions and
         // native error text.
         capitalizedLetter: false,

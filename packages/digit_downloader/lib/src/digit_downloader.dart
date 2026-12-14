@@ -271,6 +271,9 @@ class DigitDownloader implements Downloader {
         final actual = await ChecksumVerifier.sha256OfFile(file);
         if (actual != request.expectedSha256) {
           await store.delete(request.taskId);
+          // It can never be used: free the space instead of keeping a full
+          // copy until the next try overwrites it.
+          await _deleteQuietly(file);
           controller.add(
             DownloadFailed(
               DownloadChecksumMismatch(
@@ -297,6 +300,13 @@ class DigitDownloader implements Downloader {
       return DownloadNetworkFailure(e.toString(), e);
     }
     return DownloadUnknownFailure(e, st);
+  }
+
+  /// Best effort: a file that cannot be deleted is overwritten by the next try.
+  static Future<void> _deleteQuietly(File file) async {
+    try {
+      if (await file.exists()) await file.delete();
+    } catch (_) {}
   }
 
   Future<String> _defaultDestinationPath(String taskId) async {

@@ -683,4 +683,130 @@ void main() {
       expect(downloader.started.length, startsBefore);
     });
   });
+
+  // QA sheet "Verification / install errors" (2026-12-14).
+  group('verification and install errors', () {
+    Future<AppUpdateController> refusedByAndroid() async {
+      final c = await confirmedCard(_release(116));
+      await tap(c, UpdateAction.download);
+      await settle();
+      expect(c.state, isA<UpdateVerified>());
+      platform.installEvents = StreamController<InstallProgressEvent>()
+        ..add(const InstallProgress(0.6))
+        ..add(const InstallFailed(
+          nativeStatusCode: 5,
+          message: 'INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match',
+          userCancelled: false,
+        ))
+        ..close();
+      await tap(c, UpdateAction.install);
+      await settle();
+      return c;
+    }
+
+    test('Android refuses the install (another key): refused, file deleted, not offered again after a restart',
+        () async {
+      final c = await refusedByAndroid();
+
+      expect(c.isRefused, isTrue, reason: 'no Try again: the same file can never install');
+      expect(((c.state as UpdateFailed).reason as IdentityMismatch).field, IdentityField.installRefused);
+      expect(File(apkPath).existsSync(), isFalse);
+      expect(await savedVersion(), isNull);
+
+      final prefs = await SharedPreferences.getInstance();
+      SharedPreferences.setMockInitialValues({for (final k in prefs.getKeys()) k: prefs.get(k)!});
+      final restarted = await controller();
+      final startsBefore = downloader.started.length;
+      expect(await restarted.checkForUpdate(), UpdateOutcome.newer);
+      expect(restarted.isRefused, isTrue);
+      expect(downloader.started.length, startsBefore);
+      expect(platform.installs, 1);
+    });
+
+    test('a corrected release (new file) replaces the refusal', () async {
+      final c = await refusedByAndroid();
+      answer = _Offers(_release(117));
+      expect(await c.checkForUpdate(), UpdateOutcome.newer);
+      expect(c.isRefused, isFalse);
+      expect((c.state as UpdateAvailable).manifest.versionCode, 117);
+    });
+
+    group('side menu while the card shows a refusal', () {
+      test('says the update was refused, not that it is available', () async {
+        final c = await refusedByAndroid();
+        final message = menuCheckMessage(await c.checkNow(), c);
+        expect(message, startsWith('An update was found but refused. Android refused to install it over this app'));
+        expect(message, isNot(contains('is available')));
+      });
+
+      test('refused after download (another app): same', () async {
+        final c = await confirmedCard(_release(116));
+        platform.apkIdentity =
+            const PackageIdentity(packageName: 'org.other.app', versionCode: 116, signingCertSha256: null);
+        await tap(c, UpdateAction.download);
+        await settle();
+        expect(menuCheckMessage(await c.checkNow(), c), 'An update was found but refused. It is for another app.');
+      });
+
+      test('server not reached: says so', () async {
+        final c = await refusedByAndroid();
+        answer = _Drops();
+        expect(menuCheckMessage(await c.checkNow(), c), "Couldn't reach the update server. Try again later.");
+      });
+
+      test('offline: asks for internet', () async {
+        final c = await refusedByAndroid();
+        connected = false;
+        expect(
+          menuCheckMessage(await c.checkNow(), c),
+          'Internet needed to check for updates. Connect to the internet and try again.',
+        );
+      });
+    });
+
+    test('a normal card still gets "available" from the side menu', () async {
+      final c = await confirmedCard(_release(116));
+      expect(menuCheckMessage(await c.checkNow(), c), 'Version 2.2.116 is available. Open Home to update.');
+    });
+
+    test('a file that fails the checksum: "Verification failed", says it was deleted, Try again stays', () async {
+      final c = await confirmedCard(_release(116));
+      downloader.nextStates = [
+        const downloads.DownloadStarting(),
+        const downloads.DownloadFailed(downloads.DownloadChecksumMismatch(expectedSha256: 'a', actualSha256: 'b')),
+      ];
+      await tap(c, UpdateAction.download);
+      await settle();
+      final reason = (c.state as UpdateFailed).reason;
+      expect(c.isRefused, isFalse);
+      expect(updateFailureTitle(reason), 'Verification failed');
+      expect(
+        updateFailureMessage(reason),
+        'The downloaded file does not match the published update, so it was deleted. '
+        'Tap Try again to download it again. If this happens again, tell the team that publishes updates.',
+      );
+    });
+
+    test('card text for an Android refusal names Android and its reason', () {
+      const reason = IdentityMismatch(
+        field: IdentityField.installRefused,
+        expected: '5',
+        actual: 'INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match',
+      );
+      expect(updateFailureTitle(reason), 'Update refused');
+      expect(
+        updateFailureMessage(reason),
+        'Android refused to install it over this app (INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match). '
+        'Tell the team that publishes updates. The app checks again for a corrected update.',
+      );
+      expect(
+        updateFailureMessage(const IdentityMismatch(field: IdentityField.installRefused, expected: '5', actual: '')),
+        startsWith('Android refused to install it over this app. Tell'),
+      );
+    });
+
+    test('a wrong signing certificate is also "Verification failed"', () {
+      expect(updateFailureTitle(const SignatureMismatch(expectedSha256: 'a', actualSha256: 'b')), 'Verification failed');
+    });
+  });
 }

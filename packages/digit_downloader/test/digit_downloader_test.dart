@@ -118,6 +118,9 @@ void main() {
       final last = states.last;
       expect(last, isA<DownloadFailed>());
       expect((last as DownloadFailed).reason, isA<DownloadChecksumMismatch>());
+      // QA case "Corrupt or tampered file": a file that fails the check can
+      // never be used, so it must not keep taking a full APK of storage.
+      expect(File('${tempDir.path}/out.bin').existsSync(), isFalse);
     });
 
     test('collapses to one chunk when the server does not support Range', () async {

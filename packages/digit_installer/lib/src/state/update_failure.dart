@@ -59,6 +59,13 @@ enum IdentityField {
 
   /// The APK's version code is not the one the manifest announced.
   versionCode,
+
+  /// Android refused to install the APK over the installed app
+  /// (PackageInstaller status INVALID, CONFLICT or INCOMPATIBLE: for
+  /// example another key, a lower version, or a phone it does not support).
+  /// [IdentityMismatch.expected] holds the status, [IdentityMismatch.actual]
+  /// Android's message. The same file can never install, so it is final.
+  installRefused,
 }
 
 /// The update is not for this app on this server. Missing values count as

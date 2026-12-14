@@ -235,7 +235,7 @@ void main() {
     await installer.cancelInstall();
     final count = states.length;
 
-    platform.events.add(const InstallFailed(nativeStatusCode: 2, userCancelled: true));
+    platform.events.add(const InstallFailed(nativeStatusCode: 3, userCancelled: true));
     await pumpEventQueue();
 
     expect(states.length, count);

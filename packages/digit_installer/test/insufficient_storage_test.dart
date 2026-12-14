@@ -142,9 +142,9 @@ void main() {
 
     test('another install error still shows its own text', () async {
       final states = await installEndingWith(
-        const InstallFailed(nativeStatusCode: 4, message: 'INSTALL_PARSE_FAILED', userCancelled: false),
+        const InstallFailed(nativeStatusCode: 1, message: 'INSTALL_FAILED_INTERNAL_ERROR', userCancelled: false),
       );
-      expect(((states.last as UpdateFailed).reason as InstallerError).message, 'INSTALL_PARSE_FAILED');
+      expect(((states.last as UpdateFailed).reason as InstallerError).message, 'INSTALL_FAILED_INTERNAL_ERROR');
     });
   });
 
@@ -168,11 +168,12 @@ void main() {
     });
 
     test('other install failures stay InstallerError with their code and text', () {
-      final failure = installFailure(nativeStatusCode: 5, message: 'INSTALL_FAILED_UPDATE_INCOMPATIBLE');
+      // Status 4, 5 and 7 are refusals (android_install_refusal_test).
+      final failure = installFailure(nativeStatusCode: 1, message: 'INSTALL_FAILED_INTERNAL_ERROR');
       expect(failure, isA<InstallerError>());
       failure as InstallerError;
-      expect(failure.nativeStatusCode, 5);
-      expect(failure.message, 'INSTALL_FAILED_UPDATE_INCOMPATIBLE');
+      expect(failure.nativeStatusCode, 1);
+      expect(failure.message, 'INSTALL_FAILED_INTERNAL_ERROR');
       expect((installFailure(nativeStatusCode: 1) as InstallerError).message, 'Install failed');
     });
   });

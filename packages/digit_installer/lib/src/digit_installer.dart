@@ -316,6 +316,8 @@ class DigitInstaller {
     // Listened to rather than `await for`, so [cancelInstall] and
     // [openInstallConfirmation] can end this call while Android waits.
     final done = Completer<void>();
+    // Deleting a file Android refused; [install] returns once it is gone.
+    Future<void>? cleanup;
     _installDone = done;
     _installFraction = 0;
     _waitingSessionId = null;
@@ -343,13 +345,20 @@ class DigitInstaller {
                 if (userCancelled) {
                   _emit(const UpdateFailed(UserCancelled()));
                 } else {
-                  _emit(UpdateFailed(installFailure(nativeStatusCode: nativeStatusCode, message: message)));
+                  final failure = installFailure(nativeStatusCode: nativeStatusCode, message: message);
+                  if (failure is IdentityMismatch) {
+                    // Android refused this file for good: free the space
+                    // and never offer it for install again.
+                    _lastFilePath = null;
+                    cleanup = _deleteRejected(filePath);
+                  }
+                  _emit(UpdateFailed(failure));
                 }
             }
           },
           onDone: () {
             _endInstall(done);
-            if (!done.isCompleted) done.complete();
+            if (!done.isCompleted) done.complete(cleanup);
           },
           onError: (Object e, StackTrace st) {
             _endInstall(done);
@@ -493,13 +502,23 @@ class DigitInstaller {
 /// Android `PackageInstaller.STATUS_FAILURE_STORAGE`.
 const _statusFailureStorage = 6;
 
+/// Android `PackageInstaller` statuses that refuse this APK for good
+/// (android-35 android.jar): INVALID, CONFLICT, INCOMPATIBLE.
+const _statusesRefusingTheApk = {4, 5, 7};
+
 /// The failure for an install that Android ended with [nativeStatusCode]
 /// and [message]. Too little storage shows as [InsufficientStorage]: as
 /// Android's storage status, or as a full disk while the APK was copied
-/// into the install session (an error message only).
+/// into the install session (an error message only). A refusal of the APK
+/// itself (another key, a lower version, an unsupported phone) is an
+/// [IdentityMismatch] ([IdentityField.installRefused]): trying the same
+/// file again cannot help.
 UpdateFailure installFailure({int? nativeStatusCode, String? message}) {
   if (nativeStatusCode == _statusFailureStorage || _saysOutOfSpace(message)) {
     return const InsufficientStorage();
+  }
+  if (_statusesRefusingTheApk.contains(nativeStatusCode)) {
+    return IdentityMismatch(field: IdentityField.installRefused, expected: '$nativeStatusCode', actual: message ?? '');
   }
   return InstallerError(nativeStatusCode: nativeStatusCode, message: message ?? 'Install failed');
 }

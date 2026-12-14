@@ -7,6 +7,9 @@ import '../state/install_progress_event.dart';
 import '../state/silent_install_eligibility.dart';
 import 'digit_installer_platform.dart';
 
+/// Android `PackageInstaller.STATUS_FAILURE_ABORTED` (android-35 android.jar).
+const _statusFailureAborted = 3;
+
 /// The Android implementation — the only platform with real native code.
 /// Registered as the `android` `dartPluginClass` in pubspec.yaml directly
 /// (no separate wrapper class): [registerWith] is what Flutter's generated
@@ -121,9 +124,11 @@ class MethodChannelDigitInstaller extends DigitInstallerPlatform {
                 InstallFailed(
                   nativeStatusCode: status,
                   message: map['message'] as String?,
-                  // Android STATUS_FAILURE_ABORTED == 2: the user declined
-                  // the confirmation dialog.
-                  userCancelled: status == 2,
+                  // Android STATUS_FAILURE_ABORTED == 3 (android-35
+                  // android.jar): the user declined the confirmation
+                  // dialog. 2 is STATUS_FAILURE_BLOCKED (policy, Play
+                  // Protect), not a choice of the user.
+                  userCancelled: status == _statusFailureAborted,
                 ),
               );
             }

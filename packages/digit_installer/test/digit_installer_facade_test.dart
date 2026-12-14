@@ -664,7 +664,7 @@ void main() {
 
     test('maps a cancelled install to UserCancelled', () async {
       DigitInstallerPlatform.instance = _FakePlatform(
-        installEvents: const [InstallFailed(nativeStatusCode: 2, userCancelled: true)],
+        installEvents: const [InstallFailed(nativeStatusCode: 3, userCancelled: true)],
       );
       final manifest = _manifest();
       final downloader = _FakeDownloader([downloads.DownloadCompleted(tempApkPath)]);

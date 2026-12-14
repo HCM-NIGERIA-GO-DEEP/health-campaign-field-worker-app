@@ -520,8 +520,13 @@ class AppUpdateController extends ChangeNotifier {
     if (state is UpdateFailed) {
       final reason = state.reason;
       final manifest = _manifest;
+      // Refused after download (our checks) or by Android during install
+      // (also a retry that fails before reporting progress).
       if (reason is IdentityMismatch &&
-          _state is UpdateVerifying &&
+          (_state is UpdateVerifying ||
+              _state is UpdateVerified ||
+              _state is UpdateInstalling ||
+              _state is UpdateFailed) &&
           manifest != null) {
         _refusedManifestKey = manifestKey(manifest);
         unawaited(_saveRefusal(_refusedManifestKey!, reason));

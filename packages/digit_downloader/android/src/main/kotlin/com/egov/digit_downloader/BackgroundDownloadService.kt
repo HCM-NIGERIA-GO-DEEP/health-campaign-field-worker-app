@@ -548,6 +548,9 @@ class DownloadJob(
                 val actual = ChecksumUtil.sha256OfFile(file)
                 if (actual != spec.expectedSha256) {
                     snapshotStore.delete(spec.taskId)
+                    // It can never be used: free the space instead of keeping
+                    // a full copy until the next try overwrites it.
+                    runCatching { file.delete() }
                     onTerminal(
                         spec.taskId,
                         mapOf(

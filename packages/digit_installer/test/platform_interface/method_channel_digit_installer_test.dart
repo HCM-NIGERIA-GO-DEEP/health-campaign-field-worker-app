@@ -131,21 +131,27 @@ void main() {
     },
   );
 
-  test('install() maps status 2 (STATUS_FAILURE_ABORTED) to userCancelled', () async {
-    messenger.setMockStreamHandler(
-      eventChannel,
-      MockStreamHandler.inline(
-        onListen: (arguments, events) {
-          events.success({'sessionId': 42, 'kind': 'status', 'status': 2, 'message': 'aborted'});
-        },
-      ),
-    );
+  // Values from android-35 android.jar: STATUS_FAILURE_BLOCKED = 2,
+  // STATUS_FAILURE_ABORTED = 3 (the user declined Android's screen).
+  for (final (status, cancelled) in [(3, true), (2, false), (5, false)]) {
+    test('install() maps status $status to userCancelled: $cancelled', () async {
+      messenger.setMockStreamHandler(
+        eventChannel,
+        MockStreamHandler.inline(
+          onListen: (arguments, events) {
+            events.success({'sessionId': 42, 'kind': 'status', 'status': status, 'message': 'm'});
+          },
+        ),
+      );
 
-    final events = await platform.install(apkFilePath: '/tmp/app.apk', sizeBytes: 100, silent: false, reopenAfterInstall: false).toList();
+      final events =
+          await platform.install(apkFilePath: '/tmp/app.apk', sizeBytes: 100, silent: false, reopenAfterInstall: false).toList();
 
-    expect(events.single, isA<InstallFailed>());
-    expect((events.single as InstallFailed).userCancelled, isTrue);
-  });
+      final failed = events.single as InstallFailed;
+      expect(failed.userCancelled, cancelled);
+      expect(failed.nativeStatusCode, status);
+    });
+  }
 
   test('install() maps "waitingForUser" of its own session to InstallWaitingForUser', () async {
     messenger.setMockStreamHandler(
