@@ -125,7 +125,53 @@ String encodeRefusal(String key, IdentityMismatch reason) => jsonEncode({
 }
 
 /// A tap on the update card.
-enum UpdateAction { download, retry, install, installAnyway }
+enum UpdateAction {
+  download,
+  retry,
+  install,
+  installAnyway,
+
+  /// "Update now": one tap that downloads, verifies and then installs. Asks
+  /// about records waiting to sync before any byte is downloaded.
+  update,
+
+  /// [update] after the user saw the "Records not synced" popup.
+  updateAnyway,
+
+  /// The install part of [update], once the file is verified and Home is on
+  /// screen. Started by the card, never by a background check.
+  continueUpdate,
+}
+
+/// Whether a download that stopped with [failure] can continue by itself
+/// when the connection is back: no answer came, the server had a passing
+/// problem, or the transfer ended early. A missing file (404/403), a bad
+/// checksum, a refusal or a full disk does not get better by trying again.
+bool resumesByItself(UpdateFailure failure) => switch (failure) {
+      NetworkFailure(:final statusCode, :final message) => switch (
+            statusCode ?? downloadStatusIn(message)) {
+          null => true,
+          final code => code >= 500 || code == 408 || code == 429,
+        },
+      DownloadIncomplete() => true,
+      _ => false,
+    };
+
+/// The HTTP status a download failure names in its text. The download
+/// carries no status code of its own: both download engines (Android's
+/// service and the Dart one) report "Unexpected status 404 for ranged
+/// request".
+int? downloadStatusIn(String message) =>
+    int.tryParse(RegExp(r'Unexpected status (\d{3})\b').firstMatch(message)?.group(1) ?? '');
+
+/// Whether the install part of a one-tap update may start without asking
+/// again: nothing waits to sync, or the user agreed at the tap to at least
+/// as many records as wait now. An unknown count always asks.
+bool installWithoutAsking({required int? pendingNow, required int? consented}) {
+  if (pendingNow == null) return false;
+  if (pendingNow == 0) return true;
+  return consented != null && pendingNow <= consented;
+}
 
 /// What a check or a tap ended in.
 enum UpdateOutcome {
@@ -148,8 +194,12 @@ enum UpdateOutcome {
   unreachable,
   refused,
 
-  /// Records wait to sync: nothing was installed.
+  /// Records wait to sync: nothing was installed (nor downloaded, for
+  /// [UpdateAction.update]).
   recordsWaiting,
+
+  /// "Install unknown apps" is off for this app: nothing was downloaded.
+  permissionNeeded,
 }
 
 UpdateOutcome outcomeOf(RecheckDecision decision) => switch (decision) {
@@ -169,15 +219,17 @@ String? actionMessage(UpdateOutcome outcome, {String? version}) =>
     switch (outcome) {
       UpdateOutcome.done ||
       UpdateOutcome.skipped ||
-      UpdateOutcome.recordsWaiting =>
+      UpdateOutcome.recordsWaiting ||
+      // The card shows "Permission needed" with Open settings.
+      UpdateOutcome.permissionNeeded =>
         null,
       UpdateOutcome.busy => 'The update is busy. Wait for it to finish.',
       UpdateOutcome.noInternet =>
         'Internet needed. Connect to the internet and try again.',
       UpdateOutcome.newer =>
-        'A newer version ($version) is available. Download it to continue.',
+        'A newer version ($version) is available. Tap Update now to continue.',
       UpdateOutcome.replaced =>
-        'Version $version was published again. Download it to continue.',
+        'Version $version was published again. Tap Update now to continue.',
       UpdateOutcome.older =>
         "Couldn't confirm this update. Try again in a few minutes.",
       UpdateOutcome.upToDate ||
@@ -211,7 +263,8 @@ String menuMessage(
       UpdateOutcome.unreachable ||
       UpdateOutcome.refused ||
       UpdateOutcome.skipped ||
-      UpdateOutcome.recordsWaiting =>
+      UpdateOutcome.recordsWaiting ||
+      UpdateOutcome.permissionNeeded =>
         cardShown
             ? 'Version $version is available. Open Home to update.'
             : "Couldn't reach the update server. Try again later.",

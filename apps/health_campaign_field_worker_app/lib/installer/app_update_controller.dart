@@ -43,6 +43,12 @@ Future<int?> installWhenSynced({
 /// [UpdateOutcome.recordsWaiting] (null: the count is unknown).
 typedef ActionResult = ({UpdateOutcome outcome, int? pending});
 
+/// A one-tap update ([UpdateAction.update]) asked for in this run of the
+/// app: the release [key] to install once verified, the user who tapped,
+/// and how many records waiting to sync they agreed to ([consented]; null:
+/// the count was unknown).
+typedef _UpdateRequest = ({String key, String? userId, int? consented});
+
 /// Owns the app's single [DigitInstaller] and decides when to check for an
 /// update and what the home card shows.
 ///
@@ -54,12 +60,19 @@ typedef ActionResult = ({UpdateOutcome outcome, int? pending});
 /// - Background checks (home screen opens, auto-sync tick) only look for an
 ///   update while none is confirmed on the card, so they never change a card
 ///   the user is acting on.
+/// - "Update now" ([UpdateAction.update]) is one tap: permission and records
+///   are checked before the download, a dropped download continues by
+///   itself, and once the file is verified the card starts the install part
+///   ([UpdateAction.continueUpdate]) when Home is on screen. Only a tap in
+///   this run of the app leads to an install.
 ///
 /// App-lifetime rather than owned by `InstallerCard`, so a download in
 /// progress survives the home page being rebuilt or replaced.
 class AppUpdateController extends ChangeNotifier {
   AppUpdateController._()
       : _isConnected = _deviceIsConnected,
+        _connectivityChanges = _deviceConnectivityChanges,
+        _resumeDelays = defaultResumeDelays,
         _now = DateTime.now;
 
   /// A controller with [installer] already set up, and no background
@@ -73,7 +86,12 @@ class AppUpdateController extends ChangeNotifier {
     String? expectedBaseUrl,
     String? expectedTenantId,
     DateTime Function()? now,
+    Stream<bool> Function()? connectivityChanges,
+    List<Duration>? resumeDelays,
   })  : _isConnected = isConnected,
+        _connectivityChanges =
+            connectivityChanges ?? (() => const Stream<bool>.empty()),
+        _resumeDelays = resumeDelays ?? defaultResumeDelays,
         _now = now ?? DateTime.now {
     _repo = repo;
     _expectedBaseUrl = expectedBaseUrl;
@@ -93,7 +111,22 @@ class AppUpdateController extends ChangeNotifier {
   /// times a minute.
   static const tickCheckInterval = Duration(minutes: 10);
 
+  /// Automatic restarts of a one-tap update's download in a row without it
+  /// downloading more (Amit: "capped at a few tries").
+  static const maxAutoResumes = 3;
+
+  /// Wait before each automatic restart; the last one repeats.
+  static const defaultResumeDelays = [
+    Duration(seconds: 5),
+    Duration(seconds: 15),
+    Duration(seconds: 30),
+  ];
+
   final Future<bool> Function() _isConnected;
+
+  /// True whenever the phone gets a connection (wifi, mobile, ethernet).
+  final Stream<bool> Function() _connectivityChanges;
+  final List<Duration> _resumeDelays;
   final DateTime Function() _now;
 
   Future<void>? _starting;
@@ -141,6 +174,26 @@ class AppUpdateController extends ChangeNotifier {
   /// user started. Those are shown so they can retry.
   bool _failedWhileUpdating = false;
 
+  /// The one-tap update asked for in this run. In memory only, so nothing
+  /// installs by itself after a restart; dropped by anything that ends it
+  /// (a failure that does not resume by itself, a new release, another user).
+  _UpdateRequest? _request;
+
+  /// Automatic restarts since the download last got more bytes.
+  int _autoResumes = 0;
+
+  /// Bytes the download had: last reported, and when it last stopped.
+  int _lastBytes = 0;
+  int _bytesAtStop = 0;
+
+  /// An automatic restart is waiting for its delay or for a connection.
+  bool _resumePending = false;
+  Timer? _resumeTimer;
+  StreamSubscription<bool>? _resumeWait;
+
+  /// Bumped by every cancel, so a wait already under way does nothing.
+  int _resumeGeneration = 0;
+
   PackageInfo? get packageInfo => _packageInfo;
   DigitInstaller? get installer => _installer;
   UpdateState get state => _state;
@@ -165,6 +218,43 @@ class AppUpdateController extends ChangeNotifier {
         UpdateFailed() => _failedWhileUpdating,
         _ => true,
       };
+
+  /// A one-tap update has its file verified and waits for Home to be on
+  /// screen to install it ([UpdateAction.continueUpdate]).
+  bool get readyToContinue {
+    final request = _request;
+    final state = _state;
+    return request != null &&
+        !_busy &&
+        state is UpdateVerified &&
+        manifestKey(state.manifest) == request.key;
+  }
+
+  /// A one-tap update is asked for: its download ends in an install.
+  bool get updateRequested => _request != null;
+
+  /// The download of a one-tap update stopped and starts again by itself
+  /// when the connection is back.
+  bool get resumingByItself => _resumePending;
+
+  /// The last failure came out of the install and the verified file is
+  /// still there: "Try again" installs again instead of downloading.
+  bool get canRetryInstall =>
+      _state is UpdateFailed &&
+      _failedDuringInstall &&
+      _installer?.lastFilePath != null;
+
+  /// Whether [userId], logged in now, may continue the one-tap update: only
+  /// the user who tapped. Anyone else, or no one, drops it, so the card falls
+  /// back to "Install now" and its own records check.
+  bool continueAllowedFor(String? userId) {
+    final request = _request;
+    if (request == null) return false;
+    if (userId != null && request.userId == userId) return true;
+    _dropRequest();
+    notifyListeners();
+    return false;
+  }
 
   /// Whether the update was refused as not this app's: another package,
   /// key, server or tenant. Trying again cannot help; a new release can.
@@ -327,11 +417,20 @@ class AppUpdateController extends ChangeNotifier {
   /// A tap on the card. Needs internet, asks the server again, and runs
   /// [action] only when the release offered is still [shownAtTap] (default:
   /// the one on the card now). A popup left open must pass the release it
-  /// was opened for.
+  /// was opened for. [userId] is the user logged in at the tap: a one-tap
+  /// update continues only for them ([continueAllowedFor]).
+  /// [agreedPending]: for [UpdateAction.updateAnyway], the count the popup
+  /// showed (the user agreed to that, not to records saved later).
+  /// [mayInstallNow]: for [UpdateAction.continueUpdate], asked again right
+  /// before installing or asking about records, since the server check in
+  /// between can take seconds: false keeps the update waiting for Home.
   Future<ActionResult> runAction(
     UpdateAction action, {
     required PendingRecordCount pendingRecords,
     UpdateManifest? shownAtTap,
+    String? userId,
+    int? agreedPending,
+    bool Function()? mayInstallNow,
   }) async {
     await start();
     final installer = _installer;
@@ -340,6 +439,13 @@ class AppUpdateController extends ChangeNotifier {
       return (outcome: UpdateOutcome.skipped, pending: null);
     }
     if (_busy || _working) return (outcome: UpdateOutcome.busy, pending: null);
+    _UpdateRequest? request;
+    if (action == UpdateAction.continueUpdate) {
+      // One go per request: whatever this ends in, a later install needs a
+      // tap, so nothing loops (Cancel install returns to the verified file).
+      request = _request;
+      _dropRequest();
+    }
     _busy = true;
     notifyListeners();
     try {
@@ -353,7 +459,17 @@ class AppUpdateController extends ChangeNotifier {
         return (outcome: outcomeOf(decision), pending: null);
       }
       if (_working) return (outcome: UpdateOutcome.busy, pending: null);
-      return await _perform(action, installer, pendingRecords);
+      if (action != UpdateAction.continueUpdate) {
+        // A tap that acts ends what was asked before (an update or Install
+        // now starts its own); one that stopped earlier (offline, a newer
+        // release) leaves a waiting restart alone.
+        _dropRequest();
+      }
+      return await _perform(action, installer, pendingRecords,
+          request: request,
+          userId: userId,
+          agreedPending: agreedPending,
+          mayInstallNow: mayInstallNow);
     } finally {
       _busy = false;
       notifyListeners();
@@ -375,16 +491,59 @@ class AppUpdateController extends ChangeNotifier {
   Future<ActionResult> _perform(
     UpdateAction action,
     DigitInstaller installer,
-    PendingRecordCount pendingRecords,
-  ) async {
+    PendingRecordCount pendingRecords, {
+    _UpdateRequest? request,
+    String? userId,
+    int? agreedPending,
+    bool Function()? mayInstallNow,
+  }) async {
     const done = (outcome: UpdateOutcome.done, pending: null);
     switch (action) {
+      case UpdateAction.update || UpdateAction.updateAnyway:
+        // Already verified, or the install failed with the file kept: only
+        // the install is left, with today's records check.
+        if (_state is UpdateVerified || canRetryInstall) {
+          if (action == UpdateAction.updateAnyway) {
+            await installer.install();
+            return done;
+          }
+          return _installWhenSynced(installer, pendingRecords);
+        }
+        return _startUpdate(
+          installer,
+          pendingRecords,
+          userId: userId,
+          askFirst: action == UpdateAction.update,
+          agreedPending: agreedPending,
+        );
+      case UpdateAction.continueUpdate:
+        final state = _state;
+        if (request == null ||
+            state is! UpdateVerified ||
+            manifestKey(state.manifest) != request.key) {
+          return (outcome: UpdateOutcome.skipped, pending: null);
+        }
+        final pending = await _countPending(pendingRecords);
+        // Home can be covered by now (the check above took a while): wait
+        // for it again, with the request kept.
+        if (mayInstallNow != null && !mayInstallNow()) {
+          _request = request;
+          return (outcome: UpdateOutcome.skipped, pending: null);
+        }
+        if (!installWithoutAsking(
+          pendingNow: pending,
+          consented: request.consented,
+        )) {
+          return (outcome: UpdateOutcome.recordsWaiting, pending: pending);
+        }
+        await installer.install();
+        return done;
       case UpdateAction.download:
         unawaited(installer.download());
         return done;
       case UpdateAction.retry:
         // The verified file can be gone (storage cleared): download it again.
-        if (_failedDuringInstall && installer.lastFilePath != null) {
+        if (canRetryInstall) {
           return _installWhenSynced(installer, pendingRecords);
         }
         unawaited(installer.download());
@@ -397,10 +556,155 @@ class AppUpdateController extends ChangeNotifier {
         }
         return _installWhenSynced(installer, pendingRecords);
       case UpdateAction.installAnyway:
-        if (_state is! UpdateVerified) return done;
+        // Also after a failed install with the file kept: the popup that
+        // offers this comes from "Try again" there too.
+        if (_state is! UpdateVerified && !canRetryInstall) return done;
         await installer.install();
         return done;
     }
+  }
+
+  /// The download part of a one-tap update. Everything that would stop the
+  /// install is checked first, so no data is spent on a file that cannot be
+  /// installed: the "install unknown apps" permission, then (with
+  /// [askFirst]) records waiting to sync. Free space is checked by the
+  /// download itself before its first byte.
+  Future<ActionResult> _startUpdate(
+    DigitInstaller installer,
+    PendingRecordCount pendingRecords, {
+    required String? userId,
+    required bool askFirst,
+    int? agreedPending,
+  }) async {
+    if (!await _mayInstallApps()) {
+      _dropRequest();
+      _failedWhileUpdating = true;
+      _failedDuringInstall = false;
+      _state = const UpdateFailed(InstallUnknownAppsNotPermitted());
+      notifyListeners();
+      return (outcome: UpdateOutcome.permissionNeeded, pending: null);
+    }
+    final pending = await _countPending(pendingRecords);
+    if (askFirst && pending != 0) {
+      return (outcome: UpdateOutcome.recordsWaiting, pending: pending);
+    }
+    _request = (
+      key: manifestKey(_manifest!),
+      userId: userId,
+      // "Update anyway" agreed to the count the popup showed.
+      consented: askFirst ? pending : agreedPending,
+    );
+    _autoResumes = 0;
+    _lastBytes = 0;
+    _bytesAtStop = 0;
+    unawaited(installer.download());
+    return (outcome: UpdateOutcome.done, pending: null);
+  }
+
+  /// Unknown (the read failed or the platform cannot say) counts as allowed:
+  /// [DigitInstaller.install] asks again and shows "Permission needed".
+  static Future<bool> _mayInstallApps() async {
+    final platform = DigitInstallerPlatform.instance;
+    if (!platform.supportsInstall) return true;
+    try {
+      return await platform.canRequestPackageInstalls();
+    } catch (e) {
+      debugPrint('Could not read the install permission: $e');
+      return true;
+    }
+  }
+
+  /// Null when the count fails to load: an unknown count never installs
+  /// unasked.
+  static Future<int?> _countPending(PendingRecordCount pendingRecords) async {
+    try {
+      return await pendingRecords();
+    } catch (e) {
+      debugPrint('Could not count records waiting to sync: $e');
+      return null;
+    }
+  }
+
+  void _dropRequest() {
+    _request = null;
+    _cancelAutoResume();
+  }
+
+  /// After a failure of a one-tap update's download: start it again by
+  /// itself when that can help (Amit: continue when the connection is back,
+  /// same run only, a few tries); otherwise the update ends and the card
+  /// shows the failure with "Try again".
+  void _afterUpdateFailure(UpdateFailure reason) {
+    final request = _request;
+    final manifest = _manifest;
+    if (request == null) return;
+    final resume = !_failedDuringInstall &&
+        resumesByItself(reason) &&
+        _autoResumes < maxAutoResumes &&
+        manifest != null &&
+        manifestKey(manifest) == request.key;
+    if (!resume) {
+      _dropRequest();
+      return;
+    }
+    _bytesAtStop = _lastBytes;
+    _scheduleAutoResume();
+  }
+
+  void _scheduleAutoResume() {
+    _cancelAutoResume();
+    final delay =
+        _resumeDelays[_autoResumes.clamp(0, _resumeDelays.length - 1)];
+    _autoResumes++;
+    _resumePending = true;
+    final generation = _resumeGeneration;
+    void arm() {
+      _resumeWait?.cancel();
+      _resumeWait = null;
+      _resumeTimer ??= Timer(delay, _autoResume);
+    }
+
+    // Listen before asking, so a connection that comes back in between is
+    // not missed.
+    _resumeWait = _connectivityChanges().where((c) => c).take(1).listen((_) {
+      if (generation == _resumeGeneration) arm();
+    });
+    unawaited(_isConnected().then((online) {
+      if (online && generation == _resumeGeneration) arm();
+    }));
+  }
+
+  void _cancelAutoResume() {
+    _resumeGeneration++;
+    _resumeTimer?.cancel();
+    _resumeTimer = null;
+    _resumeWait?.cancel();
+    _resumeWait = null;
+    _resumePending = false;
+  }
+
+  /// Continues the stopped download from its last byte (same task id), when
+  /// the update is still the one asked for and nothing else runs.
+  void _autoResume() {
+    _resumeTimer = null;
+    if (_busy) {
+      // A tap is being handled; it may end without starting anything
+      // (offline, a popup cancelled), so look again shortly.
+      _resumeTimer = Timer(_resumeDelays.first, _autoResume);
+      return;
+    }
+    _resumePending = false;
+    final installer = _installer;
+    final request = _request;
+    final manifest = _manifest;
+    final stillAsked = installer != null &&
+        request != null &&
+        manifest != null &&
+        manifestKey(manifest) == request.key &&
+        _state is UpdateFailed &&
+        !_working;
+    notifyListeners();
+    if (stillAsked) unawaited(installer.download());
   }
 
   Future<ActionResult> _installWhenSynced(
@@ -476,6 +780,8 @@ class AppUpdateController extends ChangeNotifier {
   }
 
   void _resetCard() {
+    // Another release, or none: what was asked for is gone.
+    _dropRequest();
     _fromSaved = false;
     _savedFileReady = false;
     _failedDuringInstall = false;
@@ -541,6 +847,13 @@ class AppUpdateController extends ChangeNotifier {
         _failedDuringInstall =
             _state is UpdateVerified || _state is UpdateInstalling;
       }
+      _afterUpdateFailure(reason);
+    }
+    if (state is UpdateDownloading) {
+      final bytes = state.progress.bytesReceived;
+      // More than it had when it last stopped: the restarts are working.
+      if (bytes > _bytesAtStop) _autoResumes = 0;
+      _lastBytes = bytes;
     }
     if (state is UpdateVerified) {
       _manifest = state.manifest;
@@ -581,6 +894,14 @@ class AppUpdateController extends ChangeNotifier {
         manifestKey(_manifest!) == manifestKey(manifest);
     if (alreadyDownloaded && stillShown) unawaited(installer.download());
   }
+
+  static Stream<bool> _deviceConnectivityChanges() =>
+      Connectivity().onConnectivityChanged.map(
+            (result) =>
+                result.contains(ConnectivityResult.wifi) ||
+                result.contains(ConnectivityResult.mobile) ||
+                result.contains(ConnectivityResult.ethernet),
+          );
 
   static Future<bool> _deviceIsConnected() async {
     try {

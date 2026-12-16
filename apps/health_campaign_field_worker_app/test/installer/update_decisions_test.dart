@@ -203,4 +203,57 @@ void main() {
       expect(menuMessage(UpdateOutcome.upToDate, cardShown: false, currentVersion: '2.2.113'), contains('2.2.113'));
     });
   });
+
+  group('one tap: a dropped download continues by itself only when that can help', () {
+    test('no answer, a passing server problem, or an early end: yes', () {
+      expect(resumesByItself(const NetworkFailure('reset')), isTrue);
+      expect(resumesByItself(const NetworkFailure('bad gateway', null, 502)), isTrue);
+      expect(resumesByItself(const NetworkFailure('server error', null, 500)), isTrue);
+      expect(resumesByItself(const NetworkFailure('timeout', null, 408)), isTrue);
+      expect(resumesByItself(const NetworkFailure('slow down', null, 429)), isTrue);
+      expect(resumesByItself(const DownloadIncomplete(bytesReceived: 5, totalBytes: 10)), isTrue);
+    });
+
+    test('the download names its HTTP status only in its text: read from there', () {
+      // Both download engines word it like this (BackgroundDownloadService.kt, chunk_worker.dart).
+      expect(downloadStatusIn('Unexpected status 404 for ranged request'), 404);
+      expect(downloadStatusIn('java.io.IOException: Unexpected status 503 for ranged request'), 503);
+      expect(downloadStatusIn('Connection reset'), isNull);
+      expect(resumesByItself(const NetworkFailure('Unexpected status 404 for ranged request')), isFalse);
+      expect(resumesByItself(const NetworkFailure('Unexpected status 403 for ranged request')), isFalse);
+      expect(resumesByItself(const NetworkFailure('Unexpected status 503 for ranged request')), isTrue);
+      expect(resumesByItself(const NetworkFailure('Unexpected status 429 for ranged request')), isTrue);
+    });
+
+    test('a missing file, a bad file, a refusal or a full disk: no', () {
+      expect(resumesByItself(const NetworkFailure('gone', null, 404)), isFalse);
+      expect(resumesByItself(const NetworkFailure('forbidden', null, 403)), isFalse);
+      expect(resumesByItself(const NetworkFailure('client error', null, 499)), isFalse);
+      expect(resumesByItself(const ChecksumMismatch(expectedSha256: 'a', actualSha256: 'b')), isFalse);
+      expect(
+          resumesByItself(const IdentityMismatch(field: IdentityField.packageName, expected: 'a', actual: 'b')),
+          isFalse);
+      expect(resumesByItself(const InsufficientStorage()), isFalse);
+      expect(resumesByItself(const UserCancelled()), isFalse);
+    });
+  });
+
+  group('one tap: install without asking again', () {
+    test('nothing waits: installs', () {
+      expect(installWithoutAsking(pendingNow: 0, consented: 0), isTrue);
+      expect(installWithoutAsking(pendingNow: 0, consented: null), isTrue);
+    });
+
+    test('no more than agreed to at the tap: installs', () {
+      expect(installWithoutAsking(pendingNow: 2, consented: 2), isTrue);
+      expect(installWithoutAsking(pendingNow: 1, consented: 2), isTrue);
+    });
+
+    test('more than agreed to, any after a 0 at the tap, or an unknown count: asks', () {
+      expect(installWithoutAsking(pendingNow: 3, consented: 2), isFalse);
+      expect(installWithoutAsking(pendingNow: 1, consented: 0), isFalse);
+      expect(installWithoutAsking(pendingNow: 1, consented: null), isFalse);
+      expect(installWithoutAsking(pendingNow: null, consented: 5), isFalse);
+    });
+  });
 }

@@ -43,6 +43,11 @@ class _Status extends _Answer {
 
 class _Drops extends _Answer {}
 
+/// The server answers only when [reply] completes.
+class _Waits extends _Answer {
+  final reply = Completer<_Answer>();
+}
+
 /// A downloader whose next [start] replays [nextStates]; [completeTaskIds]
 /// are files already downloaded on the phone.
 class _FakeDownloader implements downloads.Downloader {
@@ -52,9 +57,13 @@ class _FakeDownloader implements downloads.Downloader {
   final completeTaskIds = <String>{};
   List<downloads.DownloadState>? nextStates;
 
+  /// Streams for the next starts, in order, before [nextStates].
+  final queued = <Stream<downloads.DownloadState>>[];
+
   @override
   Stream<downloads.DownloadState> start(downloads.DownloadRequest request) {
     started.add(request.taskId);
+    if (queued.isNotEmpty) return queued.removeAt(0);
     return Stream.fromIterable(
       nextStates ?? [downloads.DownloadCompleted(apkPath)],
     );
@@ -98,8 +107,11 @@ class _FakePlatform extends DigitInstallerPlatform {
           ? const PackageIdentity(packageName: 'com.digit.hcm', versionCode: 113, signingCertSha256: null)
           : apkIdentity;
 
+  /// "Install unknown apps" for this app.
+  bool installPermitted = true;
+
   @override
-  Future<bool> canRequestPackageInstalls() async => true;
+  Future<bool> canRequestPackageInstalls() async => installPermitted;
 
   @override
   Stream<InstallProgressEvent> install({
@@ -131,6 +143,7 @@ void main() {
   late bool connected;
   late _Answer answer;
   late int requests;
+  late StreamController<bool> connectivity;
 
   setUpAll(() async {
     tempDir = await Directory.systemTemp.createTemp('app_update_controller_test');
@@ -148,15 +161,18 @@ void main() {
     connected = true;
     answer = _Offers(_release(116));
     requests = 0;
+    connectivity = StreamController<bool>.broadcast();
   });
 
   Future<AppUpdateController> controller() async {
     final client = MockClient((request) async {
       requests++;
-      return switch (answer) {
+      var next = answer;
+      if (next is _Waits) next = await next.reply.future;
+      return switch (next) {
         _Offers(:final manifest) => http.Response(jsonEncode(manifest.toJson()), 200),
         _Status(:final code) => http.Response('', code),
-        _Drops() => throw const SocketException('Network is unreachable'),
+        _Drops() || _Waits() => throw const SocketException('Network is unreachable'),
       };
     });
     final c = AppUpdateController.test(
@@ -179,6 +195,8 @@ void main() {
       repo: _repo,
       expectedBaseUrl: _server,
       expectedTenantId: _tenant,
+      connectivityChanges: () => connectivity.stream,
+      resumeDelays: const [Duration.zero],
     );
     await c.start();
     return c;
@@ -807,6 +825,476 @@ void main() {
 
     test('a wrong signing certificate is also "Verification failed"', () {
       expect(updateFailureTitle(const SignatureMismatch(expectedSha256: 'a', actualSha256: 'b')), 'Verification failed');
+    });
+  });
+
+  // Amit 2026-12-16: download and install in one tap, with every check of
+  // the two-tap flow kept. Answers: Q1 (a) the install starts when Home is
+  // next on screen, Q2 records are asked about at the tap, Q3 (a) a dropped
+  // download continues by itself, a few tries.
+  group('one tap: Update now', () {
+    const amit = 'user-a';
+
+    Future<ActionResult> update(
+      AppUpdateController c, {
+      int? pending = 0,
+      UpdateAction action = UpdateAction.update,
+      String? user = amit,
+      int? agreed,
+      bool Function()? mayInstallNow,
+    }) =>
+        c.runAction(action,
+            pendingRecords: () async => pending,
+            userId: user,
+            agreedPending: agreed,
+            mayInstallNow: mayInstallNow);
+
+    downloads.DownloadState progressAt(int bytes) => downloads.DownloadInProgress(
+          downloads.DownloadProgress(
+            bytesReceived: bytes,
+            totalBytes: 100,
+            bytesPerSecond: 1,
+            chunksTotal: 1,
+            chunksCompleted: 0,
+          ),
+        );
+    const dropped = downloads.DownloadFailed(downloads.DownloadNetworkFailure('reset'));
+
+    /// A card whose one-tap update has its file verified (Home not yet seen).
+    Future<AppUpdateController> waitingForHome({int? pending = 0}) async {
+      final c = await confirmedCard(_release(116));
+      final first = await update(c, pending: pending);
+      if (first.outcome == UpdateOutcome.recordsWaiting) {
+        await update(c, pending: pending, action: UpdateAction.updateAnyway, agreed: first.pending);
+      }
+      await settle();
+      expect(c.readyToContinue, isTrue);
+      return c;
+    }
+
+    test('downloads, waits for Home, then installs once', () async {
+      final c = await confirmedCard(_release(116));
+
+      expect((await update(c)).outcome, UpdateOutcome.done);
+      await settle();
+      expect(c.state, isA<UpdateVerified>());
+      expect(platform.installs, 0, reason: 'the card starts the install when Home is on screen');
+      expect(c.readyToContinue, isTrue);
+
+      expect(c.continueAllowedFor(amit), isTrue);
+      expect((await update(c, action: UpdateAction.continueUpdate)).outcome, UpdateOutcome.done);
+      expect(platform.installs, 1);
+      expect(c.readyToContinue, isFalse);
+      expect((await update(c, action: UpdateAction.continueUpdate)).outcome, UpdateOutcome.skipped);
+      expect(platform.installs, 1, reason: 'one install per tap');
+    });
+
+    test('records waiting at the tap: asks before downloading; the same count later installs without asking again',
+        () async {
+      final c = await confirmedCard(_release(116));
+
+      expect(await update(c, pending: 2), (outcome: UpdateOutcome.recordsWaiting, pending: 2));
+      await settle();
+      expect(downloader.started, isEmpty, reason: 'no data spent before the user agrees');
+      expect(c.readyToContinue, isFalse);
+
+      expect((await update(c, pending: 2, action: UpdateAction.updateAnyway, agreed: 2)).outcome,
+          UpdateOutcome.done);
+      await settle();
+      expect(c.readyToContinue, isTrue);
+      expect((await update(c, pending: 2, action: UpdateAction.continueUpdate)).outcome, UpdateOutcome.done);
+      expect(platform.installs, 1);
+    });
+
+    test('"Update anyway" agrees to the count the popup showed, not to records saved while it was open',
+        () async {
+      final c = await confirmedCard(_release(116));
+      await update(c, pending: 2);
+      // 3 records by the time the user taps "Update anyway" on a popup that said 2.
+      await update(c, pending: 3, action: UpdateAction.updateAnyway, agreed: 2);
+      await settle();
+      expect((await update(c, pending: 3, action: UpdateAction.continueUpdate)).outcome,
+          UpdateOutcome.recordsWaiting);
+      expect(platform.installs, 0);
+    });
+
+    test('a record saved during the download asks again before installing', () async {
+      final c = await waitingForHome();
+
+      expect(await update(c, pending: 1, action: UpdateAction.continueUpdate),
+          (outcome: UpdateOutcome.recordsWaiting, pending: 1));
+      expect(platform.installs, 0);
+      expect(c.readyToContinue, isFalse, reason: 'the popup decides now, not the timer');
+
+      expect((await update(c, pending: 1, action: UpdateAction.installAnyway)).outcome, UpdateOutcome.done);
+      expect(platform.installs, 1);
+    });
+
+    test('more records than agreed to at the tap asks again', () async {
+      final c = await waitingForHome(pending: 2);
+      expect((await update(c, pending: 3, action: UpdateAction.continueUpdate)).outcome,
+          UpdateOutcome.recordsWaiting);
+      expect(platform.installs, 0);
+    });
+
+    test('an unknown count at the tap asks', () async {
+      final c = await confirmedCard(_release(116));
+      expect(await update(c, pending: null), (outcome: UpdateOutcome.recordsWaiting, pending: null));
+      expect(downloader.started, isEmpty);
+    });
+
+    test('an unknown count before installing asks', () async {
+      final c = await waitingForHome();
+      expect((await update(c, pending: null, action: UpdateAction.continueUpdate)).outcome,
+          UpdateOutcome.recordsWaiting);
+      expect(platform.installs, 0);
+    });
+
+    test('a file verified without a tap (background check) is never installed by itself', () async {
+      await saveUpdate(_release(116));
+      downloader.completeTaskIds.add(DigitInstaller.taskIdFor(_release(116)));
+      final c = await controller();
+
+      await c.checkForUpdate();
+      await settle();
+      expect(c.state, isA<UpdateVerified>());
+      expect(c.readyToContinue, isFalse);
+      expect((await update(c, action: UpdateAction.continueUpdate)).outcome, UpdateOutcome.skipped);
+      expect(platform.installs, 0);
+    });
+
+    test('Cancel install on the Android screen does not start the install again', () async {
+      final c = await waitingForHome();
+      platform.installEvents = StreamController<InstallProgressEvent>();
+      final install = update(c, action: UpdateAction.continueUpdate);
+      platform.installEvents!.add(const InstallWaitingForUser(7));
+      for (var i = 0; i < 500; i++) {
+        final s = c.state;
+        if (s is UpdateInstalling && s.waitingForUser) break;
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+
+      await c.cancelInstall();
+      await install;
+      expect(c.state, isA<UpdateVerified>());
+      expect(c.readyToContinue, isFalse, reason: 'back to "Install now", no loop');
+      expect(platform.installs, 1);
+    });
+
+    test('offline when Home comes back: no install, the card keeps Install now', () async {
+      final c = await waitingForHome();
+      connected = false;
+
+      expect((await update(c, action: UpdateAction.continueUpdate)).outcome, UpdateOutcome.noInternet);
+      expect(platform.installs, 0);
+      expect(c.state, isA<UpdateVerified>());
+      expect(c.readyToContinue, isFalse);
+    });
+
+    test('a newer release when Home comes back: shows it and installs nothing', () async {
+      final c = await waitingForHome();
+      answer = _Offers(_release(117));
+
+      expect((await update(c, action: UpdateAction.continueUpdate)).outcome, UpdateOutcome.newer);
+      expect(platform.installs, 0);
+      expect((c.state as UpdateAvailable).manifest.versionCode, 117);
+      expect(downloader.started, hasLength(1), reason: 'the newer release is not downloaded unasked');
+    });
+
+    test('another user when Home comes back: the update stops at Install now', () async {
+      final c = await waitingForHome();
+      expect(c.continueAllowedFor('user-b'), isFalse);
+      expect(c.readyToContinue, isFalse);
+      expect(c.continueAllowedFor(amit), isFalse, reason: 'dropped, not paused');
+      expect(c.state, isA<UpdateVerified>());
+    });
+
+    test('no one logged in when Home comes back: the update stops at Install now', () async {
+      final c = await waitingForHome();
+      expect(c.continueAllowedFor(null), isFalse);
+      expect(c.readyToContinue, isFalse);
+    });
+
+    test('a tap with no known user never continues by itself', () async {
+      final c = await confirmedCard(_release(116));
+      await update(c, user: null);
+      await settle();
+      expect(c.continueAllowedFor(null), isFalse);
+    });
+
+    test('"Install unknown apps" off: says so before downloading anything; on again, the update runs',
+        () async {
+      final c = await confirmedCard(_release(116));
+      platform.installPermitted = false;
+
+      expect((await update(c)).outcome, UpdateOutcome.permissionNeeded);
+      expect(downloader.started, isEmpty);
+      expect((c.state as UpdateFailed).reason, isA<InstallUnknownAppsNotPermitted>());
+      expect(c.isVisible, isTrue);
+      expect(c.canRetryInstall, isFalse, reason: 'Try again runs the whole update');
+
+      platform.installPermitted = true;
+      expect((await update(c)).outcome, UpdateOutcome.done);
+      await settle();
+      expect(c.readyToContinue, isTrue);
+    });
+
+    test('a dropped download continues by itself when online, then waits for Home', () async {
+      final c = await confirmedCard(_release(116));
+      downloader.queued.add(Stream.fromIterable([progressAt(10), dropped]));
+
+      await update(c);
+      await settle();
+      await settle();
+      final task = DigitInstaller.taskIdFor(_release(116));
+      expect(downloader.started, [task, task], reason: 'same task id: it resumes');
+      expect(c.readyToContinue, isTrue);
+    });
+
+    test('offline when it drops: waits for the connection, then continues', () async {
+      final c = await confirmedCard(_release(116));
+      final first = StreamController<downloads.DownloadState>();
+      downloader.queued.add(first.stream);
+
+      await update(c);
+      connected = false;
+      first
+        ..add(progressAt(10))
+        ..add(dropped);
+      await first.close();
+      await settle();
+      expect(c.resumingByItself, isTrue);
+      expect(downloader.started, hasLength(1), reason: 'no try while offline');
+
+      connected = true;
+      connectivity.add(true);
+      await settle();
+      await settle();
+      expect(downloader.started, hasLength(2));
+      expect(c.readyToContinue, isTrue);
+    });
+
+    test('three drops in a row without progress: stops; Try again runs the whole update', () async {
+      final c = await confirmedCard(_release(116));
+      for (var i = 0; i < 4; i++) {
+        downloader.queued.add(Stream.fromIterable([dropped]));
+      }
+
+      await update(c);
+      for (var i = 0; i < 6; i++) {
+        await settle();
+      }
+      expect(downloader.started, hasLength(4), reason: 'the first try and 3 restarts');
+      expect(c.resumingByItself, isFalse);
+      expect(c.readyToContinue, isFalse);
+      expect(c.state, isA<UpdateFailed>());
+
+      expect((await update(c)).outcome, UpdateOutcome.done);
+      await settle();
+      expect(downloader.started, hasLength(5));
+      expect(c.readyToContinue, isTrue);
+    });
+
+    test('drops that each get more bytes keep going past 3 tries', () async {
+      final c = await confirmedCard(_release(116));
+      for (var i = 1; i <= 4; i++) {
+        downloader.queued.add(Stream.fromIterable([progressAt(i * 10), dropped]));
+      }
+
+      await update(c);
+      for (var i = 0; i < 8; i++) {
+        await settle();
+      }
+      expect(downloader.started, hasLength(5));
+      expect(c.readyToContinue, isTrue);
+    });
+
+    test('a failure that trying again cannot fix (checksum) ends the update: no restart', () async {
+      final c = await confirmedCard(_release(116));
+      downloader.queued.add(Stream.fromIterable([
+        const downloads.DownloadFailed(
+          downloads.DownloadChecksumMismatch(expectedSha256: 'a', actualSha256: 'b'),
+        ),
+      ]));
+
+      await update(c);
+      await settle();
+      await settle();
+      expect(downloader.started, hasLength(1));
+      expect(c.resumingByItself, isFalse);
+      expect(c.readyToContinue, isFalse);
+    });
+
+    test('a newer release found while it waits to restart ends the wait', () async {
+      final c = await confirmedCard(_release(116));
+      final first = StreamController<downloads.DownloadState>();
+      downloader.queued.add(first.stream);
+      await update(c);
+      connected = false;
+      first.add(dropped);
+      await first.close();
+      await settle();
+      expect(c.resumingByItself, isTrue);
+
+      connected = true;
+      answer = _Offers(_release(117));
+      expect(await c.checkNow(), UpdateOutcome.newer);
+      expect(c.resumingByItself, isFalse);
+      connectivity.add(true);
+      await settle();
+      expect(downloader.started, hasLength(1), reason: 'v116 is not resumed');
+    });
+
+    test('nothing installs by itself after a restart: the request is not saved', () async {
+      await waitingForHome();
+      final restarted = await controller();
+      await settle();
+      expect(restarted.readyToContinue, isFalse);
+      expect(platform.installs, 0);
+    });
+
+    test('Update now on a file already verified installs with the records check of Install now', () async {
+      final c = await confirmedCard(_release(116));
+      await tap(c, UpdateAction.download);
+      await settle();
+      expect(c.state, isA<UpdateVerified>());
+
+      expect(await update(c, pending: 2), (outcome: UpdateOutcome.recordsWaiting, pending: 2));
+      expect(platform.installs, 0);
+      expect((await update(c, pending: 2, action: UpdateAction.updateAnyway)).outcome, UpdateOutcome.done);
+      expect(platform.installs, 1);
+      expect(downloader.started, hasLength(1), reason: 'not downloaded again');
+    });
+
+    test('Install now tapped before Home is checked, then Cancel install: no install by itself', () async {
+      final c = await waitingForHome();
+      platform.installEvents = StreamController<InstallProgressEvent>();
+      final install = tap(c, UpdateAction.install);
+      platform.installEvents!.add(const InstallWaitingForUser(7));
+      for (var i = 0; i < 500; i++) {
+        final s = c.state;
+        if (s is UpdateInstalling && s.waitingForUser) break;
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      await c.cancelInstall();
+      await install;
+
+      expect(c.state, isA<UpdateVerified>());
+      expect(c.readyToContinue, isFalse, reason: 'the manual tap ended the one-tap update');
+    });
+
+    test('Install now with records waiting, Cancel on the popup: no install by itself', () async {
+      final c = await waitingForHome();
+      expect((await tap(c, UpdateAction.install, pending: 2)).outcome, UpdateOutcome.recordsWaiting);
+      expect(c.readyToContinue, isFalse);
+      expect(platform.installs, 0);
+    });
+
+    test('Home covered while the server is asked: no install, it waits for Home again', () async {
+      final c = await waitingForHome();
+      expect((await update(c, action: UpdateAction.continueUpdate, mayInstallNow: () => false)).outcome,
+          UpdateOutcome.skipped);
+      expect(platform.installs, 0);
+      expect(c.readyToContinue, isTrue);
+
+      expect((await update(c, action: UpdateAction.continueUpdate, mayInstallNow: () => true)).outcome,
+          UpdateOutcome.done);
+      expect(platform.installs, 1);
+    });
+
+    test('Try again offline while it waits to restart: the restart still runs when the connection is back',
+        () async {
+      final c = await confirmedCard(_release(116));
+      final first = StreamController<downloads.DownloadState>();
+      downloader.queued.add(first.stream);
+      await update(c);
+      connected = false;
+      first.add(dropped);
+      await first.close();
+      await settle();
+      expect(c.resumingByItself, isTrue);
+
+      expect((await update(c)).outcome, UpdateOutcome.noInternet);
+      expect(c.resumingByItself, isTrue, reason: 'the tap started nothing');
+
+      connected = true;
+      connectivity.add(true);
+      await settle();
+      await settle();
+      expect(downloader.started, hasLength(2));
+      expect(c.readyToContinue, isTrue);
+    });
+
+    test('the APK is gone from the server (404): no restart by itself', () async {
+      final c = await confirmedCard(_release(116));
+      downloader.queued.add(Stream.fromIterable([
+        const downloads.DownloadFailed(
+          downloads.DownloadNetworkFailure('Unexpected status 404 for ranged request'),
+        ),
+      ]));
+      await update(c);
+      await settle();
+      await settle();
+      expect(downloader.started, hasLength(1));
+      expect(c.resumingByItself, isFalse);
+    });
+
+    test('a failed install with the file kept: Install anyway after the popup installs it', () async {
+      final c = await confirmedCard(_release(116));
+      await tap(c, UpdateAction.download);
+      await settle();
+      platform.installEvents = StreamController<InstallProgressEvent>();
+      final install = tap(c, UpdateAction.install);
+      platform.installEvents!
+          .add(const InstallFailed(userCancelled: false, nativeStatusCode: 1, message: 'boom'));
+      await platform.installEvents!.close();
+      await install;
+      expect(c.state, isA<UpdateFailed>());
+      expect(c.canRetryInstall, isTrue);
+
+      platform.installEvents = null;
+      expect((await tap(c, UpdateAction.retry, pending: 2)).outcome, UpdateOutcome.recordsWaiting);
+      expect((await tap(c, UpdateAction.installAnyway, pending: 2)).outcome, UpdateOutcome.done);
+      expect(platform.installs, 2, reason: 'the failed one, then the one agreed to');
+    });
+
+    test('a restart due while a tap asks the server waits for the tap, then runs if the tap started nothing',
+        () async {
+      final c = await confirmedCard(_release(116));
+      final first = StreamController<downloads.DownloadState>();
+      downloader.queued.add(first.stream);
+      await update(c);
+      connected = false;
+      first.add(dropped);
+      await first.close();
+      await settle();
+      expect(c.resumingByItself, isTrue);
+
+      connected = true;
+      final waits = _Waits();
+      answer = waits;
+      final tapped = update(c);
+      connectivity.add(true);
+      await settle();
+      expect(downloader.started, hasLength(1), reason: 'nothing starts under a running tap');
+
+      waits.reply.complete(_Drops());
+      expect((await tapped).outcome, UpdateOutcome.unreachable);
+      answer = _Offers(_release(116));
+      await settle();
+      await settle();
+      expect(downloader.started, hasLength(2), reason: 'the tap started nothing, so the restart runs');
+    });
+
+    test('a failed install whose file is gone: Try again runs the whole update, not an install', () async {
+      final c = await confirmedCard(_release(116));
+      await tap(c, UpdateAction.download);
+      await settle();
+      await File(apkPath).delete();
+
+      await tap(c, UpdateAction.install);
+      expect(c.state, isA<UpdateFailed>());
+      expect(c.canRetryInstall, isFalse);
     });
   });
 }

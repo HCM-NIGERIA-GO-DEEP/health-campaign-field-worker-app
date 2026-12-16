@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:digit_installer/digit_installer.dart';
 import 'package:digit_ui_components/digit_components.dart';
 import 'package:digit_ui_components/theme/digit_extended_theme.dart';
@@ -26,11 +28,67 @@ class InstallerCard extends StatefulWidget {
 class _InstallerCardState extends State<InstallerCard> {
   final _controller = AppUpdateController.instance;
 
+  /// While a one-tap update waits to install: checks every second whether
+  /// Home is on screen ([_homeOnScreen]).
+  Timer? _homeGate;
+
   @override
   void initState() {
     super.initState();
     // The "when the home screen opens" check; sync ticks cover the rest.
     _controller.checkForUpdate();
+    _controller.addListener(_watchReadyToContinue);
+    _watchReadyToContinue();
+  }
+
+  @override
+  void dispose() {
+    _controller.removeListener(_watchReadyToContinue);
+    _homeGate?.cancel();
+    super.dispose();
+  }
+
+  void _watchReadyToContinue() {
+    if (_controller.readyToContinue) {
+      _homeGate ??=
+          Timer.periodic(const Duration(seconds: 1), (_) => _tryContinue());
+    } else {
+      _homeGate?.cancel();
+      _homeGate = null;
+    }
+  }
+
+  /// Amit (Q1 a): when the download ends away from Home, the install starts
+  /// the next time Home is on screen, in this run of the app. The install
+  /// closes the app, so it never starts over a form, a popup, or while the
+  /// app is in the background (Android would not show its screen there).
+  void _tryContinue() {
+    if (!mounted || !_controller.readyToContinue || !_homeOnScreen()) return;
+    if (!_controller.continueAllowedFor(_userIdOrNull())) return;
+    _run(
+      UpdateAction.continueUpdate,
+      // The server check before the install can take seconds: Home must
+      // still be on screen when it ends.
+      mayInstallNow: () => mounted && _homeOnScreen(),
+    );
+  }
+
+  /// The app is in front and this card's route is the top route at every
+  /// navigator level: no page and no dialog (any navigator) covers Home.
+  bool _homeOnScreen() {
+    if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      return false;
+    }
+    return routeChainIsCurrent(context);
+  }
+
+  /// The logged-in user, or null when no one is logged in.
+  String? _userIdOrNull() {
+    try {
+      return context.loggedInUserUuid;
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Read fresh at each tap, for the user logged in at that moment.
@@ -39,19 +97,36 @@ class _InstallerCardState extends State<InstallerCard> {
 
   /// Every tap goes through the controller: internet first, then a fresh
   /// check that the release on the card is still the one offered.
-  Future<void> _run(UpdateAction action, {UpdateManifest? shownAtTap}) async {
+  Future<void> _run(
+    UpdateAction action, {
+    UpdateManifest? shownAtTap,
+    int? agreedPending,
+    bool Function()? mayInstallNow,
+  }) async {
     final shown = shownAtTap ?? _controller.manifest;
     final result = await _controller.runAction(
       action,
       pendingRecords: _pendingRecords,
       shownAtTap: shown,
+      userId: _userIdOrNull(),
+      agreedPending: agreedPending,
+      mayInstallNow: mayInstallNow,
     );
     if (!mounted) return;
     if (result.outcome == UpdateOutcome.recordsWaiting) {
-      final installAnyway = await _askInstallAnyway(result.pending);
+      // Before the download (Amit, Q2) the popup offers to update anyway;
+      // with the file already verified, to install anyway.
+      final verified =
+          _controller.state is UpdateVerified || _controller.canRetryInstall;
+      final goOn = await _askInstallAnyway(result.pending,
+          beforeDownload: !verified);
       // Checked again after the popup: it can stay open a long time.
-      if (installAnyway && mounted) {
-        await _run(UpdateAction.installAnyway, shownAtTap: shown);
+      if (goOn && mounted) {
+        await _run(
+          verified ? UpdateAction.installAnyway : UpdateAction.updateAnyway,
+          shownAtTap: shown,
+          agreedPending: result.pending,
+        );
       }
       return;
     }
@@ -72,9 +147,11 @@ class _InstallerCardState extends State<InstallerCard> {
     );
   }
 
-  Future<bool> _askInstallAnyway(int? pending) async {
+  Future<bool> _askInstallAnyway(int? pending,
+      {required bool beforeDownload}) async {
     // Bring the card's count up to date, then say why nothing happened.
     context.read<SyncBloc>().add(SyncRefreshEvent(context.loggedInUserUuid));
+    final anyway = beforeDownload ? 'Update anyway' : 'Install anyway';
     // A record the server keeps rejecting never leaves the count, so a
     // supervisor can still let the update through, knowing the risk.
     final installAnyway = await showCustomPopup(
@@ -83,7 +160,7 @@ class _InstallerCardState extends State<InstallerCard> {
         title: 'Records not synced',
         description: '${pending == null ? "Couldn't check for records waiting to sync." : _waitingToSyncMessage(pending)}\n\n'
             'If the new version has a problem, records that are not synced '
-            'can be lost. Install anyway only when your supervisor agrees.',
+            'can be lost. $anyway only when your supervisor agrees.',
         actions: [
           DigitButton(
             label: 'Cancel',
@@ -93,7 +170,7 @@ class _InstallerCardState extends State<InstallerCard> {
                 Navigator.of(popupContext, rootNavigator: true).pop(false),
           ),
           DigitButton(
-            label: 'Install anyway',
+            label: anyway,
             type: DigitButtonType.secondary,
             size: DigitButtonSize.large,
             onPressed: () =>
@@ -144,9 +221,15 @@ class _InstallerCardState extends State<InstallerCard> {
                   fromSaved: _controller.fromSaved,
                   savedFileReady: _controller.savedFileReady,
                   busy: _controller.busy,
-                  onDownload: () => _run(UpdateAction.download),
+                  resumingByItself: _controller.resumingByItself,
+                  updateRequested: _controller.updateRequested,
+                  onUpdate: () => _run(UpdateAction.update),
                   onInstall: () => _run(UpdateAction.install),
-                  onRetry: () => _run(UpdateAction.retry),
+                  // A failed install retries the install; anything else
+                  // runs the whole update again.
+                  onRetry: () => _run(_controller.canRetryInstall
+                      ? UpdateAction.retry
+                      : UpdateAction.update),
                   onOpenInstallScreen: _controller.openInstallConfirmation,
                   onCancelInstall: _controller.cancelInstall,
                 ),
@@ -159,6 +242,54 @@ class _InstallerCardState extends State<InstallerCard> {
       },
     );
   }
+}
+
+/// Whether nothing covers the route that holds [context]: it is the top
+/// route of its navigator, and at every navigator above, the top route is
+/// the one that holds the navigator below. A page or a dialog pushed on any
+/// level (Home sits in a nested router; popups go to the root navigator)
+/// makes this false, and so does an open side menu (a drawer is not a
+/// route: it is a local history entry of the route under it). Reads routes
+/// only: pops nothing, and registers a dependency on [context] alone.
+@visibleForTesting
+bool routeChainIsCurrent(BuildContext context) {
+  final route = ModalRoute.of(context);
+  if (route != null && (!route.isCurrent || route.willHandlePopInternally)) {
+    return false;
+  }
+  var navigator = Navigator.maybeOf(context);
+  while (navigator != null) {
+    // Not Navigator.maybeOf: on a navigator's own context it returns that
+    // navigator.
+    final parent = navigator.context.findAncestorStateOfType<NavigatorState>();
+    if (parent == null) return true;
+    Route<dynamic>? top;
+    // A predicate true for the first route it sees pops nothing.
+    parent.popUntil((r) {
+      top = r;
+      return true;
+    });
+    final host = top;
+    if (host is! ModalRoute || host.willHandlePopInternally) return false;
+    final hostContext = host.subtreeContext;
+    if (hostContext == null || !_isAncestor(hostContext, navigator.context)) {
+      return false;
+    }
+    navigator = parent;
+  }
+  return true;
+}
+
+bool _isAncestor(BuildContext ancestor, BuildContext of) {
+  var found = false;
+  of.visitAncestorElements((element) {
+    if (identical(element, ancestor)) {
+      found = true;
+      return false;
+    }
+    return true;
+  });
+  return found;
 }
 
 /// Runs an update check from the side menu and reports the result as a
@@ -267,7 +398,9 @@ class _StateView extends StatelessWidget {
     required this.fromSaved,
     required this.savedFileReady,
     required this.busy,
-    required this.onDownload,
+    required this.resumingByItself,
+    required this.updateRequested,
+    required this.onUpdate,
     required this.onInstall,
     required this.onRetry,
     required this.onOpenInstallScreen,
@@ -288,7 +421,13 @@ class _StateView extends StatelessWidget {
   /// A tap is being handled: buttons are disabled.
   final bool busy;
 
-  final VoidCallback onDownload;
+  /// See [AppUpdateController.resumingByItself].
+  final bool resumingByItself;
+
+  /// See [AppUpdateController.updateRequested].
+  final bool updateRequested;
+
+  final VoidCallback onUpdate;
   final VoidCallback onInstall;
   final VoidCallback onRetry;
   final VoidCallback onOpenInstallScreen;
@@ -317,19 +456,27 @@ class _StateView extends StatelessWidget {
               fromSaved: fromSaved,
               savedFileReady: savedFileReady,
               busy: busy,
-              onDownload: onDownload,
+              onUpdate: onUpdate,
               onInstall: onInstall,
             ),
       UpdateInitializing() => const _ProgressView(label: 'Preparing download…'),
-      UpdateDownloading(:final progress) => _ProgressView(
-          label: 'Downloading ${_versionLabel('update')}',
-          fraction: progress.fraction,
-          detail: _transferDetail(
-            progress.bytesReceived,
-            progress.totalBytes,
-            progress.bytesPerSecond,
+      UpdateDownloading(:final progress) => _Section(children: [
+          _ProgressView(
+            label: 'Downloading ${_versionLabel('update')}',
+            fraction: progress.fraction,
+            detail: _transferDetail(
+              progress.bytesReceived,
+              progress.totalBytes,
+              progress.bytesPerSecond,
+            ),
           ),
-        ),
+          // Not for a background check of a file already on the phone.
+          if (updateRequested)
+            const _BodyText(
+              'When the download ends, the update installs the next time '
+              'this screen is open. The app then closes and reopens.',
+            ),
+        ]),
       UpdatePaused(:final progress) => _Section(children: [
           _ProgressView(
             label: 'Download paused',
@@ -343,7 +490,7 @@ class _StateView extends StatelessWidget {
             label: 'Resume download',
             icon: Icons.play_arrow,
             enabled: !busy,
-            onPressed: onDownload,
+            onPressed: onUpdate,
           ),
         ]),
       UpdateVerifying() => const _ProgressView(label: 'Verifying download…'),
@@ -376,6 +523,7 @@ class _StateView extends StatelessWidget {
           reason: reason,
           installer: installer,
           busy: busy,
+          resumingByItself: resumingByItself,
           onRetry: onRetry,
         ),
     };
@@ -459,7 +607,7 @@ class _AvailableView extends StatelessWidget {
     required this.fromSaved,
     required this.savedFileReady,
     required this.busy,
-    required this.onDownload,
+    required this.onUpdate,
     required this.onInstall,
   });
 
@@ -472,7 +620,7 @@ class _AvailableView extends StatelessWidget {
   /// The saved release's file is already on the phone.
   final bool savedFileReady;
   final bool busy;
-  final VoidCallback onDownload;
+  final VoidCallback onUpdate;
   final VoidCallback onInstall;
 
   @override
@@ -533,10 +681,10 @@ class _AvailableView extends StatelessWidget {
                 onPressed: onInstall,
               )
             : _ActionButton(
-                label: 'Download update',
-                icon: Icons.download,
+                label: 'Update now',
+                icon: Icons.system_update,
                 enabled: !busy,
-                onPressed: onDownload,
+                onPressed: onUpdate,
               ),
       ],
     );
@@ -662,6 +810,12 @@ class _ProgressView extends StatelessWidget {
   }
 }
 
+/// The failure card's text while the download waits to continue by itself.
+@visibleForTesting
+const resumingByItselfMessage =
+    'The download stopped. It continues by itself when the connection '
+    'works again. Tap Try again to continue now.';
+
 /// The failure card's title for [reason].
 String updateFailureTitle(UpdateFailure reason) => switch (reason) {
       UserCancelled() => 'Update cancelled',
@@ -718,12 +872,16 @@ class _FailureView extends StatelessWidget {
     required this.reason,
     required this.installer,
     required this.busy,
+    required this.resumingByItself,
     required this.onRetry,
   });
 
   final UpdateFailure reason;
   final DigitInstaller installer;
   final bool busy;
+
+  /// The download starts again by itself: say so instead of asking for a tap.
+  final bool resumingByItself;
   final VoidCallback onRetry;
 
   @override
@@ -731,8 +889,12 @@ class _FailureView extends StatelessWidget {
     return _Section(children: [
       InfoCard(
         type: reason is UserCancelled ? InfoType.warning : InfoType.error,
-        title: updateFailureTitle(reason),
-        description: updateFailureMessage(reason),
+        title: resumingByItself
+            ? 'Waiting to continue'
+            : updateFailureTitle(reason),
+        description: resumingByItself
+            ? resumingByItselfMessage
+            : updateFailureMessage(reason),
         // Its default sentence-casing lowercases hostnames, versions and
         // native error text.
         capitalizedLetter: false,
