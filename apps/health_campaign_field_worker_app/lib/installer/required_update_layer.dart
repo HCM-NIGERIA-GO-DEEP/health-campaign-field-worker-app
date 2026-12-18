@@ -118,13 +118,13 @@ class _RequiredUpdateLayerState extends State<RequiredUpdateLayer>
             if (blocked)
               RequiredUpdatePage(
                 // A run always has a phase (the controller ends one that
-                // has none); "checking" has a Cancel that ends any run.
-                phase: controller.requiredPhase ?? RequiredPhase.checking,
+                // has none); "waiting" shows "Back to Home", which ends it.
+                phase: controller.requiredPhase ?? RequiredPhase.waiting,
                 progress: state is UpdateDownloading
                     ? state.progress.fraction
                     : null,
                 canStopWaiting: controller.canStopWaiting,
-                onCancel: controller.cancelRequiredUpdate,
+                onBackToHome: controller.cancelRequiredUpdate,
                 onOpenInstallScreen: controller.openInstallConfirmation,
                 onStopWaiting: controller.stopWaitingForInstall,
               )
@@ -145,7 +145,7 @@ class RequiredUpdatePage extends StatelessWidget {
     required this.phase,
     this.progress,
     required this.canStopWaiting,
-    required this.onCancel,
+    required this.onBackToHome,
     required this.onOpenInstallScreen,
     required this.onStopWaiting,
   });
@@ -155,9 +155,11 @@ class RequiredUpdatePage extends StatelessWidget {
   /// Download progress from 0 to 1, when known.
   final double? progress;
 
-  /// The install has reported nothing for a long time.
+  /// The run has made no progress for a long time.
   final bool canStopWaiting;
-  final VoidCallback onCancel;
+
+  /// "Back to Home", only while the download waits for a connection.
+  final VoidCallback onBackToHome;
   final VoidCallback onOpenInstallScreen;
   final VoidCallback onStopWaiting;
 
@@ -165,13 +167,17 @@ class RequiredUpdatePage extends StatelessWidget {
       'The install may still finish and close the app. Do not start a form. '
       'If nothing happens, close the app and open it again.';
 
+  /// "Stop waiting" before the file reaches Android: nothing installs.
+  static const _slowText =
+      'This is taking longer than usual. You can wait, or tap Stop Waiting to go back to Home.';
+
   String get _text => switch (phase) {
         RequiredPhase.checking => 'Checking for the latest version',
         RequiredPhase.preparing => 'Preparing download',
         RequiredPhase.downloading => 'Downloading',
         RequiredPhase.waiting =>
-          'The download stopped. It continues by itself when the connection '
-              'works again. Tap Cancel to keep working.',
+          'The download stopped. It starts again by itself when the connection works. '
+              'You can wait here, or tap Back To Home and later tap Try Again on the update card.',
         RequiredPhase.verifying => 'Checking the update',
         RequiredPhase.copying => 'Preparing to install',
         RequiredPhase.confirm =>
@@ -180,19 +186,18 @@ class RequiredUpdatePage extends StatelessWidget {
         RequiredPhase.installing => 'Installing. The app will close.',
       };
 
-  /// Android has the file from the copy on: the worker cancels on
-  /// Android's own screen (ruling 5), and a confirmed install cannot stop.
-  bool get _hasCancel => switch (phase) {
+  /// No Cancel in the app (D9): the only way back is "Back to Home" while
+  /// the download waits for a connection, or "Stop waiting".
+  bool get _hasBackToHome => phase == RequiredPhase.waiting;
+
+  /// The file has not reached Android yet, so "Stop waiting" installs nothing.
+  bool get _beforeCopy => switch (phase) {
         RequiredPhase.checking ||
         RequiredPhase.preparing ||
         RequiredPhase.downloading ||
-        RequiredPhase.waiting ||
         RequiredPhase.verifying =>
           true,
-        RequiredPhase.copying ||
-        RequiredPhase.confirm ||
-        RequiredPhase.installing =>
-          false,
+        _ => false,
       };
 
   /// Nothing moves while the download waits or Android waits for a tap.
@@ -274,20 +279,20 @@ class RequiredUpdatePage extends StatelessWidget {
                     onPressed: onOpenInstallScreen,
                   ),
                 ],
-                if (_hasCancel) ...[
+                if (_hasBackToHome) ...[
                   const SizedBox(height: spacer6),
                   DigitButton(
-                    label: 'Cancel',
+                    label: 'Back to Home',
                     type: DigitButtonType.secondary,
                     size: DigitButtonSize.large,
                     mainAxisSize: MainAxisSize.max,
-                    onPressed: onCancel,
+                    onPressed: onBackToHome,
                   ),
                 ],
-                if (canStopWaiting) ...[
+                if (canStopWaiting && !_hasBackToHome) ...[
                   const SizedBox(height: spacer6),
                   Text(
-                    _stopWaitingText,
+                    _beforeCopy ? _slowText : _stopWaitingText,
                     style: textTheme.bodyS
                         .copyWith(color: theme.colorTheme.text.secondary),
                   ),

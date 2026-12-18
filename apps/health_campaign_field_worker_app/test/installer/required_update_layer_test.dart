@@ -8,6 +8,16 @@ const _stopWaitingText =
     'The install may still finish and close the app. Do not start a form. '
     'If nothing happens, close the app and open it again.';
 
+/// "Stop waiting" before the file reaches Android.
+const _slowText = 'This is taking longer than usual. You can wait, or tap Stop Waiting to go back to Home.';
+
+const _beforeCopy = {
+  RequiredPhase.checking,
+  RequiredPhase.preparing,
+  RequiredPhase.downloading,
+  RequiredPhase.verifying,
+};
+
 /// One navigator under the router, as in the app.
 class _OneScreen extends RouterDelegate<Object>
     with ChangeNotifier, PopNavigatorRouterDelegateMixin<Object> {
@@ -46,7 +56,7 @@ void main() {
           phase: phase,
           progress: progress,
           canStopWaiting: canStopWaiting,
-          onCancel: () => calls.add('cancel'),
+          onBackToHome: () => calls.add('home'),
           onOpenInstallScreen: () => calls.add('open'),
           onStopWaiting: () => calls.add('stop'),
         ),
@@ -60,21 +70,14 @@ void main() {
       RequiredPhase.preparing: 'Preparing download',
       RequiredPhase.downloading: 'Downloading',
       RequiredPhase.waiting:
-          'The download stopped. It continues by itself when the connection '
-              'works again. Tap Cancel to keep working.',
+          'The download stopped. It starts again by itself when the connection works. '
+              'You can wait here, or tap Back To Home and later tap Try Again on the update card.',
       RequiredPhase.verifying: 'Checking the update',
       RequiredPhase.copying: 'Preparing to install',
       RequiredPhase.confirm:
           'Confirm the install on the Android screen. To cancel, tap Cancel '
               'on that screen.',
       RequiredPhase.installing: 'Installing. The app will close.',
-    };
-    const withCancel = {
-      RequiredPhase.checking,
-      RequiredPhase.preparing,
-      RequiredPhase.downloading,
-      RequiredPhase.waiting,
-      RequiredPhase.verifying,
     };
 
     test('every phase has a text', () {
@@ -88,13 +91,15 @@ void main() {
         expect(tester.takeException(), isNull);
         expect(find.byType(Navigator), findsNothing);
         expect(find.text(texts[phase]!), findsOneWidget);
-        expect(find.text('Cancel'),
-            withCancel.contains(phase) ? findsOneWidget : findsNothing);
+        expect(find.text('Cancel'), findsNothing, reason: 'no Cancel in the app (D9)');
+        expect(find.text('Back To Home'),
+            phase == RequiredPhase.waiting ? findsOneWidget : findsNothing);
         expect(
             find.text('Open Install Screen'),
             phase == RequiredPhase.confirm ? findsOneWidget : findsNothing);
         expect(find.text('Stop Waiting'), findsNothing);
         expect(find.text(_stopWaitingText), findsNothing);
+        expect(find.text(_slowText), findsNothing);
       });
     }
 
@@ -108,10 +113,10 @@ void main() {
       semantics.dispose();
     });
 
-    testWidgets('Cancel calls back', (tester) async {
-      await pumpPage(tester, RequiredPhase.downloading, progress: 0.4);
-      await tester.tap(find.text('Cancel'));
-      expect(calls, ['cancel']);
+    testWidgets('"Back to Home" calls back', (tester) async {
+      await pumpPage(tester, RequiredPhase.waiting);
+      await tester.tap(find.text('Back To Home'));
+      expect(calls, ['home']);
     });
 
     testWidgets('downloading shows the percent', (tester) async {
@@ -185,20 +190,24 @@ void main() {
       expect(calls, ['open']);
     });
 
-    for (final phase in [
-      RequiredPhase.copying,
-      RequiredPhase.confirm,
-      RequiredPhase.installing,
-    ]) {
-      testWidgets('${phase.name}: "Stop waiting" only when it is offered',
+    for (final phase in RequiredPhase.values.where((p) => p != RequiredPhase.waiting)) {
+      testWidgets('${phase.name}: "Stop waiting" only when it is offered, with the text for the phase',
           (tester) async {
         await pumpPage(tester, phase, canStopWaiting: true);
-        expect(find.text(_stopWaitingText), findsOneWidget);
+        final before = _beforeCopy.contains(phase);
+        expect(find.text(_slowText), before ? findsOneWidget : findsNothing);
+        expect(find.text(_stopWaitingText), before ? findsNothing : findsOneWidget);
         await tester.tap(find.text('Stop Waiting'));
         expect(calls, ['stop']);
         expect(find.text('Cancel'), findsNothing);
       });
     }
+
+    testWidgets('waiting: "Back to Home" only, never "Stop waiting"', (tester) async {
+      await pumpPage(tester, RequiredPhase.waiting, canStopWaiting: true);
+      expect(find.text('Stop Waiting'), findsNothing);
+      expect(find.text('Back To Home'), findsOneWidget);
+    });
   });
 
   group('RequiredUpdateBackDispatcher', () {

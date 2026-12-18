@@ -220,9 +220,13 @@ class AppUpdateController extends ChangeNotifier {
   /// The worker confirmed the install on Android's screen.
   bool _confirmed = false;
 
-  /// An install under the block reported nothing for [_stopWaitingAfter].
+  /// The run has made no progress for [_stopWaitingAfter]: the block
+  /// offers "Stop waiting".
   bool _canStopWaiting = false;
   Timer? _stopWaitingTimer;
+
+  /// The phase at the last notification: a new phase is progress.
+  RequiredPhase? _lastPhase;
 
   /// Users who saw the "Update required" reminder in this run of the app.
   final _reminded = <String>{};
@@ -339,8 +343,8 @@ class AppUpdateController extends ChangeNotifier {
         confirmed: _confirmed,
       );
 
-  /// The install under the block has reported nothing for a long time: the
-  /// block offers "Stop waiting".
+  /// The run has made no progress for a long time: the block offers
+  /// "Stop waiting".
   bool get canStopWaiting => _canStopWaiting;
 
   /// Whether to remind [userId] that a required update waits: once per user
@@ -361,24 +365,25 @@ class AppUpdateController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Cancel on the block: the app is free at once. A download goes on in
-  /// the background and ends at "Install now"; nothing installs without a
-  /// new tap. Does nothing once Android has the file (no Cancel is shown
-  /// then: the worker cancels on Android's own screen).
+  /// "Back to Home" on the block: shown only while the download waits for
+  /// a connection (and when a run has no phase). It ends the run and its
+  /// automatic restart; "Try again" on the card starts again. Does nothing
+  /// in every other phase: a required update has no Cancel in the app.
   void cancelRequiredUpdate() {
-    switch (requiredPhase) {
-      case RequiredPhase.copying ||
-            RequiredPhase.confirm ||
-            RequiredPhase.installing:
-        return;
-      default:
-        _endRequiredRun();
-    }
+    final phase = requiredPhase;
+    if (phase == null || phase == RequiredPhase.waiting) _endRequiredRun();
   }
 
-  /// "Stop waiting" on the block, offered when [canStopWaiting].
+  /// "Stop waiting" on the block, offered when [canStopWaiting]. A start or
+  /// a file check that never reported again is turned into a failure, so
+  /// the card shows "Try again" and is not left busy.
   void stopWaitingForInstall() {
-    if (_canStopWaiting) _endRequiredRun();
+    if (!_canStopWaiting) return;
+    final stuck = _state is UpdateInitializing || _state is UpdateVerifying;
+    _endRequiredRun();
+    if (stuck) {
+      _onState(const UpdateFailed(UnknownFailure('No progress for 5 minutes')));
+    }
   }
 
   /// The logged-in user is now [userId] (null: no one). A run of another
@@ -402,6 +407,7 @@ class AppUpdateController extends ChangeNotifier {
     _installCalled = false;
     _confirmed = false;
     _stopStopWaitingTimer();
+    _lastPhase = null;
     final installer = _installer;
     if (installer != null && installer.waitingForInstallConfirmation) {
       unawaited(installer.cancelInstall());
@@ -428,9 +434,15 @@ class AppUpdateController extends ChangeNotifier {
           manifest == null ||
           manifestKey(manifest) != run.key) {
         _clearRequiredRun();
-      } else if (phase == RequiredPhase.copying ||
-          phase == RequiredPhase.confirm ||
-          phase == RequiredPhase.installing) {
+      } else if (phase == RequiredPhase.waiting) {
+        // "Back to Home" is on that screen.
+        _stopStopWaitingTimer();
+        _lastPhase = phase;
+      } else {
+        if (phase != _lastPhase) {
+          _stopStopWaitingTimer();
+          _lastPhase = phase;
+        }
         if (!_canStopWaiting) {
           _stopWaitingTimer ??= Timer(_stopWaitingAfter, () {
             _stopWaitingTimer = null;
@@ -438,8 +450,6 @@ class AppUpdateController extends ChangeNotifier {
             notifyListeners();
           });
         }
-      } else {
-        _stopStopWaitingTimer();
       }
     }
     super.notifyListeners();
@@ -845,7 +855,7 @@ class AppUpdateController extends ChangeNotifier {
     _autoResumes = 0;
     _lastBytes = 0;
     _bytesAtStop = 0;
-    unawaited(installer.download());
+    unawaited(_download(installer));
     return (outcome: UpdateOutcome.done, pending: null);
   }
 
@@ -963,8 +973,18 @@ class AppUpdateController extends ChangeNotifier {
         _state is UpdateFailed &&
         !_working;
     notifyListeners();
-    if (stillAsked) unawaited(installer.download());
+    if (stillAsked) unawaited(_download(installer));
   }
+
+  /// A download of a one-tap update. One that throws before it sends a
+  /// failure would leave the card busy: under a required update's block it
+  /// becomes a failure that ends the run. A normal update's error goes on
+  /// as before.
+  Future<void> _download(DigitInstaller installer) =>
+      installer.download().catchError((Object error, StackTrace stack) {
+        if (!blocked) Error.throwWithStackTrace(error, stack);
+        _onState(UpdateFailed(UnknownFailure(error, stack)));
+      });
 
   Future<ActionResult> _installWhenSynced(
     DigitInstaller installer,
@@ -1132,6 +1152,10 @@ class AppUpdateController extends ChangeNotifier {
       }
       _afterUpdateFailure(reason);
     }
+    // A download report with no new bytes is not progress for "Stop waiting"
+    // (the first report of a download is a new phase, which is).
+    final noNewBytes =
+        state is UpdateDownloading && state.progress.bytesReceived <= _lastBytes;
     if (state is UpdateDownloading) {
       final bytes = state.progress.bytesReceived;
       // More than it had when it last stopped: the restarts are working.
@@ -1148,7 +1172,7 @@ class AppUpdateController extends ChangeNotifier {
         !state.waitingForUser &&
         (_confirmed || (before is UpdateInstalling && before.waitingForUser));
     // A report: the wait for "Stop waiting" starts again.
-    _stopStopWaitingTimer();
+    if (!noNewBytes) _stopStopWaitingTimer();
     _state = state;
     notifyListeners();
     // A required update's install may wait on Android's screen only under
