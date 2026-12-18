@@ -112,4 +112,34 @@ void main() {
           isNot(contains('requiredBelowVersionCode')));
     });
   });
+
+  group('lockHome', () {
+    UpdateManifest read(Object? value, {bool present = true}) =>
+        UpdateManifest.fromJson({
+          'version': '1.0.0',
+          'versionCode': 1,
+          'downloadUrl': 'https://example.com/app.apk',
+          'sha256': 'abc123',
+          if (present) 'lockHome': value,
+        });
+
+    test('absent: off', () {
+      expect(read(null, present: false).lockHome, isFalse);
+    });
+
+    test('only the JSON value true is on', () {
+      expect(read(true).lockHome, isTrue);
+      expect(read(false).lockHome, isFalse);
+      expect(read('true').lockHome, isFalse);
+      expect(read(1).lockHome, isFalse);
+      expect(read(null).lockHome, isFalse);
+    });
+
+    test('toJson writes it only when on, and a round trip keeps it', () {
+      expect(read(true).toJson()['lockHome'], isTrue);
+      expect(UpdateManifest.fromJson(read(true).toJson()).lockHome, isTrue);
+      expect(read(false).toJson(), isNot(contains('lockHome')));
+      expect(read(null, present: false).toJson(), isNot(contains('lockHome')));
+    });
+  });
 }

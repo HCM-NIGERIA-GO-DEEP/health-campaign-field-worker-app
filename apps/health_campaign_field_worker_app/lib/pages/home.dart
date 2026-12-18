@@ -36,7 +36,10 @@ import 'package:sync_service/data/sync_service.dart';
 import 'package:transit_post/router/transit_post_router.gm.dart';
 import 'package:transit_post/utils/utils.dart';
 
+import '../installer/app_update_controller.dart';
 import '../installer/installer_card.dart';
+import '../installer/locked_home_tile.dart';
+import '../installer/update_decisions.dart';
 import 'analytics_db_viewer.dart';
 import '../blocs/app_initialization/app_initialization.dart';
 import '../blocs/auth/auth.dart';
@@ -1735,7 +1738,7 @@ class _HomePageState extends LocalizedState<HomePage> {
                   ),
                 ),
                 // Show installer card for users with installer access
-                const InstallerCard(),
+                InstallerCard(onSyncNow: () => attemptSyncUp(context)),
                 // Show stock balance card for users with stock management access
                 if (state.actionsWrapper.actions
                     .map((e) => e.displayName)
@@ -2381,22 +2384,27 @@ class _HomePageState extends LocalizedState<HomePage> {
               icon: Icons.sync_alt,
               label: i18.home.syncDataLabel,
               onPressed: () async {
-                if (envConfig.variables.envType == EnvType.qa ||
-                    envConfig.variables.envType == EnvType.dev ||
-                    envConfig.variables.envType == EnvType.uat) {
+                final env = envConfig.variables.envType;
+                // While Home is locked, Sync works unless a background sync
+                // runs now (ruling 10, P9); otherwise as before.
+                final allowed = manualSyncAllowed(
+                  prodBuild: env != EnvType.qa &&
+                      env != EnvType.dev &&
+                      env != EnvType.uat,
+                  homeLocked: AppUpdateController.instance.homeLock.value,
+                  lastEnablesManualSync:
+                      snapshot.data?['enablesManualSync'] as bool?,
+                );
+                if (allowed) {
                   if (context.mounted) attemptSyncUp(context);
                 } else {
-                  if (snapshot.data?['enablesManualSync'] == true) {
-                    if (context.mounted) attemptSyncUp(context);
-                  } else {
-                    if (context.mounted) {
-                      Toast.showToast(
-                        context,
-                        message: localizations
-                            .translate(i18.common.coreCommonSyncInProgress),
-                        type: ToastType.success,
-                      );
-                    }
+                  if (context.mounted) {
+                    Toast.showToast(
+                      context,
+                      message: localizations
+                          .translate(i18.common.coreCommonSyncInProgress),
+                      type: ToastType.success,
+                    );
                   }
                 }
               },
@@ -2775,8 +2783,21 @@ class _HomePageState extends LocalizedState<HomePage> {
       filteredLabels.remove(i18.home.analyticsDb);
     }
 
-    final List<Widget> widgetList =
-        filteredLabels.map((label) => homeItemsMap[label]!).toList();
+    // The Home lock (design D8): every tile but Sync is locked while it is
+    // on (ruling P1). One wrap here, so a tile added later is locked too.
+    final lockFree = {i18.home.syncDataLabel};
+    final List<Widget> widgetList = filteredLabels
+        .map((label) => LockedHomeTile(
+              lock: AppUpdateController.instance.homeLock,
+              label: localizations.translate(label),
+              locked: (homeLocked) => tileLocked(
+                homeLocked: homeLocked,
+                label: label,
+                lockFree: lockFree,
+              ),
+              child: homeItemsMap[label]!,
+            ))
+        .toList();
 
     return _HomeItemDataModel(
       widgetList,

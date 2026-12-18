@@ -228,6 +228,12 @@ class AppUpdateController extends ChangeNotifier {
   /// The phase at the last notification: a new phase is progress.
   RequiredPhase? _lastPhase;
 
+  /// Home is locked (design D8): set only when the value changes.
+  final _homeLock = ValueNotifier<bool>(false);
+
+  /// The `enablesManualSync` of the background service's last event.
+  bool? _lastEnablesManualSync;
+
   /// Users who saw the "Update required" reminder in this run of the app.
   final _reminded = <String>{};
 
@@ -347,6 +353,40 @@ class AppUpdateController extends ChangeNotifier {
   /// "Stop waiting".
   bool get canStopWaiting => _canStopWaiting;
 
+  /// Home is locked: only the allow-listed tiles, the card and the side
+  /// menu work. Tells its listeners only when the value flips.
+  ValueListenable<bool> get homeLock => _homeLock;
+
+  /// Worked out each time, never stored. `_manifest` is never cleared, so a
+  /// 404 or "up to date" answer ends the lock through [UpdateIdle].
+  bool get _homeLocked {
+    final manifest = _manifest;
+    return manifest != null &&
+        _state is! UpdateIdle &&
+        isHomeLocked(manifest, _buildOrNull, refused: isRefused);
+  }
+
+  void _updateHomeLock() {
+    final locked = _homeLocked;
+    if (locked == _homeLock.value) return;
+    debugPrint('Home lock ${locked ? 'on' : 'off'}: '
+        '${_manifest?.version}, ${_state.runtimeType}');
+    _homeLock.value = locked;
+  }
+
+  /// The background service's last word on manual sync: true allowed,
+  /// false a sync runs now, null no event yet.
+  bool? get lastEnablesManualSync => _lastEnablesManualSync;
+
+  /// An event of the background service ('serviceRunning').
+  @visibleForTesting
+  void onServiceRunning(Map<String, dynamic>? event) {
+    final allows = event?['enablesManualSync'];
+    if (allows is bool) _lastEnablesManualSync = allows;
+    // Sent with false once at the start of every auto-sync tick.
+    if (allows == false) _onSyncTick();
+  }
+
   /// Whether to remind [userId] that a required update waits: once per user
   /// and run of the app, and only while the card rests on "Update now" or
   /// "Install now".
@@ -452,6 +492,7 @@ class AppUpdateController extends ChangeNotifier {
         }
       }
     }
+    _updateHomeLock();
     super.notifyListeners();
   }
 
@@ -489,11 +530,8 @@ class AppUpdateController extends ChangeNotifier {
     await _attach(installer, info);
     unawaited(_deleteStaleDownloads());
 
-    // The background service sends this with enablesManualSync: false once
-    // at the start of every auto-sync tick (see background_service.dart).
-    FlutterBackgroundService().on('serviceRunning').listen((event) {
-      if (event?['enablesManualSync'] == false) _onSyncTick();
-    });
+    // See background_service.dart: false when a sync starts, true when done.
+    FlutterBackgroundService().on('serviceRunning').listen(onServiceRunning);
   }
 
   Future<void> _attach(DigitInstaller installer, PackageInfo info) async {
@@ -524,6 +562,9 @@ class AppUpdateController extends ChangeNotifier {
       _manifest = saved;
       _state = UpdateAvailable(saved);
       _fromSaved = true;
+      // Home locks before the file check; no notify, so the card and the
+      // reminder do not change until it ends.
+      _updateHomeLock();
       _savedFileReady = await _isDownloaded(saved);
     } catch (e) {
       debugPrint('Could not read the saved update: $e');
@@ -574,7 +615,13 @@ class AppUpdateController extends ChangeNotifier {
     await start();
     if (_installer == null || _packageInfo == null) return UpdateOutcome.skipped;
     if (_busy || _working) return UpdateOutcome.busy;
-    if (!userAsked && isVisible && !isRefused && !_fromSaved) {
+    // While Home is locked and no run is active a check always asks, so a
+    // release that lifts the lock reaches the phone.
+    if (!userAsked &&
+        isVisible &&
+        !isRefused &&
+        !_fromSaved &&
+        !(_homeLocked && !blocked)) {
       return UpdateOutcome.skipped;
     }
     if (!await _isConnected()) return UpdateOutcome.noInternet;

@@ -42,8 +42,9 @@ UpdateManifest _release(int versionCode, [String sha = 'sha']) => UpdateManifest
       tenantId: _tenant,
     );
 
-/// [_release], required for every build below [below].
-UpdateManifest _requiredRelease(int versionCode, {required int below}) => UpdateManifest(
+/// [_release], required for every build below [below]; [lockHome] locks
+/// Home on those builds.
+UpdateManifest _requiredRelease(int versionCode, {required int below, bool lockHome = false}) => UpdateManifest(
       version: '2.2.$versionCode',
       versionCode: versionCode,
       downloadUrl: Uri.parse('https://example.com/$versionCode.apk'),
@@ -51,6 +52,7 @@ UpdateManifest _requiredRelease(int versionCode, {required int below}) => Update
       baseUrl: _server,
       tenantId: _tenant,
       requiredBelowVersionCode: below,
+      lockHome: lockHome,
     );
 
 /// What the release server answers next.
@@ -2673,6 +2675,183 @@ void main() {
         expect(platform.abandoned, isEmpty);
         await c.openInstallConfirmation();
         expect(platform.opened, [7]);
+      });
+    });
+
+    group('Home lock (D8)', () {
+      final locking = _requiredRelease(116, below: 116, lockHome: true);
+
+      Future<AppUpdateController> lockedCard() async {
+        SharedPreferences.setMockInitialValues({});
+        answer = _Offers(locking);
+        final c = await controller();
+        expect(await c.checkForUpdate(), UpdateOutcome.newer);
+        await settle();
+        return c;
+      }
+
+      test('locks Home with no tap, and blocks nothing (D2)', () async {
+        final c = await lockedCard();
+        expect(c.homeLock.value, isTrue);
+        expect(c.blocked, isFalse);
+      });
+
+      test('no lock without the switch, or for a build not below N', () async {
+        final c = await card();
+        expect(c.homeLock.value, isFalse, reason: 'switch off');
+
+        SharedPreferences.setMockInitialValues({});
+        answer = _Offers(_requiredRelease(116, below: 113, lockHome: true));
+        final d = await controller();
+        await d.checkForUpdate();
+        await settle();
+        expect(d.homeLock.value, isFalse, reason: 'build 113 is not below 113');
+      });
+
+      test('after a restart: locked from the saved copy before the file check ends, with no notify',
+          () async {
+        await saveUpdate(locking);
+        final held = _HeldFileCheckDownloader(apkPath)..hold = Completer<bool>();
+        downloader = held;
+        final c = unstarted();
+        var notified = 0;
+        c.addListener(() => notified++);
+        await until(() => c.homeLock.value);
+        expect(notified, 0, reason: 'the card and the reminder do not change during the file check');
+        held.hold!.complete(false);
+        await c.start();
+        expect(c.homeLock.value, isTrue);
+      });
+
+      test('a newer release without the switch ends the lock', () async {
+        final c = await lockedCard();
+        answer = _Offers(_requiredRelease(117, below: 117));
+        await c.checkNow();
+        await settle();
+        expect(c.homeLock.value, isFalse);
+      });
+
+      test('a 404 or an "up to date" answer ends the lock (ruling P4)', () async {
+        final c = await lockedCard();
+        answer = _Status(404);
+        await c.checkNow();
+        expect(c.homeLock.value, isFalse, reason: '404');
+
+        final d = await lockedCard();
+        answer = _Offers(_release(113));
+        await d.checkNow();
+        expect(d.homeLock.value, isFalse, reason: 'up to date');
+      });
+
+      test('a release refused after download ends the lock', () async {
+        final c = await lockedCard();
+        platform.apkIdentity =
+            const PackageIdentity(packageName: 'com.other.app', versionCode: 116, signingCertSha256: null);
+        await act(c, UpdateAction.update);
+        await until(() => c.isRefused);
+        expect(c.homeLock.value, isFalse);
+      });
+
+      test('stays locked after "Back to Home" and after "Stop waiting"', () async {
+        SharedPreferences.setMockInitialValues({});
+        answer = _Offers(locking);
+        final c = await controller(stopWaitingAfter: const Duration(milliseconds: 150));
+        await c.checkForUpdate();
+        await settle();
+        final feed = StreamController<downloads.DownloadState>();
+        downloader.queued.add(feed.stream);
+        await act(c, UpdateAction.update);
+        feed.add(progressAt(10));
+        await settle();
+        await until(() => c.canStopWaiting);
+        c.stopWaitingForInstall();
+        expect(c.blocked, isFalse);
+        expect(c.homeLock.value, isTrue, reason: 'after "Stop waiting"');
+
+        connected = false;
+        feed.add(dropped);
+        await feed.close();
+        await settle();
+        expect(c.homeLock.value, isTrue, reason: 'after the download stopped');
+      });
+
+      test('homeLock tells its listeners only when the value flips', () async {
+        final c = await lockedCard();
+        var flips = 0;
+        c.homeLock.addListener(() => flips++);
+        final feed = StreamController<downloads.DownloadState>();
+        downloader.queued.add(feed.stream);
+        await act(c, UpdateAction.update);
+        for (var bytes = 10; bytes < 15; bytes++) {
+          feed.add(progressAt(bytes));
+          await settle();
+        }
+        expect(flips, 0);
+      });
+
+      test('while locked with no run, every background check asks the server', () async {
+        final c = await lockedCard();
+        final before = requests;
+        expect(await c.checkForUpdate(), isNot(UpdateOutcome.skipped));
+        expect(await c.checkForUpdate(), isNot(UpdateOutcome.skipped));
+        expect(requests, before + 2);
+      });
+
+      test('without the lock, a background check with a confirmed card still asks nothing', () async {
+        final c = await card();
+        final before = requests;
+        expect(await c.checkForUpdate(), UpdateOutcome.skipped);
+        expect(requests, before);
+      });
+
+      test('while locked and a run is active, a background check asks nothing', () async {
+        final c = await lockedCard();
+        final feed = StreamController<downloads.DownloadState>();
+        downloader.queued.add(feed.stream);
+        await act(c, UpdateAction.update);
+        feed.add(progressAt(10));
+        await settle();
+        final before = requests;
+        expect(await c.checkForUpdate(), anyOf(UpdateOutcome.busy, UpdateOutcome.skipped));
+        expect(requests, before);
+        expect(c.blocked, isTrue);
+      });
+
+      test('while locked and the download waits to restart, a background check asks nothing', () async {
+        final c = await lockedCard();
+        final feed = StreamController<downloads.DownloadState>();
+        downloader.queued.add(feed.stream);
+        await act(c, UpdateAction.update);
+        feed.add(progressAt(10));
+        await settle();
+        connected = false;
+        feed.add(dropped);
+        await feed.close();
+        await settle();
+        expect(c.requiredPhase, RequiredPhase.waiting);
+        final before = requests;
+        expect(await c.checkForUpdate(), UpdateOutcome.skipped,
+            reason: 'a check during a run must not end it part-way');
+        expect(requests, before);
+        expect(c.blocked, isTrue);
+      });
+
+      test('the last "enablesManualSync" of the background service is kept', () async {
+        final c = await card();
+        expect(c.lastEnablesManualSync, isNull);
+        c.onServiceRunning({'enablesManualSync': true});
+        expect(c.lastEnablesManualSync, isTrue);
+        c.onServiceRunning({'other': 1});
+        expect(c.lastEnablesManualSync, isTrue, reason: 'an event without the value changes nothing');
+        c.onServiceRunning({'enablesManualSync': false});
+        expect(c.lastEnablesManualSync, isFalse);
+      });
+
+      test('the start of a background sync still runs a check, as before', () async {
+        final c = await lockedCard();
+        final before = requests;
+        c.onServiceRunning({'enablesManualSync': false});
+        await until(() => requests > before);
       });
     });
 

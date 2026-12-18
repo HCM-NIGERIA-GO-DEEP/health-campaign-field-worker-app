@@ -244,6 +244,53 @@ bool mayContinueNow({
 }) =>
     blocked ? resumed : homeOnScreen;
 
+/// Home is locked (design D8): a required release that is not refused,
+/// with its lock switch on.
+bool isHomeLocked(
+  UpdateManifest manifest,
+  int? installedVersionCode, {
+  required bool refused,
+}) =>
+    manifest.lockHome && !refused && isRequired(manifest, installedVersionCode);
+
+/// A Home tile is locked while Home is, unless it is on [lockFree].
+bool tileLocked({
+  required bool homeLocked,
+  required String label,
+  required Set<String> lockFree,
+}) =>
+    homeLocked && !lockFree.contains(label);
+
+/// Whether a tap on Sync may sync now. A production build waits for the
+/// background service's permission ([lastEnablesManualSync]); while Home
+/// is locked, only a background sync running now stops the tap.
+bool manualSyncAllowed({
+  required bool prodBuild,
+  required bool homeLocked,
+  required bool? lastEnablesManualSync,
+}) =>
+    !prodBuild ||
+    (homeLocked
+        ? lastEnablesManualSync != false
+        : lastEnablesManualSync == true);
+
+/// A tap on a locked Home tile.
+const lockedTileMessage =
+    'Update required. Sync your records, then use the update card at the top of Home.';
+
+/// The card while Home is locked.
+const lockedCardMessage =
+    'Work on this phone is paused until it is updated. Sync your records, then use this card to update. '
+    'To look for a newer release, open the menu and tap Check for updates.';
+
+/// Before the tap on a required update, on the card and in the reminder.
+const requiredBeforeTapMessage =
+    'Once you start, the app stays on the update screen until the update installs. '
+    'If the connection drops, you can go back to Home.';
+
+/// "Sync now" on the card while a background sync runs.
+const syncRunningMessage = 'A sync is already running. Try again in a moment.';
+
 /// The "Sync first" popup of a required update. [pending] null: the count
 /// is unknown.
 String requiredRecordsMessage(int? pending) =>

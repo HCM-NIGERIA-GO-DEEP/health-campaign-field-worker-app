@@ -490,6 +490,57 @@ void main() {
     });
   });
 
+  group('Home lock (D8)', () {
+    UpdateManifest lockRelease({bool lock = true, int below = 116}) => UpdateManifest(
+          version: '2.2.116',
+          versionCode: 116,
+          downloadUrl: Uri.parse('https://example.com/116.apk'),
+          sha256: 'sha-116',
+          requiredBelowVersionCode: below,
+          lockHome: lock,
+        );
+
+    test('isHomeLocked: a required release, not refused, with the switch on', () {
+      expect(isHomeLocked(lockRelease(), 113, refused: false), isTrue);
+      expect(isHomeLocked(lockRelease(lock: false), 113, refused: false), isFalse, reason: 'switch off');
+      expect(isHomeLocked(lockRelease(), 113, refused: true), isFalse, reason: 'refused');
+      expect(isHomeLocked(lockRelease(below: 113), 113, refused: false), isFalse, reason: 'not required');
+      expect(isHomeLocked(lockRelease(), null, refused: false), isFalse, reason: 'unreadable build');
+    });
+
+    test('tileLocked: every tile but the allow-list, only while locked', () {
+      const free = {'SYNC'};
+      expect(tileLocked(homeLocked: true, label: 'SYNC', lockFree: free), isFalse);
+      expect(tileLocked(homeLocked: true, label: 'REGISTER', lockFree: free), isTrue);
+      expect(tileLocked(homeLocked: false, label: 'REGISTER', lockFree: free), isFalse);
+    });
+
+    test('manualSyncAllowed: production waits for the service; locked, only a running sync stops it', () {
+      expect(manualSyncAllowed(prodBuild: false, homeLocked: false, lastEnablesManualSync: null), isTrue);
+      expect(manualSyncAllowed(prodBuild: false, homeLocked: true, lastEnablesManualSync: false), isTrue);
+      expect(manualSyncAllowed(prodBuild: true, homeLocked: false, lastEnablesManualSync: true), isTrue);
+      expect(manualSyncAllowed(prodBuild: true, homeLocked: false, lastEnablesManualSync: false), isFalse);
+      expect(manualSyncAllowed(prodBuild: true, homeLocked: false, lastEnablesManualSync: null), isFalse);
+      expect(manualSyncAllowed(prodBuild: true, homeLocked: true, lastEnablesManualSync: true), isTrue);
+      expect(manualSyncAllowed(prodBuild: true, homeLocked: true, lastEnablesManualSync: false), isFalse,
+          reason: 'a background sync runs now (P9)');
+      expect(manualSyncAllowed(prodBuild: true, homeLocked: true, lastEnablesManualSync: null), isTrue,
+          reason: 'no event yet (ruling 10)');
+    });
+
+    test('the lock texts (rulings P2, P6)', () {
+      expect(lockedTileMessage,
+          'Update required. Sync your records, then use the update card at the top of Home.');
+      expect(lockedCardMessage,
+          'Work on this phone is paused until it is updated. Sync your records, then use this card to update. '
+          'To look for a newer release, open the menu and tap Check for updates.');
+      expect(requiredBeforeTapMessage,
+          'Once you start, the app stays on the update screen until the update installs. '
+          'If the connection drops, you can go back to Home.');
+      expect(syncRunningMessage, 'A sync is already running. Try again in a moment.');
+    });
+  });
+
   group('requiredRecordsMessage', () {
     const rest = 'This update is required. It installs only when every record is '
         'synced. Sync your records, then start the update again. If a record '

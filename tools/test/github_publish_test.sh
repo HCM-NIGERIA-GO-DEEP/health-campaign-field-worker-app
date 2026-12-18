@@ -75,7 +75,7 @@ setup_case() {
   export FAKE_ENV="$T/apk.env" FAKE_PACKAGE=org.egov.app FAKE_VERSION_CODE=115 FAKE_CERT=$CERT OTHER=$OTHER_CERT
   export BUILD_TOOLS="$T/build-tools" SKIP_BUILD=yes CONFIRM_REPO=egov/hcm-releases LIVE_POLL_SECONDS=0
   unset FIRST_RELEASE FAKE_SECOND_SIGNER FAKE_VERSION_NAME
-  export REQUIRED=no
+  export REQUIRED=no LOCK_HOME=no
   : >"$CALLS"
   mkdir -p "$T/repo/tools" "$T/repo/apps/health_campaign_field_worker_app/build/app/outputs/flutter-apk" "$FIXTURES"
   cp "$SCRIPT" "$T/repo/tools/github_publish.sh"
@@ -715,6 +715,133 @@ test_check_required_written_reads_the_value_as_written() {
   rm -f "$f"
   STATUS=0 OUTPUT="$ok" CALLS=/dev/null
   check "check_required_written: 115.5 is not 115, and a string is not \"no key\"" "$ok"
+}
+
+# The Home lock (design D8) ------------------------------------------------
+
+live_locks_home() { # VALUE as written: adds "lockHome": VALUE to the live fixture
+  { echo '{'; echo "  \"lockHome\": $1,"; tail -n +2 "$FIXTURES/live.json"; } >"$FIXTURES/live.new" &&
+    mv "$FIXTURES/live.new" "$FIXTURES/live.json"
+}
+
+# name yes-or-no expected-summary-text
+expect_lock() {
+  local ok=ok m="$UPLOADED/manifest.json"
+  [[ $STATUS -eq 0 ]] || ok="exit $STATUS"
+  if [[ "$2" == yes ]]; then
+    [[ "$(grep -A1 -F '"requiredBelowVersionCode"' "$m" | tail -1)" == '  "lockHome": true,' ]] ||
+      ok="lockHome is not directly after requiredBelowVersionCode"
+  else
+    grep -q '"lockHome"' "$m" && ok="lockHome written"
+  fi
+  grep -qxF "  Lock Home   $3" <<<"$OUTPUT" || ok="summary does not say 'Lock Home   $3'"
+  check "$1" "$ok"
+}
+
+test_lock_yes_with_a_requirement() {
+  setup_case
+  export REQUIRED=yes LOCK_HOME=yes
+  run
+  expect_lock "REQUIRED=yes LOCK_HOME=yes: Home locked below this release" yes \
+    "yes (builds below 115 cannot start work from Home until they update)"
+}
+
+test_lock_y_with_a_carried_requirement() {
+  setup_case
+  live_requires_below 110
+  export LOCK_HOME=y
+  run
+  expect_lock "LOCK_HOME=y with a carried requirement: Home locked below it" yes \
+    "yes (builds below 110 cannot start work from Home until they update)"
+}
+
+test_lock_no() {
+  setup_case
+  export REQUIRED=yes LOCK_HOME=no
+  run
+  expect_lock "REQUIRED=yes LOCK_HOME=no: no lock" no "no"
+}
+
+test_lock_wrong_value_stops() {
+  setup_case
+  export LOCK_HOME=maybe
+  run
+  expect_stop "LOCK_HOME=maybe" "LOCK_HOME must be yes or no"
+  [[ ! -s "$CALLS" ]] && check "  ... before the build and before any request" ok ||
+    check "  ... before the build and before any request" "a request was sent first"
+}
+
+test_lock_without_a_requirement_stops() {
+  setup_case
+  export REQUIRED=no LOCK_HOME=yes
+  run
+  expect_stop "LOCK_HOME=yes on a release that is not required" "can lock Home only when it is required"
+}
+
+test_lock_with_clear_stops() {
+  setup_case
+  live_requires_below 110
+  export REQUIRED=clear LOCK_HOME=yes
+  run
+  expect_stop "REQUIRED=clear with LOCK_HOME=yes" "can lock Home only when it is required"
+}
+
+test_lock_is_not_carried() {
+  setup_case
+  live_requires_below 110
+  live_locks_home true
+  export LOCK_HOME=no
+  run
+  expect_lock "a live lock is not carried, and the summary says it is removed" no \
+    "no (the live release's lock is removed)"
+}
+
+test_lock_no_terminal_no_variable_is_off() {
+  setup_case
+  export REQUIRED=yes
+  unset LOCK_HOME
+  run_without_terminal
+  expect_lock "no terminal and no LOCK_HOME: no lock" no "no"
+}
+
+test_lock_no_terminal_with_a_live_lock_stops() {
+  setup_case
+  live_requires_below 110
+  live_locks_home true
+  unset LOCK_HOME
+  run_without_terminal
+  expect_stop "no terminal, no LOCK_HOME, a live lock" "The live release locks Home"
+}
+
+test_lock_quoted_true_in_the_live_manifest_is_no_lock() {
+  setup_case
+  live_requires_below 110
+  live_locks_home '"true"'
+  unset LOCK_HOME
+  run_without_terminal
+  expect_lock 'a live "lockHome": "true" in quotes is no lock (as on the phone)' no "no"
+}
+
+test_lock_choice_and_check_lock_written() {
+  local f ok
+  f=$(mktemp)
+  ok=$(
+    source "$SCRIPT"
+    set +e
+    r=ok
+    for a in y Y yes; do [[ "$(lock_choice "$a")" == yes ]] || r="'$a' is not yes"; done
+    for a in "" n N no; do [[ "$(lock_choice "$a")" == no ]] || r="'$a' is not no"; done
+    (lock_choice clear) >/dev/null 2>&1 && r="'clear' accepted"
+    printf '{\n  "lockHome": true,\n  "x": 1\n}\n' >"$f"
+    (check_lock_written "$f" true) >/dev/null 2>&1 || r="true refused"
+    (check_lock_written "$f" "") >/dev/null 2>&1 && r="true passed as no key"
+    printf '{\n  "lockHome": "true",\n  "x": 1\n}\n' >"$f"
+    (check_lock_written "$f" true) >/dev/null 2>&1 && r='"true" in quotes passed as true'
+    echo "$r"
+  )
+  rm -f "$f"
+  STATUS=0 OUTPUT="$ok" CALLS=/dev/null
+  check "lock_choice answers, and check_lock_written reads the value as written" "$ok"
 }
 
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do

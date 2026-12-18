@@ -12,6 +12,7 @@ class UpdateManifest {
     this.releaseNotes,
     this.mandatory = false,
     this.requiredBelowVersionCode,
+    this.lockHome = false,
     this.baseUrl,
     this.tenantId,
   });
@@ -44,6 +45,10 @@ class UpdateManifest {
   /// this number. Null: not required for anyone.
   final int? requiredBelowVersionCode;
 
+  /// A required release that also locks Home on the builds below
+  /// [requiredBelowVersionCode] until they update. On only for JSON `true`.
+  final bool lockHome;
+
   /// The server (`BASE_URL`) and tenant (`TENANT_ID`) the APK is built for.
   /// Checked against [DigitInstallerConfig.expectedBaseUrl] and
   /// [DigitInstallerConfig.expectedTenantId] when the host sets them.
@@ -60,6 +65,7 @@ class UpdateManifest {
     releaseNotes: json['releaseNotes'] as String?,
     mandatory: json['mandatory'] as bool? ?? false,
     requiredBelowVersionCode: _positiveInt(json['requiredBelowVersionCode']),
+    lockHome: json['lockHome'] == true,
     baseUrl: json['baseUrl'] as String?,
     tenantId: json['tenantId'] as String?,
   );
@@ -79,6 +85,7 @@ class UpdateManifest {
     'mandatory': mandatory,
     if (requiredBelowVersionCode != null)
       'requiredBelowVersionCode': requiredBelowVersionCode,
+    if (lockHome) 'lockHome': true,
     if (baseUrl != null) 'baseUrl': baseUrl,
     if (tenantId != null) 'tenantId': tenantId,
   };

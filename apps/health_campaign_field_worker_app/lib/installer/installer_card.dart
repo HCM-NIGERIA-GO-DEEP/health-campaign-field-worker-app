@@ -11,6 +11,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:sync_service/blocs/sync/sync.dart';
 
+import '../utils/environment_config.dart';
 import '../utils/extensions/extensions.dart';
 import 'app_update_controller.dart';
 import 'update_decisions.dart';
@@ -19,11 +20,19 @@ import 'update_decisions.dart';
 /// available, downloading, ready to install, or a failed download/install.
 /// Checks run in [AppUpdateController]; see there for when.
 class InstallerCard extends StatefulWidget {
-  const InstallerCard({super.key, @visibleForTesting this.controller});
+  const InstallerCard({
+    super.key,
+    @visibleForTesting this.controller,
+    this.onSyncNow,
+  });
 
   /// For tests only. The app gives none and uses
   /// [AppUpdateController.instance].
   final AppUpdateController? controller;
+
+  /// Starts a sync, as Home's Sync tile does. "Sync now" shows on the card
+  /// while Home is locked, so every role can sync (ruling P10).
+  final VoidCallback? onSyncNow;
 
   @override
   State<InstallerCard> createState() => _InstallerCardState();
@@ -117,7 +126,7 @@ class _InstallerCardState extends State<InstallerCard> {
           title: 'Update required',
           description: 'Version $version must be installed on this phone. '
               'Sync your records, then start the update from the card on '
-              'this screen.',
+              'this screen. $requiredBeforeTapMessage',
           actions: [
             DigitButton(
               label: 'OK',
@@ -275,6 +284,26 @@ class _InstallerCardState extends State<InstallerCard> {
     return installAnyway == true;
   }
 
+  /// "Sync now" under the same rule as Home's Sync tile (ruling 10, P9).
+  void _syncNow() {
+    final env = envConfig.variables.envType;
+    final allowed = manualSyncAllowed(
+      prodBuild: env != EnvType.qa && env != EnvType.dev && env != EnvType.uat,
+      homeLocked: _controller.homeLock.value,
+      lastEnablesManualSync: _controller.lastEnablesManualSync,
+    );
+    if (allowed) {
+      widget.onSyncNow?.call();
+    } else {
+      Toast.showToast(
+        context,
+        message: syncRunningMessage,
+        type: ToastType.info,
+        sentenceCaseEnabled: false,
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -282,7 +311,10 @@ class _InstallerCardState extends State<InstallerCard> {
       builder: (context, _) {
         final info = _controller.packageInfo;
         final installer = _controller.installer;
-        if (info == null || installer == null || !_controller.isVisible) {
+        final locked = _controller.homeLock.value;
+        if (info == null ||
+            installer == null ||
+            !(_controller.isVisible || locked)) {
           return _backBlocked(const SizedBox.shrink());
         }
         final state = _controller.state;
@@ -333,6 +365,21 @@ class _InstallerCardState extends State<InstallerCard> {
             ),
             if (_controller.checkingBeforeAction)
               const _ProgressView(label: 'Checking for the latest version…'),
+            if (_controller.requiredNow &&
+                !_controller.blocked &&
+                (state is UpdateAvailable || state is UpdateVerified))
+              const _BodyText(requiredBeforeTapMessage),
+            if (locked) ...[
+              const _BodyText(lockedCardMessage),
+              if (widget.onSyncNow != null)
+                _ActionButton(
+                  label: 'Sync now',
+                  icon: Icons.sync,
+                  type: DigitButtonType.secondary,
+                  enabled: !_controller.blocked,
+                  onPressed: _syncNow,
+                ),
+            ],
           ],
         ));
       },

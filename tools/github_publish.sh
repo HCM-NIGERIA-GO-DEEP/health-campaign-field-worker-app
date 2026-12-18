@@ -167,6 +167,8 @@ check_against_live() {
 
   # As written, not as a number: ask_required checks it before it is carried.
   LIVE_REQUIRED_BELOW=$(json_raw requiredBelowVersionCode "$live")
+  # Read only to warn when this release drops a live lock; never kept.
+  LIVE_LOCK_HOME=$(json_raw lockHome "$live")
   LIVE_VERSION=$(json_string version "$live")
   LIVE_VERSION_CODE=$(json_number versionCode "$live")
 
@@ -249,6 +251,46 @@ check_required_written() {
     die "The manifest says required below '${written:-nothing}', not '${2:-nothing}'. Nothing was published."
 }
 
+# Prints yes or no for an answer to "lock Home on older builds".
+lock_choice() {
+  case "$1" in
+    y | Y | yes) echo yes ;;
+    "" | n | N | no) echo no ;;
+    *) die "LOCK_HOME must be yes or no, not '$1'. Nothing was published." ;;
+  esac
+}
+
+# Sets LOCK_HOME_CHOICE: whether this release locks Home on the builds
+# below REQUIRED_BELOW until they update. Each release decides again: a
+# live lock is never carried. With no terminal and no LOCK_HOME the lock
+# is off, but a live lock stops the script, so no unattended run drops it.
+ask_lock() {
+  local answer=""
+  if [[ -z "$REQUIRED_BELOW" ]]; then
+    [[ "${LOCK_HOME:-}" != y && "${LOCK_HOME:-}" != Y && "${LOCK_HOME:-}" != yes ]] ||
+      die "A release can lock Home only when it is required. Nothing was published."
+    LOCK_HOME_CHOICE=no
+    return
+  fi
+  if [[ -n "${LOCK_HOME:-}" ]]; then
+    answer="$LOCK_HOME"
+  elif [[ -t 0 ]]; then
+    read -r -p "Lock Home on older builds until they update? [y/N] " answer || answer=""
+  elif [[ "$LIVE_LOCK_HOME" == true ]]; then
+    die "The live release locks Home. Set LOCK_HOME=yes or LOCK_HOME=no. Nothing was published."
+  fi
+  # Not "local x=$(...)": that would hide the stop.
+  LOCK_HOME_CHOICE=$(lock_choice "$answer")
+}
+
+# Stops unless FILE's lockHome is EXPECTED (true, or empty: no key).
+check_lock_written() {
+  local written
+  written=$(json_raw lockHome "$1")
+  [[ "$written" == "$2" ]] ||
+    die "The manifest says lockHome '${written:-nothing}', not '${2:-nothing}'. Nothing was published."
+}
+
 # Stops if tag v<version> exists, or any release (drafts too) uses it.
 check_tag_free() {
   local code
@@ -267,10 +309,13 @@ check_tag_free() {
 
 write_manifest() {
   # Builds in the field read only "mandatory" (a tag on their card).
-  local mandatory=false required_line=""
+  local mandatory=false required_line="" lock_line=""
   if [[ -n "$REQUIRED_BELOW" ]]; then
     mandatory=true
     required_line=$'\n'"  \"requiredBelowVersionCode\": $REQUIRED_BELOW,"
+  fi
+  if [[ "$LOCK_HOME_CHOICE" == yes ]]; then
+    lock_line=$'\n'"  \"lockHome\": true,"
   fi
   cat >"$MANIFEST_PATH" <<EOF
 {
@@ -280,7 +325,7 @@ write_manifest() {
   "sha256": "$APK_SHA256",
   "size": $APK_SIZE,
   "releaseNotes": "- In-app updates: download and install new versions from the home screen\n- The update card now appears only when a new version is available\n- Added Check for updates to the side menu\n- Update checks run automatically during background sync\n- Long release notes can be expanded with Show more",
-  "mandatory": $mandatory,$required_line
+  "mandatory": $mandatory,$required_line$lock_line
   "baseUrl": "$APK_BASE_URL",
   "tenantId": "$APK_TENANT_ID",
   "packageName": "$APK_PACKAGE",
@@ -290,7 +335,12 @@ EOF
 }
 
 confirm() {
-  local live_now=none required=no
+  local live_now=none required=no lock=no
+  if [[ "$LOCK_HOME_CHOICE" == yes ]]; then
+    lock="yes (builds below $REQUIRED_BELOW cannot start work from Home until they update)"
+  elif [[ "$LIVE_LOCK_HOME" == true ]]; then
+    lock="no (the live release's lock is removed)"
+  fi
   [[ -n "$LIVE_VERSION" ]] && live_now="v$LIVE_VERSION (versionCode $LIVE_VERSION_CODE)"
   if [[ -n "$REQUIRED_BELOW" ]]; then
     required="for builds below $REQUIRED_BELOW"
@@ -309,6 +359,7 @@ confirm() {
   Live now    $live_now
   Newest release  ${NEWEST_TAG:-none}
   Required    $required
+  Lock Home   $lock
 
 Phones reading $APK_REPO will be offered this build.
 EOF
@@ -329,6 +380,9 @@ LIVE_VERSION=""
 LIVE_VERSION_CODE=""
 NEWEST_TAG=""
 REQUIRED_BELOW=""
+# The live manifest's lockHome as written, and this release's yes or no.
+LIVE_LOCK_HOME=""
+LOCK_HOME_CHOICE=""
 PUBLISHED=no
 PUBLISH_SENT=no
 
@@ -416,6 +470,7 @@ main() {
 
   # A mistyped REQUIRED stops here, not after the build.
   required_choice "${REQUIRED:-}" >/dev/null
+  lock_choice "${LOCK_HOME:-}" >/dev/null
 
   WORK_DIR=$(mktemp -d)
   MANIFEST_PATH="$WORK_DIR/manifest.json"
@@ -447,8 +502,12 @@ main() {
   check_live_is_newest
   check_tag_free
   ask_required
+  ask_lock
   write_manifest
   check_required_written "$MANIFEST_PATH" "$REQUIRED_BELOW"
+  local lock_written=""
+  [[ "$LOCK_HOME_CHOICE" == yes ]] && lock_written=true
+  check_lock_written "$MANIFEST_PATH" "$lock_written"
   confirm
   publish
   echo "==> Done: https://github.com/$APK_REPO/releases/tag/$TAG"
