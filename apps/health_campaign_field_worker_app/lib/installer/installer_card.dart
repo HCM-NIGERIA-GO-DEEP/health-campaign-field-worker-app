@@ -19,18 +19,26 @@ import 'update_decisions.dart';
 /// available, downloading, ready to install, or a failed download/install.
 /// Checks run in [AppUpdateController]; see there for when.
 class InstallerCard extends StatefulWidget {
-  const InstallerCard({super.key});
+  const InstallerCard({super.key, @visibleForTesting this.controller});
+
+  /// For tests only. The app gives none and uses
+  /// [AppUpdateController.instance].
+  final AppUpdateController? controller;
 
   @override
   State<InstallerCard> createState() => _InstallerCardState();
 }
 
 class _InstallerCardState extends State<InstallerCard> {
-  final _controller = AppUpdateController.instance;
+  late final _controller = widget.controller ?? AppUpdateController.instance;
 
-  /// While a one-tap update waits to install: checks every second whether
-  /// Home is on screen ([_homeOnScreen]).
+  /// While a one-tap update waits to install, or a required update waits
+  /// to be shown once: checks every second whether Home is on screen
+  /// ([_homeOnScreen]).
   Timer? _homeGate;
+
+  /// The "Update required" popup is open.
+  bool _reminderOpen = false;
 
   @override
   void initState() {
@@ -49,9 +57,12 @@ class _InstallerCardState extends State<InstallerCard> {
   }
 
   void _watchReadyToContinue() {
-    if (_controller.readyToContinue) {
-      _homeGate ??=
-          Timer.periodic(const Duration(seconds: 1), (_) => _tryContinue());
+    if (_controller.readyToContinue ||
+        _controller.reminderDue(_userIdOrNull())) {
+      _homeGate ??= Timer.periodic(const Duration(seconds: 1), (_) {
+        _tryContinue();
+        _tryRemind();
+      });
     } else {
       _homeGate?.cancel();
       _homeGate = null;
@@ -63,14 +74,67 @@ class _InstallerCardState extends State<InstallerCard> {
   /// closes the app, so it never starts over a form, a popup, or while the
   /// app is in the background (Android would not show its screen there).
   void _tryContinue() {
-    if (!mounted || !_controller.readyToContinue || !_homeOnScreen()) return;
+    if (!mounted || !_controller.readyToContinue || !_mayContinueNow()) return;
     if (!_controller.continueAllowedFor(_userIdOrNull())) return;
     _run(
       UpdateAction.continueUpdate,
       // The server check before the install can take seconds: Home must
       // still be on screen when it ends.
-      mayInstallNow: () => mounted && _homeOnScreen(),
+      mayInstallNow: () => mounted && _mayContinueNow(),
     );
+  }
+
+  /// A required update covers the app, so only the foreground counts; a
+  /// normal one waits for Home ([mayContinueNow]).
+  bool _mayContinueNow() => mayContinueNow(
+        blocked: _controller.blocked,
+        resumed: WidgetsBinding.instance.lifecycleState ==
+            AppLifecycleState.resumed,
+        homeOnScreen: _homeOnScreen(),
+      );
+
+  /// Amit (ruling 4): each user is told once per app start that a required
+  /// update waits. It has no update button: the worker taps the card, so
+  /// every rule has one way in. Only OK marks it as seen; a popup closed by
+  /// other code opens again.
+  Future<void> _tryRemind() async {
+    final userId = _userIdOrNull();
+    if (!mounted ||
+        _reminderOpen ||
+        !_controller.reminderDue(userId) ||
+        !_homeOnScreen()) {
+      return;
+    }
+    final version = _controller.manifest?.version;
+    _reminderOpen = true;
+    final Object? seen;
+    try {
+      seen = await showCustomPopup(
+        context: context,
+        // A stray tap beside the popup must not close it unread.
+        barrierDismissible: false,
+        builder: (popupContext) => Popup(
+          title: 'Update required',
+          description: 'Version $version must be installed on this phone. '
+              'Sync your records, then start the update from the card on '
+              'this screen.',
+          actions: [
+            DigitButton(
+              label: 'OK',
+              type: DigitButtonType.primary,
+              size: DigitButtonSize.large,
+              onPressed: () =>
+                  Navigator.of(popupContext, rootNavigator: true).pop(true),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      // Also when the popup could not open: the next tick tries again. Left
+      // set, the reminder would never show again in this run of the app.
+      _reminderOpen = false;
+    }
+    if (seen == true && userId != null) _controller.markReminded(userId);
   }
 
   /// The app is in front and this card's route is the top route at every
@@ -113,6 +177,11 @@ class _InstallerCardState extends State<InstallerCard> {
       mayInstallNow: mayInstallNow,
     );
     if (!mounted) return;
+    if (result.outcome == UpdateOutcome.recordsWaiting &&
+        _controller.requiredNow) {
+      await _showSyncFirst(result.pending);
+      return;
+    }
     if (result.outcome == UpdateOutcome.recordsWaiting) {
       // Before the download (Amit, Q2) the popup offers to update anyway;
       // with the file already verified, to install anyway.
@@ -140,10 +209,34 @@ class _InstallerCardState extends State<InstallerCard> {
         UpdateOutcome.newer ||
         UpdateOutcome.replaced ||
         UpdateOutcome.upToDate ||
-        UpdateOutcome.notFound =>
+        UpdateOutcome.notFound ||
+        UpdateOutcome.becameRequired =>
           ToastType.info,
         _ => ToastType.error,
       },
+    );
+  }
+
+  /// Amit (ruling 2): a required update installs only with every record
+  /// synced, so this popup has no "anyway" button.
+  Future<void> _showSyncFirst(int? pending) async {
+    final userId = _userIdOrNull();
+    if (userId != null) context.read<SyncBloc>().add(SyncRefreshEvent(userId));
+    await showCustomPopup(
+      context: context,
+      builder: (popupContext) => Popup(
+        title: 'Sync first',
+        description: requiredRecordsMessage(pending),
+        actions: [
+          DigitButton(
+            label: 'OK',
+            type: DigitButtonType.primary,
+            size: DigitButtonSize.large,
+            onPressed: () =>
+                Navigator.of(popupContext, rootNavigator: true).pop(),
+          ),
+        ],
+      ),
     );
   }
 
@@ -190,15 +283,18 @@ class _InstallerCardState extends State<InstallerCard> {
         final info = _controller.packageInfo;
         final installer = _controller.installer;
         if (info == null || installer == null || !_controller.isVisible) {
-          return const SizedBox.shrink();
+          return _backBlocked(const SizedBox.shrink());
         }
         final state = _controller.state;
         final checkingExistingDownload = _controller.checkingExistingDownload;
 
-        return DigitCard(
+        return _backBlocked(DigitCard(
           margin: const EdgeInsets.all(spacer2),
           children: [
-            _Header(currentVersion: info.version),
+            _Header(
+              currentVersion: info.version,
+              required: _controller.requiredNow,
+            ),
             AnimatedSize(
               duration: const Duration(milliseconds: 200),
               alignment: Alignment.topCenter,
@@ -238,10 +334,18 @@ class _InstallerCardState extends State<InstallerCard> {
             if (_controller.checkingBeforeAction)
               const _ProgressView(label: 'Checking for the latest version…'),
           ],
-        );
+        ));
       },
     );
   }
+
+  /// On Android 13+ Back reaches Flutter only while Flutter has told
+  /// Android that it handles Back. This makes Flutter say so while a
+  /// required update covers the app, and work the answer out again when it
+  /// ends. Around the hidden card too: a refused release hides the card
+  /// while the app is still covered.
+  Widget _backBlocked(Widget child) =>
+      PopScope(canPop: !_controller.blocked, child: child);
 }
 
 /// Whether nothing covers the route that holds [context]: it is the top
@@ -342,9 +446,12 @@ bool _menuShowsRefusal(UpdateOutcome outcome, AppUpdateController controller) =>
     outcome != UpdateOutcome.unreachable;
 
 class _Header extends StatelessWidget {
-  const _Header({required this.currentVersion});
+  const _Header({required this.currentVersion, required this.required});
 
   final String currentVersion;
+
+  /// The update on the card is required for this phone.
+  final bool required;
 
   @override
   Widget build(BuildContext context) {
@@ -383,6 +490,10 @@ class _Header extends StatelessWidget {
             ],
           ),
         ),
+        if (required) ...[
+          const SizedBox(width: spacer2),
+          const Tag(label: 'Required', type: TagType.warning),
+        ],
       ],
     );
   }
@@ -599,8 +710,8 @@ String _identityMessage(IdentityMismatch reason) => switch (reason.field) {
           : 'Android refused to install it over this app (${reason.actual}).',
     };
 
-/// Shown for [UpdateAvailable]: what's new, how big it is, and whether it's
-/// required — enough for a field worker on metered data to decide now.
+/// Shown for [UpdateAvailable]: what's new and how big it is — enough for a
+/// field worker on metered data to decide now.
 class _AvailableView extends StatelessWidget {
   const _AvailableView({
     required this.manifest,
@@ -634,23 +745,13 @@ class _AvailableView extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                'Version ${manifest.version} is available',
-                // headingXS is 12px on mobile — smaller than the body copy.
-                style: textTheme.bodyS.copyWith(
-                  color: theme.colorTheme.text.primary,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-            if (manifest.mandatory) ...[
-              const SizedBox(width: spacer2),
-              const Tag(label: 'Required', type: TagType.warning),
-            ],
-          ],
+        Text(
+          'Version ${manifest.version} is available',
+          // headingXS is 12px on mobile — smaller than the body copy.
+          style: textTheme.bodyS.copyWith(
+            color: theme.colorTheme.text.primary,
+            fontWeight: FontWeight.w700,
+          ),
         ),
         if (size != null && size > 0) ...[
           const SizedBox(height: spacer1),

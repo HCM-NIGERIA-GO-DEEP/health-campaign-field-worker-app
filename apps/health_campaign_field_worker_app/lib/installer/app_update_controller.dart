@@ -49,6 +49,11 @@ typedef ActionResult = ({UpdateOutcome outcome, int? pending});
 /// the count was unknown).
 typedef _UpdateRequest = ({String key, String? userId, int? consented});
 
+/// One attempt at a required update: the release [key] and the user who
+/// tapped. Kept apart from [_UpdateRequest], which is dropped when the
+/// install starts.
+typedef _RequiredRun = ({String key, String userId});
+
 /// Owns the app's single [DigitInstaller] and decides when to check for an
 /// update and what the home card shows.
 ///
@@ -65,6 +70,10 @@ typedef _UpdateRequest = ({String key, String? userId, int? consented});
 ///   itself, and once the file is verified the card starts the install part
 ///   ([UpdateAction.continueUpdate]) when Home is on screen. Only a tap in
 ///   this run of the app leads to an install.
+/// - A required update ([isRequired]) blocks the app from the tap until
+///   Android installs ([blocked]); it needs a logged-in user and zero
+///   records waiting to sync, and has no "anyway". The rules are enforced
+///   here, so no button can skip them.
 ///
 /// App-lifetime rather than owned by `InstallerCard`, so a download in
 /// progress survives the home page being rebuilt or replaced.
@@ -73,6 +82,7 @@ class AppUpdateController extends ChangeNotifier {
       : _isConnected = _deviceIsConnected,
         _connectivityChanges = _deviceConnectivityChanges,
         _resumeDelays = defaultResumeDelays,
+        _stopWaitingAfter = defaultStopWaitingAfter,
         _now = DateTime.now;
 
   /// A controller with [installer] already set up, and no background
@@ -88,10 +98,12 @@ class AppUpdateController extends ChangeNotifier {
     DateTime Function()? now,
     Stream<bool> Function()? connectivityChanges,
     List<Duration>? resumeDelays,
+    Duration? stopWaitingAfter,
   })  : _isConnected = isConnected,
         _connectivityChanges =
             connectivityChanges ?? (() => const Stream<bool>.empty()),
         _resumeDelays = resumeDelays ?? defaultResumeDelays,
+        _stopWaitingAfter = stopWaitingAfter ?? defaultStopWaitingAfter,
         _now = now ?? DateTime.now {
     _repo = repo;
     _expectedBaseUrl = expectedBaseUrl;
@@ -122,11 +134,16 @@ class AppUpdateController extends ChangeNotifier {
     Duration(seconds: 30),
   ];
 
+  /// How long an install under the block may report nothing before the
+  /// block offers "Stop waiting".
+  static const defaultStopWaitingAfter = Duration(minutes: 5);
+
   final Future<bool> Function() _isConnected;
 
   /// True whenever the phone gets a connection (wifi, mobile, ethernet).
   final Stream<bool> Function() _connectivityChanges;
   final List<Duration> _resumeDelays;
+  final Duration _stopWaitingAfter;
   final DateTime Function() _now;
 
   Future<void>? _starting;
@@ -193,6 +210,22 @@ class AppUpdateController extends ChangeNotifier {
 
   /// Bumped by every cancel, so a wait already under way does nothing.
   int _resumeGeneration = 0;
+
+  /// The required update that blocks the app now.
+  _RequiredRun? _requiredRun;
+
+  /// install() of a required update was called and has not returned.
+  bool _installCalled = false;
+
+  /// The worker confirmed the install on Android's screen.
+  bool _confirmed = false;
+
+  /// An install under the block reported nothing for [_stopWaitingAfter].
+  bool _canStopWaiting = false;
+  Timer? _stopWaitingTimer;
+
+  /// Users who saw the "Update required" reminder in this run of the app.
+  final _reminded = <String>{};
 
   PackageInfo? get packageInfo => _packageInfo;
   DigitInstaller? get installer => _installer;
@@ -276,6 +309,141 @@ class AppUpdateController extends ChangeNotifier {
       };
 
   int get _currentBuild => int.tryParse(_packageInfo?.buildNumber ?? '') ?? 1;
+
+  /// For the required rule: an unreadable build number is "not required",
+  /// not "below every number".
+  int? get _buildOrNull => int.tryParse(_packageInfo?.buildNumber ?? '');
+
+  /// A required update runs: the app is covered until it ends.
+  bool get blocked => _requiredRun != null;
+
+  /// The card offers a required update (a refused release is not one): the
+  /// "Required" tag and the reminder follow this.
+  bool get requiredNow {
+    final shown = _shown;
+    return shown != null && !isRefused && isRequired(shown, _buildOrNull);
+  }
+
+  /// What the required update is doing, or null when none runs.
+  RequiredPhase? get requiredPhase {
+    final run = _requiredRun;
+    return run == null ? null : _phaseOf(run);
+  }
+
+  RequiredPhase? _phaseOf(_RequiredRun run) => requiredPhaseOf(
+        _state,
+        busy: _busy,
+        resumePending: _resumePending,
+        runRequested: _request?.key == run.key,
+        installCalled: _installCalled,
+        confirmed: _confirmed,
+      );
+
+  /// The install under the block has reported nothing for a long time: the
+  /// block offers "Stop waiting".
+  bool get canStopWaiting => _canStopWaiting;
+
+  /// Whether to remind [userId] that a required update waits: once per user
+  /// and run of the app, and only while the card rests on "Update now" or
+  /// "Install now".
+  bool reminderDue(String? userId) =>
+      userId != null &&
+      requiredNow &&
+      !blocked &&
+      !_busy &&
+      !_checkingExistingDownload &&
+      (_state is UpdateAvailable || _state is UpdateVerified) &&
+      !_reminded.contains(userId);
+
+  /// [userId] closed the reminder with OK.
+  void markReminded(String userId) {
+    _reminded.add(userId);
+    notifyListeners();
+  }
+
+  /// Cancel on the block: the app is free at once. A download goes on in
+  /// the background and ends at "Install now"; nothing installs without a
+  /// new tap. Does nothing once Android has the file (no Cancel is shown
+  /// then: the worker cancels on Android's own screen).
+  void cancelRequiredUpdate() {
+    switch (requiredPhase) {
+      case RequiredPhase.copying ||
+            RequiredPhase.confirm ||
+            RequiredPhase.installing:
+        return;
+      default:
+        _endRequiredRun();
+    }
+  }
+
+  /// "Stop waiting" on the block, offered when [canStopWaiting].
+  void stopWaitingForInstall() {
+    if (_canStopWaiting) _endRequiredRun();
+  }
+
+  /// The logged-in user is now [userId] (null: no one). A run of another
+  /// user ends: nothing new installs without a new tap.
+  void endRequiredRunUnlessUser(String? userId) {
+    final run = _requiredRun;
+    if (run != null && run.userId != userId) _endRequiredRun();
+  }
+
+  void _endRequiredRun() {
+    if (_requiredRun == null) return;
+    _clearRequiredRun();
+    notifyListeners();
+  }
+
+  /// Never stops a download. An install that waits on Android's screen is
+  /// dropped: the worker could confirm it later, over records saved since.
+  void _clearRequiredRun() {
+    _dropRequest();
+    _requiredRun = null;
+    _installCalled = false;
+    _confirmed = false;
+    _stopStopWaitingTimer();
+    final installer = _installer;
+    if (installer != null && installer.waitingForInstallConfirmation) {
+      unawaited(installer.cancelInstall());
+    }
+  }
+
+  void _stopStopWaitingTimer() {
+    _stopWaitingTimer?.cancel();
+    _stopWaitingTimer = null;
+    _canStopWaiting = false;
+  }
+
+  /// A required update blocks only while something moves: before every
+  /// notification, a run with no phase, or whose release is no longer the
+  /// one on the card, ends here. So no path can leave the app covered with
+  /// nothing running.
+  @override
+  void notifyListeners() {
+    final run = _requiredRun;
+    if (run != null) {
+      final manifest = _manifest;
+      final phase = _phaseOf(run);
+      if (phase == null ||
+          manifest == null ||
+          manifestKey(manifest) != run.key) {
+        _clearRequiredRun();
+      } else if (phase == RequiredPhase.copying ||
+          phase == RequiredPhase.confirm ||
+          phase == RequiredPhase.installing) {
+        if (!_canStopWaiting) {
+          _stopWaitingTimer ??= Timer(_stopWaitingAfter, () {
+            _stopWaitingTimer = null;
+            _canStopWaiting = true;
+            notifyListeners();
+          });
+        }
+      } else {
+        _stopStopWaitingTimer();
+      }
+    }
+    super.notifyListeners();
+  }
 
   /// The release the card offers, or null when the card is hidden.
   UpdateManifest? get _shown => isVisible ? _manifest : null;
@@ -432,27 +600,71 @@ class AppUpdateController extends ChangeNotifier {
     int? agreedPending,
     bool Function()? mayInstallNow,
   }) async {
-    await start();
+    const skipped = (outcome: UpdateOutcome.skipped, pending: null);
+    // A required update blocks the app from the tap, so its run starts
+    // before anything is awaited: start() can still be pending (Home rebuilt
+    // while the saved file is looked for), and a form opened in that time
+    // would be covered half-way.
+    final atTap = _installer == null ? null : shownAtTap ?? _manifest;
+    final startsRun = atTap != null &&
+        (action == UpdateAction.update ||
+            action == UpdateAction.install ||
+            action == UpdateAction.retry) &&
+        isRequired(atTap, _buildOrNull);
+    if (startsRun) {
+      if (_busy || _working) {
+        return (outcome: UpdateOutcome.busy, pending: null);
+      }
+      // No user, no count of their records: a required update needs both.
+      if (userId == null) {
+        return (outcome: UpdateOutcome.recordsWaiting, pending: null);
+      }
+      _requiredRun = (key: manifestKey(atTap), userId: userId);
+    } else {
+      await start();
+    }
     final installer = _installer;
     final tap = shownAtTap ?? _manifest;
-    if (installer == null || tap == null) {
-      return (outcome: UpdateOutcome.skipped, pending: null);
+    if (installer == null || tap == null) return skipped;
+    if (!startsRun && (_busy || _working)) {
+      return (outcome: UpdateOutcome.busy, pending: null);
     }
-    if (_busy || _working) return (outcome: UpdateOutcome.busy, pending: null);
+    final required = isRequired(tap, _buildOrNull);
+    // A required update has no "anyway".
+    if (required &&
+        (action == UpdateAction.updateAnyway ||
+            action == UpdateAction.installAnyway)) {
+      return skipped;
+    }
     _UpdateRequest? request;
     if (action == UpdateAction.continueUpdate) {
       // One go per request: whatever this ends in, a later install needs a
       // tap, so nothing loops (Cancel install returns to the verified file).
       request = _request;
       _dropRequest();
+      // A required update installs only under its block. A request can be
+      // left without one: a normal one-tap update whose release turned out
+      // to be required when the file was verified.
+      if (required && !blocked) {
+        notifyListeners();
+        return skipped;
+      }
     }
+    // Every step of a required update belongs to its run: once the run has
+    // ended (Cancel, "Stop waiting", another user), the step does nothing
+    // more and shows nothing. [UpdateAction.download] has no run.
+    final needsRun = required && action != UpdateAction.download;
     _busy = true;
     notifyListeners();
     try {
-      if (!await _isConnected()) {
+      if (startsRun) await start();
+      final online = await _isConnected();
+      if (needsRun && !blocked) return skipped;
+      if (!online) {
         return (outcome: UpdateOutcome.noInternet, pending: null);
       }
       final result = await _fetch();
+      if (needsRun && !blocked) return skipped;
       final decision = recheckDecision(result, shown: tap);
       await _apply(result, fromAction: true);
       if (decision != RecheckDecision.same) {
@@ -469,7 +681,8 @@ class AppUpdateController extends ChangeNotifier {
           request: request,
           userId: userId,
           agreedPending: agreedPending,
-          mayInstallNow: mayInstallNow);
+          mayInstallNow: mayInstallNow,
+          required: needsRun);
     } finally {
       _busy = false;
       notifyListeners();
@@ -479,7 +692,13 @@ class AppUpdateController extends ChangeNotifier {
   /// "Open install screen" while Android waits for the user to confirm.
   /// Local only: no internet or busy check, since the install that waits
   /// keeps [busy] set until it ends.
+  /// For a required update only under its block: after the block ended,
+  /// Android's screen must not come back over records saved since.
   Future<void> openInstallConfirmation() async {
+    final manifest = _manifest;
+    if (manifest != null && isRequired(manifest, _buildOrNull) && !blocked) {
+      return;
+    }
     await _installer?.openInstallConfirmation();
   }
 
@@ -496,6 +715,7 @@ class AppUpdateController extends ChangeNotifier {
     String? userId,
     int? agreedPending,
     bool Function()? mayInstallNow,
+    required bool required,
   }) async {
     const done = (outcome: UpdateOutcome.done, pending: null);
     switch (action) {
@@ -507,7 +727,8 @@ class AppUpdateController extends ChangeNotifier {
             await installer.install();
             return done;
           }
-          return _installWhenSynced(installer, pendingRecords);
+          return _installWhenSynced(installer, pendingRecords,
+              required: required);
         }
         return _startUpdate(
           installer,
@@ -515,6 +736,7 @@ class AppUpdateController extends ChangeNotifier {
           userId: userId,
           askFirst: action == UpdateAction.update,
           agreedPending: agreedPending,
+          required: required,
         );
       case UpdateAction.continueUpdate:
         final state = _state;
@@ -524,19 +746,26 @@ class AppUpdateController extends ChangeNotifier {
           return (outcome: UpdateOutcome.skipped, pending: null);
         }
         final pending = await _countPending(pendingRecords);
+        if (required && !blocked) {
+          return (outcome: UpdateOutcome.skipped, pending: null);
+        }
         // Home can be covered by now (the check above took a while): wait
         // for it again, with the request kept.
         if (mayInstallNow != null && !mayInstallNow()) {
           _request = request;
           return (outcome: UpdateOutcome.skipped, pending: null);
         }
-        if (!installWithoutAsking(
-          pendingNow: pending,
-          consented: request.consented,
-        )) {
+        // A required update installs only with every record synced,
+        // whatever an older request agreed to.
+        if (required
+            ? pending != 0
+            : !installWithoutAsking(
+                pendingNow: pending,
+                consented: request.consented,
+              )) {
           return (outcome: UpdateOutcome.recordsWaiting, pending: pending);
         }
-        await installer.install();
+        await (required ? _installRequired(installer) : installer.install());
         return done;
       case UpdateAction.download:
         unawaited(installer.download());
@@ -544,17 +773,29 @@ class AppUpdateController extends ChangeNotifier {
       case UpdateAction.retry:
         // The verified file can be gone (storage cleared): download it again.
         if (canRetryInstall) {
-          return _installWhenSynced(installer, pendingRecords);
+          return _installWhenSynced(installer, pendingRecords,
+              required: required);
         }
+        if (required) return _startRequiredUpdate(installer, pendingRecords, userId);
         unawaited(installer.download());
         return done;
       case UpdateAction.install:
         if (_state is! UpdateVerified) {
+          if (required) return _startRequiredUpdate(installer, pendingRecords, userId);
           // A file already on disk is only checked, not fetched again.
           await installer.download();
           if (_state is! UpdateVerified) return done;
         }
-        return _installWhenSynced(installer, pendingRecords);
+        // The file check above can bring the number: the copy saved on the
+        // phone had none and the server's copy has one. A required update
+        // installs only under its block, and a block starts at a tap (not
+        // here, over whatever was opened since): nothing is installed, the
+        // card says why, and the next tap starts the required update.
+        if (!required && requiredNow) {
+          return (outcome: UpdateOutcome.becameRequired, pending: null);
+        }
+        return _installWhenSynced(installer, pendingRecords,
+            required: required);
       case UpdateAction.installAnyway:
         // Also after a failed install with the file kept: the popup that
         // offers this comes from "Try again" there too.
@@ -575,8 +816,12 @@ class AppUpdateController extends ChangeNotifier {
     required String? userId,
     required bool askFirst,
     int? agreedPending,
+    required bool required,
   }) async {
-    if (!await _mayInstallApps()) {
+    const skipped = (outcome: UpdateOutcome.skipped, pending: null);
+    final allowed = await _mayInstallApps();
+    if (required && !blocked) return skipped;
+    if (!allowed) {
       _dropRequest();
       _failedWhileUpdating = true;
       _failedDuringInstall = false;
@@ -585,6 +830,9 @@ class AppUpdateController extends ChangeNotifier {
       return (outcome: UpdateOutcome.permissionNeeded, pending: null);
     }
     final pending = await _countPending(pendingRecords);
+    // Downloads only under its block; nothing is awaited from here to the
+    // download call.
+    if (required && !blocked) return skipped;
     if (askFirst && pending != 0) {
       return (outcome: UpdateOutcome.recordsWaiting, pending: pending);
     }
@@ -600,6 +848,17 @@ class AppUpdateController extends ChangeNotifier {
     unawaited(installer.download());
     return (outcome: UpdateOutcome.done, pending: null);
   }
+
+  /// "Install now" or "Try again" of a required update whose file must still
+  /// be checked or fetched: the whole update, so records are counted first,
+  /// a dropped download restarts by itself and the card installs the file.
+  Future<ActionResult> _startRequiredUpdate(
+    DigitInstaller installer,
+    PendingRecordCount pendingRecords,
+    String? userId,
+  ) =>
+      _startUpdate(installer, pendingRecords,
+          userId: userId, askFirst: true, required: true);
 
   /// Unknown (the read failed or the platform cannot say) counts as allowed:
   /// [DigitInstaller.install] asks again and shows "Permission needed".
@@ -709,15 +968,39 @@ class AppUpdateController extends ChangeNotifier {
 
   Future<ActionResult> _installWhenSynced(
     DigitInstaller installer,
-    PendingRecordCount pendingRecords,
-  ) async {
+    PendingRecordCount pendingRecords, {
+    required bool required,
+  }) async {
     final pending = await installWhenSynced(
       pendingRecords: pendingRecords,
-      install: installer.install,
+      install: required ? () => _installRequired(installer) : installer.install,
     );
+    if (required && !blocked) {
+      return (outcome: UpdateOutcome.skipped, pending: null);
+    }
     return pending == 0
         ? (outcome: UpdateOutcome.done, pending: null)
         : (outcome: UpdateOutcome.recordsWaiting, pending: pending);
+  }
+
+  /// Every install() of a required update. Only under its block, with
+  /// nothing awaited between that check and the call. The mark moves the
+  /// block to "Preparing to install", which has no Cancel, before the
+  /// installer reads the permission and the file.
+  Future<void> _installRequired(DigitInstaller installer) async {
+    if (!blocked) return;
+    _installCalled = true;
+    notifyListeners();
+    try {
+      await installer.install();
+    } catch (_) {
+      // The installer says nothing more: the app must not stay covered
+      // with no Cancel.
+      _endRequiredRun();
+      rethrow;
+    } finally {
+      _installCalled = false;
+    }
   }
 
   /// Brings the card in line with a server answer.
@@ -859,8 +1142,25 @@ class AppUpdateController extends ChangeNotifier {
       _manifest = state.manifest;
       unawaited(_save(state.manifest));
     }
+    // Progress after the wait on Android's screen: the worker confirmed.
+    final before = _state;
+    _confirmed = state is UpdateInstalling &&
+        !state.waitingForUser &&
+        (_confirmed || (before is UpdateInstalling && before.waitingForUser));
+    // A report: the wait for "Stop waiting" starts again.
+    _stopStopWaitingTimer();
     _state = state;
     notifyListeners();
+    // A required update's install may wait on Android's screen only under
+    // its block ("Stop waiting" or another user ended it during the copy).
+    final manifest = _manifest;
+    if (state is UpdateInstalling &&
+        state.waitingForUser &&
+        !blocked &&
+        manifest != null &&
+        isRequired(manifest, _buildOrNull)) {
+      unawaited(_installer?.cancelInstall());
+    }
   }
 
   Future<bool> _isDownloaded(UpdateManifest manifest) async {

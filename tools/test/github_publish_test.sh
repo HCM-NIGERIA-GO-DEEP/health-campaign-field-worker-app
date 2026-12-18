@@ -75,6 +75,7 @@ setup_case() {
   export FAKE_ENV="$T/apk.env" FAKE_PACKAGE=org.egov.app FAKE_VERSION_CODE=115 FAKE_CERT=$CERT OTHER=$OTHER_CERT
   export BUILD_TOOLS="$T/build-tools" SKIP_BUILD=yes CONFIRM_REPO=egov/hcm-releases LIVE_POLL_SECONDS=0
   unset FIRST_RELEASE FAKE_SECOND_SIGNER FAKE_VERSION_NAME
+  export REQUIRED=no
   : >"$CALLS"
   mkdir -p "$T/repo/tools" "$T/repo/apps/health_campaign_field_worker_app/build/app/outputs/flutter-apk" "$FIXTURES"
   cp "$SCRIPT" "$T/repo/tools/github_publish.sh"
@@ -87,6 +88,8 @@ setup_case() {
   printf '# Server\r\nBASE_URL="https://uat.example.org/"\r\n#BASE_URL="https://prod.example.org/"\r\nTENANT_ID="ng"\r\nUPDATE_RELEASE_REPO="egov/hcm-releases" \r\n' >"$FAKE_ENV"
   live_manifest 114 "https://uat.example.org" ng org.egov.app $CERT
   printf '[]' >"$FIXTURES/no-releases.json"
+  # GitHub's "latest release": the version of the live fixture.
+  printf '{"url":"x","tag_name": "v2.2.113","draft":false}' >"$FIXTURES/latest.json"
   # GitHub's real shape, compact: the release id first, then the author's.
   printf '{"url":"https://api.github.com/repos/egov/hcm-releases/releases/77","upload_url":"x","id":77,"author":{"login":"bot","id":5},"draft":true}' >"$FIXTURES/created.json"
   printf '{"id": 77, "draft": true}' >"$FIXTURES/draft.json"
@@ -111,6 +114,7 @@ EOF
 rules_happy() {
   cat >"$RULES" <<'EOF'
 GET|releases/latest/download/manifest.json|200|live.json
+GET|api.github.com/repos/egov/hcm-releases/releases/latest|200|latest.json
 GET|git/ref/tags/v2.2.114|404|-
 GET|releases?per_page=100|200|no-releases.json
 POST|api.github.com/repos/egov/hcm-releases/releases|201|created.json
@@ -419,6 +423,298 @@ test_env_value_parsing() {
   rm -f "$f"
   STATUS=0 OUTPUT="$ok" CALLS=/dev/null
   check "env_value reads .env like flutter_dotenv; normalized matches the phone" "$ok"
+}
+
+# Required updates -------------------------------------------------------------
+
+# The full pattern: the short "releases/latest" is also in the manifest's URL.
+LATEST_API="api.github.com/repos/egov/hcm-releases/releases/latest"
+
+live_requires_below() { # N: adds the key to the live fixture
+  { echo '{'; echo "  \"requiredBelowVersionCode\": $1,"; tail -n +2 "$FIXTURES/live.json"; } >"$FIXTURES/live.new" &&
+    mv "$FIXTURES/live.new" "$FIXTURES/live.json"
+}
+
+run_without_terminal() {
+  OUTPUT=$(PATH="$T/bin:$PATH" bash "$T/repo/tools/github_publish.sh" 2>&1 </dev/null)
+  STATUS=$?
+}
+
+# name expected-N-or-empty expected-summary-text
+expect_required() {
+  local ok=ok m="$UPLOADED/manifest.json"
+  [[ $STATUS -eq 0 ]] || ok="exit $STATUS"
+  if [[ -n "$2" ]]; then
+    grep -qxF "  \"requiredBelowVersionCode\": $2," "$m" || ok="requiredBelowVersionCode is not $2"
+    grep -qxF '  "mandatory": true,' "$m" || ok="mandatory is not true"
+    [[ "$(grep -A1 -F '"mandatory"' "$m" | tail -1)" == "  \"requiredBelowVersionCode\": $2," ]] || ok="the key is not directly after mandatory"
+  else
+    grep -q 'requiredBelowVersionCode' "$m" && ok="requiredBelowVersionCode written"
+    grep -qxF '  "mandatory": false,' "$m" || ok="mandatory is not false"
+  fi
+  [[ "$(tail -2 "$m" | head -1)" == "  \"publishedCertSha256\": \"$CERT\"" ]] || ok="publishedCertSha256 is not the last key"
+  grep -qxF "  Required    $3" <<<"$OUTPUT" || ok="summary does not say 'Required    $3'"
+  check "$1" "$ok"
+}
+
+test_required_yes() {
+  setup_case
+  export REQUIRED=yes
+  run
+  expect_required "REQUIRED=yes: required below this APK's version code" 115 "for builds below 115"
+  grep -qxF "  Live now    v2.2.113 (versionCode 114)" <<<"$OUTPUT" && grep -qxF "  Newest release  v2.2.113" <<<"$OUTPUT" &&
+    check "  ... and the summary shows the live and the newest release" ok ||
+    check "  ... and the summary shows the live and the newest release" bad
+}
+
+test_required_yes_raises_an_earlier_number() {
+  setup_case
+  live_requires_below 110
+  export REQUIRED=y
+  run
+  expect_required "REQUIRED=y over a live requirement: the new number wins" 115 "for builds below 115"
+}
+
+test_required_no_keeps_a_live_requirement() {
+  setup_case
+  live_requires_below 110
+  run
+  expect_required "REQUIRED=no with a live requirement: carried forward" 110 "for builds below 110"
+}
+
+test_required_no_without_a_live_requirement() {
+  setup_case
+  run
+  expect_required "REQUIRED=no, nothing live: not required" "" "no"
+}
+
+test_required_clear_removes_a_live_requirement() {
+  setup_case
+  live_requires_below 110
+  export REQUIRED=clear
+  run
+  expect_required "REQUIRED=clear with a live requirement: removed, and said so" "" "no (requirement below 110 removed)"
+}
+
+test_required_clear_without_a_live_requirement() {
+  setup_case
+  export REQUIRED=clear
+  run
+  expect_required "REQUIRED=clear, nothing live: not required" "" "no"
+}
+
+test_required_wrong_value_stops() {
+  setup_case
+  export REQUIRED=maybe
+  run
+  expect_stop "REQUIRED=maybe" "REQUIRED must be yes, no or clear"
+  [[ ! -s "$CALLS" ]] && check "  ... before the build and before any request" ok ||
+    check "  ... before the build and before any request" "a request was sent first"
+}
+
+test_required_no_refuses_a_live_number_it_could_not_have_written() {
+  local n
+  for n in 0 0126 999; do
+    setup_case
+    live_requires_below "$n"
+    run
+    expect_stop "REQUIRED=no with a live requirement of $n (this release is 115)" "which is not a build number up to this release's (115)"
+  done
+  setup_case
+  live_requires_below 115
+  run
+  expect_required "REQUIRED=no with a live requirement of this release's own number: carried" 115 "for builds below 115"
+  setup_case
+  live_requires_below 999
+  export REQUIRED=clear
+  run
+  expect_required "REQUIRED=clear removes a live number that cannot be carried" "" "no (requirement below 999 removed)"
+}
+
+test_required_not_set_and_no_terminal_is_no() {
+  setup_case
+  live_requires_below 110
+  unset REQUIRED
+  run_without_terminal
+  expect_required "no REQUIRED and no terminal: as no (an earlier requirement is kept)" 110 "for builds below 110"
+  setup_case
+  export REQUIRED=""
+  run_without_terminal
+  expect_required "empty REQUIRED and no terminal: as no" "" "no"
+}
+
+test_required_choice() {
+  local ok
+  ok=$(
+    source "$SCRIPT"
+    set +e
+    r=ok
+    for a in y Y yes; do [[ "$(required_choice "$a")" == yes ]] || r="'$a' is not yes"; done
+    for a in "" n N no; do [[ "$(required_choice "$a")" == no ]] || r="'$a' is not no"; done
+    [[ "$(required_choice clear)" == clear ]] || r="clear"
+    for a in YES Clear 1 "y "; do
+      (required_choice "$a") >/dev/null 2>&1 && r="'$a' was accepted"
+    done
+    echo "$r"
+  )
+  STATUS=0 OUTPUT="$ok" CALLS=/dev/null
+  check "required_choice: y/Y/yes, empty/n/N/no, clear; anything else stops" "$ok"
+}
+
+test_check_required_written() {
+  local f ok
+  f=$(mktemp)
+  ok=$(
+    source "$SCRIPT"
+    set +e
+    r=ok
+    printf '{\n  "mandatory": true,\n  "requiredBelowVersionCode": 115,\n  "x": 1\n}\n' >"$f"
+    (check_required_written "$f" 115) >/dev/null 2>&1 || r="the right number was refused"
+    (check_required_written "$f" 114) >/dev/null 2>&1 && r="a wrong number passed"
+    (check_required_written "$f" "") >/dev/null 2>&1 && r="a number that should not be there passed"
+    printf '{\n  "mandatory": false\n}\n' >"$f"
+    (check_required_written "$f" "") >/dev/null 2>&1 || r="no key, none expected: refused"
+    (check_required_written "$f" 115) >/dev/null 2>&1 && r="a missing key passed"
+    echo "$r"
+  )
+  rm -f "$f"
+  STATUS=0 OUTPUT="$ok" CALLS=/dev/null
+  check "check_required_written: stops unless the written key is the expected one" "$ok"
+}
+
+test_stale_live_manifest_stops() {
+  setup_case
+  printf '{"tag_name": "v2.2.114"}' >"$FIXTURES/newer-latest.json"
+  rule_first "GET|$LATEST_API|200|newer-latest.json"
+  run
+  expect_stop "the download address is behind GitHub's latest release" "serves v2.2.113 but GitHub's latest release is v2.2.114"
+}
+
+test_latest_release_unreadable_stops() {
+  setup_case
+  rule_first "GET|$LATEST_API|500|-"
+  run
+  expect_stop "GitHub's latest release cannot be read" "Could not read GitHub's latest release (HTTP 500). Nothing was published."
+}
+
+test_first_release_asks_for_no_latest_release() {
+  setup_case
+  rule_first "GET|releases/latest/download/manifest.json|404|-"
+  export FIRST_RELEASE=yes REQUIRED=yes
+  run
+  local ok=ok
+  [[ $STATUS -eq 0 ]] && called PATCH || ok="did not publish"
+  called "$LATEST_API" && ok="asked for the latest release with no live manifest"
+  grep -qxF "  Live now    none" <<<"$OUTPUT" || ok="Live now is not none"
+  grep -qxF "  Newest release  none" <<<"$OUTPUT" || ok="Newest release is not none"
+  grep -qxF '  "requiredBelowVersionCode": 115,' "$UPLOADED/manifest.json" || ok="a first release cannot be marked required"
+  check "first release: no latest-release request, summary says none, can be required" "$ok"
+}
+
+test_stale_check_compares_the_whole_tag() {
+  setup_case
+  # Another release whose tag starts with the live version.
+  printf '{"tag_name": "v2.2.1130"}' >"$FIXTURES/longer-latest.json"
+  rule_first "GET|$LATEST_API|200|longer-latest.json"
+  run
+  expect_stop "a latest tag that only starts with the live version is another release" "serves v2.2.113 but GitHub's latest release is v2.2.1130"
+}
+
+test_latest_release_any_status_but_200_stops() {
+  local code
+  for code in 403 502; do
+    setup_case
+    rule_first "GET|$LATEST_API|$code|-"
+    run
+    expect_stop "GitHub's latest release answers HTTP $code" "Could not read GitHub's latest release (HTTP $code). Nothing was published."
+  done
+}
+
+# The question is asked only at a terminal. With none (CI, a pipe), text that
+# waits on stdin is not an answer: the release is not made required by it.
+test_no_terminal_takes_no_answer_from_stdin() {
+  setup_case
+  unset REQUIRED
+  OUTPUT=$(printf 'y\n' | PATH="$T/bin:$PATH" bash "$T/repo/tools/github_publish.sh" 2>&1)
+  STATUS=$?
+  expect_required "no REQUIRED and no terminal: a 'y' on stdin is not taken as the answer" "" "no"
+}
+
+# The phone takes only a whole number above 0 as the requirement: for it
+# 110.5, 1e2, "110" and a number too large for 64 bits are "not set". The
+# script must not turn such a live value into a number (110.5 was read as
+# 110 and carried forward): it stops and asks for yes or clear.
+test_required_no_refuses_a_live_value_the_phone_does_not_read() {
+  local n
+  for n in 110.5 1e2 9223372036854775808 18446744073709551726 '"110"' -110 true null; do
+    setup_case
+    live_requires_below "$n"
+    run
+    expect_stop "REQUIRED=no with a live requirement written as $n" "requires builds below '$n', which is not a build number up to this release's (115)"
+  done
+}
+
+test_required_yes_and_clear_do_not_need_a_readable_live_value() {
+  setup_case
+  live_requires_below 110.5
+  export REQUIRED=yes
+  run
+  expect_required "REQUIRED=yes over a live requirement written as 110.5" 115 "for builds below 115"
+  setup_case
+  live_requires_below 110.5
+  export REQUIRED=clear
+  run
+  expect_required "REQUIRED=clear over a live requirement written as 110.5: removed, shown as written" "" "no (requirement below 110.5 removed)"
+}
+
+test_json_raw() {
+  local f ok
+  f=$(mktemp)
+  ok=$(
+    source "$SCRIPT"
+    set +e
+    r=ok
+    printf '{\n  "a": 1,\n  "requiredBelowVersionCode": 115,\n  "x": 1\n}\n' >"$f"
+    [[ "$(json_raw requiredBelowVersionCode "$f")" == 115 ]] || r="a number before a comma"
+    printf '{\n  "requiredBelowVersionCode" : 115\n}\n' >"$f"
+    [[ "$(json_raw requiredBelowVersionCode "$f")" == 115 ]] || r="the last key, no comma"
+    printf '{"a":1,"requiredBelowVersionCode":115}' >"$f"
+    [[ "$(json_raw requiredBelowVersionCode "$f")" == 115 ]] || r="one line, closed by the brace"
+    printf '{\r\n  "requiredBelowVersionCode": 115,\r\n  "x": 1\r\n}\r\n' >"$f"
+    [[ "$(json_raw requiredBelowVersionCode "$f")" == 115 ]] || r="CRLF lines"
+    printf '{\r\n  "x": 1,\r\n  "requiredBelowVersionCode": 115\r\n}\r\n' >"$f"
+    [[ "$(json_raw requiredBelowVersionCode "$f")" == 115 ]] || r="the last key of CRLF lines: no CR kept"
+    printf '{\n  "requiredBelowVersionCode": 115 ,\n  "x": 1\n}\n' >"$f"
+    [[ "$(json_raw requiredBelowVersionCode "$f")" == 115 ]] || r="a space before the comma"
+    printf '{\n  "requiredBelowVersionCode": 110.5,\n  "x": 1\n}\n' >"$f"
+    [[ "$(json_raw requiredBelowVersionCode "$f")" == 110.5 ]] || r="a decimal is given as written"
+    printf '{\n  "requiredBelowVersionCode": "110",\n  "x": 1\n}\n' >"$f"
+    [[ "$(json_raw requiredBelowVersionCode "$f")" == '"110"' ]] || r="a string is given with its quotes"
+    printf '{\n  "x": 1\n}\n' >"$f"
+    [[ -z "$(json_raw requiredBelowVersionCode "$f")" ]] || r="no key is empty"
+    echo "$r"
+  )
+  rm -f "$f"
+  STATUS=0 OUTPUT="$ok" CALLS=/dev/null
+  check "json_raw: the value as written, up to the comma, the brace or the line end" "$ok"
+}
+
+test_check_required_written_reads_the_value_as_written() {
+  local f ok
+  f=$(mktemp)
+  ok=$(
+    source "$SCRIPT"
+    set +e
+    r=ok
+    printf '{\n  "requiredBelowVersionCode": 115.5,\n  "x": 1\n}\n' >"$f"
+    (check_required_written "$f" 115) >/dev/null 2>&1 && r="115.5 passed as 115"
+    printf '{\n  "requiredBelowVersionCode": "115",\n  "x": 1\n}\n' >"$f"
+    (check_required_written "$f" "") >/dev/null 2>&1 && r="a string passed as no key"
+    echo "$r"
+  )
+  rm -f "$f"
+  STATUS=0 OUTPUT="$ok" CALLS=/dev/null
+  check "check_required_written: 115.5 is not 115, and a string is not \"no key\"" "$ok"
 }
 
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do

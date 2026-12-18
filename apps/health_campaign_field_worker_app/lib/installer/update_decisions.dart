@@ -57,6 +57,15 @@ RecheckDecision recheckDecision(UpdateState result, {UpdateManifest? shown}) =>
       _ => RecheckDecision.unreachable,
     };
 
+/// A required update: the manifest's number is above this phone's build.
+/// Unknown on either side means not required.
+bool isRequired(UpdateManifest manifest, int? installedVersionCode) {
+  final below = manifest.requiredBelowVersionCode;
+  return below != null &&
+      installedVersionCode != null &&
+      installedVersionCode < below;
+}
+
 /// The update info saved for an offline start: the release repo it came
 /// from and the manifest.
 String encodeSavedUpdate({
@@ -173,6 +182,76 @@ bool installWithoutAsking({required int? pendingNow, required int? consented}) {
   return consented != null && pendingNow <= consented;
 }
 
+/// What a required update is doing while it blocks the app. The first three
+/// after [checking] follow the download; from [copying] on, Android has the
+/// file and the app offers no Cancel.
+enum RequiredPhase {
+  checking,
+  preparing,
+  downloading,
+  waiting,
+  verifying,
+  copying,
+  confirm,
+  installing,
+}
+
+/// The phase of a required update, or null when nothing moves (the block
+/// ends). The first case that matches wins.
+/// [busy]: a tap is being handled. [resumePending]: a restart of the
+/// download waits for its delay or for a connection. [runRequested]: a
+/// one-tap update is asked for, for the blocked release. [installCalled]:
+/// install() was called and has not returned. [confirmed]: the worker
+/// confirmed on Android's screen.
+RequiredPhase? requiredPhaseOf(
+  UpdateState state, {
+  required bool busy,
+  required bool resumePending,
+  required bool runRequested,
+  required bool installCalled,
+  required bool confirmed,
+}) =>
+    switch (state) {
+      UpdateInitializing() => RequiredPhase.preparing,
+      UpdateDownloading() => RequiredPhase.downloading,
+      UpdateVerifying() => RequiredPhase.verifying,
+      UpdateInstalling(waitingForUser: true) => RequiredPhase.confirm,
+      UpdateInstalling() =>
+        confirmed ? RequiredPhase.installing : RequiredPhase.copying,
+      UpdateInstalled() => RequiredPhase.installing,
+      // Between the install() call and its first state the package reads
+      // the permission and the file: no Cancel then, whatever the state was.
+      _ when installCalled => RequiredPhase.copying,
+      UpdateVerified() =>
+        runRequested || busy ? RequiredPhase.verifying : null,
+      UpdateFailed() when resumePending => RequiredPhase.waiting,
+      UpdateAvailable() || UpdatePaused() || UpdateFailed() => busy
+          ? RequiredPhase.checking
+          // Asked for, and the download has not reported yet.
+          : runRequested
+              ? RequiredPhase.preparing
+              : null,
+      UpdateIdle() || UpdateChecking() || UpdateUpToDate() => null,
+    };
+
+/// Whether the card may start the install step now. A normal update waits
+/// for Home to be on screen. A required one is under the layer, so a popup
+/// that opened unseen ("No internet", "Sync failed") must not stop it.
+bool mayContinueNow({
+  required bool blocked,
+  required bool resumed,
+  required bool homeOnScreen,
+}) =>
+    blocked ? resumed : homeOnScreen;
+
+/// The "Sync first" popup of a required update. [pending] null: the count
+/// is unknown.
+String requiredRecordsMessage(int? pending) =>
+    '${pending == null ? "Couldn't check for records waiting to sync." : '$pending ${pending == 1 ? 'record is' : 'records are'} waiting to sync.'} '
+    'This update is required. It installs only when every record is synced. '
+    'Sync your records, then start the update again. If a record cannot be '
+    'synced, tell your supervisor.';
+
 /// What a check or a tap ended in.
 enum UpdateOutcome {
   /// The action ran, or the release on the card is confirmed.
@@ -200,6 +279,11 @@ enum UpdateOutcome {
 
   /// "Install unknown apps" is off for this app: nothing was downloaded.
   permissionNeeded,
+
+  /// The release was tapped as a normal update and is required by now (the
+  /// copy saved on the phone had no number, the server's copy has one):
+  /// nothing was installed. The next tap starts the required update.
+  becameRequired,
 }
 
 UpdateOutcome outcomeOf(RecheckDecision decision) => switch (decision) {
@@ -240,6 +324,8 @@ String? actionMessage(UpdateOutcome outcome, {String? version}) =>
       UpdateOutcome.refused =>
         'The update offered now is not for this app. Tell the team that '
             'publishes updates.',
+      UpdateOutcome.becameRequired =>
+        'Version $version is now required. Tap Install now to continue.',
     };
 
 /// The toast after "Check for updates" in the side menu. [cardShown]: the
@@ -271,7 +357,9 @@ String menuMessage(
       UpdateOutcome.done ||
       UpdateOutcome.newer ||
       UpdateOutcome.replaced ||
-      UpdateOutcome.older =>
+      UpdateOutcome.older ||
+      // Only a tap on the card ends this way; listed for the compiler.
+      UpdateOutcome.becameRequired =>
         'Version $version is available. Open Home to update.',
     };
 

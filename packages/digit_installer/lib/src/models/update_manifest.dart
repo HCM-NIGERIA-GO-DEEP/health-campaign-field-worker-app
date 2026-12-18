@@ -11,6 +11,7 @@ class UpdateManifest {
     this.size,
     this.releaseNotes,
     this.mandatory = false,
+    this.requiredBelowVersionCode,
     this.baseUrl,
     this.tenantId,
   });
@@ -39,6 +40,10 @@ class UpdateManifest {
 
   final bool mandatory;
 
+  /// The update is required on every build whose version code is below
+  /// this number. Null: not required for anyone.
+  final int? requiredBelowVersionCode;
+
   /// The server (`BASE_URL`) and tenant (`TENANT_ID`) the APK is built for.
   /// Checked against [DigitInstallerConfig.expectedBaseUrl] and
   /// [DigitInstallerConfig.expectedTenantId] when the host sets them.
@@ -54,9 +59,14 @@ class UpdateManifest {
     size: json['size'] as int?,
     releaseNotes: json['releaseNotes'] as String?,
     mandatory: json['mandatory'] as bool? ?? false,
+    requiredBelowVersionCode: _positiveInt(json['requiredBelowVersionCode']),
     baseUrl: json['baseUrl'] as String?,
     tenantId: json['tenantId'] as String?,
   );
+
+  /// A wrong type is "not set": a hard cast would make the whole manifest
+  /// unreadable and stop every update.
+  static int? _positiveInt(Object? raw) => raw is int && raw > 0 ? raw : null;
 
   Map<String, dynamic> toJson() => {
     'version': version,
@@ -67,6 +77,8 @@ class UpdateManifest {
     if (size != null) 'size': size,
     if (releaseNotes != null) 'releaseNotes': releaseNotes,
     'mandatory': mandatory,
+    if (requiredBelowVersionCode != null)
+      'requiredBelowVersionCode': requiredBelowVersionCode,
     if (baseUrl != null) 'baseUrl': baseUrl,
     if (tenantId != null) 'tenantId': tenantId,
   };

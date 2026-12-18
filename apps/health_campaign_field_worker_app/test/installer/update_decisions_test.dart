@@ -1,5 +1,7 @@
+// ignore_for_file: depend_on_referenced_packages
 import 'dart:io';
 
+import 'package:digit_downloader/digit_downloader.dart' show DownloadProgress;
 import 'package:digit_installer/digit_installer.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:health_campaign_field_worker_app/installer/update_decisions.dart';
@@ -182,6 +184,13 @@ void main() {
       expect(actionMessage(UpdateOutcome.newer, version: '2.2.117'), contains('2.2.117'));
     });
 
+    test('a release that turned required says so, names its version and the button to tap', () {
+      expect(
+        actionMessage(UpdateOutcome.becameRequired, version: '2.2.116'),
+        'Version 2.2.116 is now required. Tap Install now to continue.',
+      );
+    });
+
     test('nothing to say when the action ran or the card asks', () {
       for (final o in [UpdateOutcome.done, UpdateOutcome.skipped, UpdateOutcome.recordsWaiting]) {
         expect(actionMessage(o), isNull, reason: '$o');
@@ -254,6 +263,249 @@ void main() {
       expect(installWithoutAsking(pendingNow: 1, consented: 0), isFalse);
       expect(installWithoutAsking(pendingNow: 1, consented: null), isFalse);
       expect(installWithoutAsking(pendingNow: null, consented: 5), isFalse);
+    });
+  });
+
+  group('isRequired', () {
+    UpdateManifest required(int? below) => UpdateManifest(
+          version: '2.2.130',
+          versionCode: 130,
+          downloadUrl: Uri.parse('https://example.com/130.apk'),
+          sha256: 'sha-130',
+          requiredBelowVersionCode: below,
+        );
+
+    test('no key: not required', () {
+      expect(isRequired(required(null), 113), isFalse);
+    });
+
+    test('this build is below the number: required', () {
+      expect(isRequired(required(125), 124), isTrue);
+    });
+
+    test('this build is at or above the number: not required', () {
+      expect(isRequired(required(125), 125), isFalse);
+      expect(isRequired(required(125), 126), isFalse);
+    });
+
+    test('an unreadable build number: not required', () {
+      expect(isRequired(required(125), null), isFalse);
+    });
+
+    test('the old "mandatory" flag alone does not make a release required', () {
+      final flagOnly = UpdateManifest(
+        version: '2.2.130',
+        versionCode: 130,
+        downloadUrl: Uri.parse('https://example.com/130.apk'),
+        sha256: 'sha-130',
+        mandatory: true,
+      );
+      expect(isRequired(flagOnly, 113), isFalse);
+    });
+
+    test('the number decides, not the flag written next to it', () {
+      // What the publish script writes for a carried requirement: the flag
+      // is true on every release that has a number.
+      final carried = UpdateManifest(
+        version: '2.2.130',
+        versionCode: 130,
+        downloadUrl: Uri.parse('https://example.com/130.apk'),
+        sha256: 'sha-130',
+        mandatory: true,
+        requiredBelowVersionCode: 120,
+      );
+      expect(isRequired(carried, 119), isTrue);
+      expect(isRequired(carried, 120), isFalse, reason: 'at the number, below the release');
+      expect(isRequired(carried, 125), isFalse);
+    });
+
+    test('a saved update written without the key reads as not required', () {
+      final saved = usableSavedUpdate(
+        encodeSavedUpdate(repo: 'o/r', manifest: _release(116)),
+        repo: 'o/r',
+        currentVersionCode: 113,
+      );
+      expect(isRequired(saved!, 113), isFalse);
+    });
+
+    test('a saved required update is still required after a restart', () {
+      final saved = usableSavedUpdate(
+        encodeSavedUpdate(repo: 'o/r', manifest: required(125)),
+        repo: 'o/r',
+        currentVersionCode: 113,
+      );
+      expect(isRequired(saved!, 113), isTrue);
+    });
+  });
+
+  group('requiredPhaseOf', () {
+    final release = _release(116);
+    const progress = DownloadProgress(
+      bytesReceived: 10,
+      totalBytes: 100,
+      bytesPerSecond: 1,
+      chunksTotal: 1,
+      chunksCompleted: 0,
+    );
+    const failed = UpdateFailed(NetworkFailure('reset'));
+    final verified = UpdateVerified('/tmp/a.apk', release);
+
+    RequiredPhase? phase(
+      UpdateState state, {
+      bool busy = false,
+      bool resumePending = false,
+      bool runRequested = false,
+      bool installCalled = false,
+      bool confirmed = false,
+    }) =>
+        requiredPhaseOf(
+          state,
+          busy: busy,
+          resumePending: resumePending,
+          runRequested: runRequested,
+          installCalled: installCalled,
+          confirmed: confirmed,
+        );
+
+    test('row 1: the download is being set up', () {
+      expect(phase(const UpdateInitializing()), RequiredPhase.preparing);
+    });
+
+    test('row 2: bytes are coming', () {
+      expect(phase(const UpdateDownloading(progress)), RequiredPhase.downloading);
+    });
+
+    test('row 3: the file is being checked', () {
+      expect(phase(const UpdateVerifying('/tmp/a.apk')), RequiredPhase.verifying);
+    });
+
+    test('row 4: Android waits for the worker, even after an earlier confirm flag', () {
+      expect(phase(const UpdateInstalling(0.5, waitingForUser: true)), RequiredPhase.confirm);
+      expect(phase(const UpdateInstalling(0.5, waitingForUser: true), confirmed: true),
+          RequiredPhase.confirm);
+    });
+
+    test('row 5: installing once the worker confirmed', () {
+      expect(phase(const UpdateInstalling(0.9), confirmed: true), RequiredPhase.installing);
+    });
+
+    test('row 6: the file is copied to Android before any confirmation', () {
+      expect(phase(const UpdateInstalling(0.2)), RequiredPhase.copying);
+    });
+
+    test('row 7: an installed report keeps the block', () {
+      expect(phase(const UpdateInstalled('2.2.116')), RequiredPhase.installing);
+    });
+
+    test('row 8: install() was called and reported nothing yet, whatever the state was', () {
+      expect(phase(verified, installCalled: true), RequiredPhase.copying);
+      expect(phase(failed, installCalled: true), RequiredPhase.copying);
+      // Above rows 9 to 12: no Cancel may show during the copy.
+      expect(phase(verified, installCalled: true, busy: true, runRequested: true),
+          RequiredPhase.copying);
+      expect(phase(failed, installCalled: true, resumePending: true), RequiredPhase.copying);
+      expect(phase(failed, installCalled: true, busy: true), RequiredPhase.copying);
+      expect(phase(UpdateAvailable(release), installCalled: true, runRequested: true),
+          RequiredPhase.copying);
+    });
+
+    test('rows 1 to 7 stand above row 8: install() stays open through the whole install', () {
+      // The controller keeps installCalled set until install() returns, so
+      // row 8 first would hide "Open install screen" behind "Preparing".
+      expect(phase(const UpdateInitializing(), installCalled: true), RequiredPhase.preparing);
+      expect(phase(const UpdateDownloading(progress), installCalled: true),
+          RequiredPhase.downloading);
+      expect(phase(const UpdateVerifying('/tmp/a.apk'), installCalled: true),
+          RequiredPhase.verifying);
+      expect(phase(const UpdateInstalling(0.5, waitingForUser: true), installCalled: true),
+          RequiredPhase.confirm);
+      expect(phase(const UpdateInstalling(0.9), installCalled: true, confirmed: true),
+          RequiredPhase.installing);
+      expect(phase(const UpdateInstalled('2.2.116'), installCalled: true),
+          RequiredPhase.installing);
+    });
+
+    test('row 9: a verified file that the run or a tap still acts on', () {
+      expect(phase(verified, runRequested: true), RequiredPhase.verifying);
+      expect(phase(verified, busy: true), RequiredPhase.verifying);
+    });
+
+    test('row 10: a stopped download that restarts by itself', () {
+      expect(phase(failed, resumePending: true), RequiredPhase.waiting);
+      // Above row 11: while a tap runs, the layer still says it waits.
+      expect(phase(failed, resumePending: true, busy: true), RequiredPhase.waiting);
+    });
+
+    test('row 11: the tap asks the server', () {
+      expect(phase(UpdateAvailable(release), busy: true), RequiredPhase.checking);
+      expect(phase(const UpdatePaused(progress), busy: true), RequiredPhase.checking);
+      expect(phase(failed, busy: true), RequiredPhase.checking);
+      // Above row 12.
+      expect(phase(UpdateAvailable(release), busy: true, runRequested: true),
+          RequiredPhase.checking);
+    });
+
+    test('row 12: the download was asked for and has not reported yet', () {
+      expect(phase(UpdateAvailable(release), runRequested: true), RequiredPhase.preparing);
+      expect(phase(const UpdatePaused(progress), runRequested: true), RequiredPhase.preparing);
+      expect(phase(failed, runRequested: true), RequiredPhase.preparing);
+    });
+
+    test('row 13: nothing moves', () {
+      expect(phase(UpdateAvailable(release)), isNull);
+      expect(phase(const UpdatePaused(progress)), isNull);
+      expect(phase(failed), isNull);
+      expect(phase(verified), isNull);
+      // A flag alone never blocks: the card is gone in these states.
+      for (final state in <UpdateState>[
+        const UpdateIdle(),
+        const UpdateChecking(),
+        const UpdateUpToDate('2.2.113'),
+      ]) {
+        expect(phase(state, busy: true, runRequested: true, resumePending: true), isNull,
+            reason: '$state');
+      }
+      // A restart that waits belongs to a failed download only.
+      expect(phase(verified, resumePending: true), isNull);
+    });
+  });
+
+  group('mayContinueNow', () {
+    test('a normal update waits for Home to be on screen', () {
+      expect(mayContinueNow(blocked: false, resumed: true, homeOnScreen: true), isTrue);
+      expect(mayContinueNow(blocked: false, resumed: true, homeOnScreen: false), isFalse);
+    });
+
+    test('a required one is under the layer: only the app must be in front', () {
+      expect(mayContinueNow(blocked: true, resumed: true, homeOnScreen: false), isTrue);
+      expect(mayContinueNow(blocked: true, resumed: false, homeOnScreen: true), isFalse);
+    });
+
+    test('a required one with Home on screen, the usual case, goes on', () {
+      expect(mayContinueNow(blocked: true, resumed: true, homeOnScreen: true), isTrue);
+    });
+
+    test('a normal one behind another app waits, whatever Home says', () {
+      expect(mayContinueNow(blocked: false, resumed: false, homeOnScreen: false), isFalse);
+    });
+  });
+
+  group('requiredRecordsMessage', () {
+    const rest = 'This update is required. It installs only when every record is '
+        'synced. Sync your records, then start the update again. If a record '
+        'cannot be synced, tell your supervisor.';
+
+    test('one record', () {
+      expect(requiredRecordsMessage(1), '1 record is waiting to sync. $rest');
+    });
+
+    test('several records', () {
+      expect(requiredRecordsMessage(3), '3 records are waiting to sync. $rest');
+    });
+
+    test('an unknown count', () {
+      expect(requiredRecordsMessage(null),
+          "Couldn't check for records waiting to sync. $rest");
     });
   });
 }

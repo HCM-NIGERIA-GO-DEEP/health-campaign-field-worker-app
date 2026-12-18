@@ -19,6 +19,10 @@
 #   FIRST_RELEASE=yes  the repo has no release yet, or its live manifest
 #                      predates the identity fields
 #   SKIP_BUILD=yes     publish the APK already built (tests, re-runs)
+#   REQUIRED=yes|no|clear  answers "is this release required for every
+#                      older build" without the prompt. yes: required below
+#                      this APK's version code. no (default): an earlier
+#                      requirement is kept. clear: removes it.
 set -euo pipefail
 
 APK_PATH="build/app/outputs/flutter-apk/app-release.apk"
@@ -56,6 +60,15 @@ json_string() {
 
 json_number() {
   grep -m1 -oE "\"$1\"[[:space:]]*:[[:space:]]*[0-9]+" "$2" | grep -oE '[0-9]+$' || true
+}
+
+# The value of KEY as it is written: the text after the colon, up to the
+# comma, the closing brace or the end of the line. For a number a hand edit
+# can have changed: json_number reads 110.5 as 110, and the phone reads it
+# as "not set" (as it does "110", 1e2, and a number too large for 64 bits).
+# The caller checks the text.
+json_raw() {
+  grep -m1 -oE "\"$1\"[[:space:]]*:[^,}]*" "$2" | sed -E 's/^[^:]*:[[:space:]]*//; s/[[:space:]]+$//' || true
 }
 
 # Same comparison the phone makes: trimmed, no trailing '/', any case.
@@ -152,6 +165,11 @@ check_against_live() {
     *) die "Could not read the live manifest (HTTP $code). Nothing was published." ;;
   esac
 
+  # As written, not as a number: ask_required checks it before it is carried.
+  LIVE_REQUIRED_BELOW=$(json_raw requiredBelowVersionCode "$live")
+  LIVE_VERSION=$(json_string version "$live")
+  LIVE_VERSION_CODE=$(json_number versionCode "$live")
+
   local live_code
   live_code=$(json_number versionCode "$live")
   [[ -n "$live_code" ]] || die "The live manifest has no versionCode."
@@ -173,6 +191,64 @@ check_against_live() {
   [[ "$(normalized "$live_tenant")" == "$(normalized "$APK_TENANT_ID")" ]] || die "TENANT_ID '$APK_TENANT_ID' is not the live '$live_tenant'."
 }
 
+# GitHub can serve the old /latest manifest for a while after a publish. A
+# release published in that time would read the older manifest and drop a
+# requirement, so stop unless the live manifest is GitHub's latest release.
+check_live_is_newest() {
+  [[ -n "$LIVE_VERSION" ]] || return 0
+  local code
+  code=$(github GET "$API/repos/$APK_REPO/releases/latest")
+  [[ "$code" == 200 ]] || die "Could not read GitHub's latest release (HTTP $code). Nothing was published."
+  NEWEST_TAG=$(json_string tag_name "$WORK_DIR/response")
+  [[ "$NEWEST_TAG" == "v$LIVE_VERSION" ]] ||
+    die "The download address serves v$LIVE_VERSION but GitHub's latest release is ${NEWEST_TAG:-unknown}. Wait a minute and run again."
+}
+
+# Prints yes, no or clear for an answer to "is this release required".
+required_choice() {
+  case "$1" in
+    y | Y | yes) echo yes ;;
+    "" | n | N | no) echo no ;;
+    clear) echo clear ;;
+    *) die "REQUIRED must be yes, no or clear, not '$1'. Nothing was published." ;;
+  esac
+}
+
+# Sets REQUIRED_BELOW: builds below it must take this update. The publisher
+# never types a number, and an empty answer keeps an earlier requirement.
+ask_required() {
+  local answer="" choice
+  if [[ -n "${REQUIRED:-}" ]]; then
+    answer="$REQUIRED"
+  elif [[ -t 0 ]]; then
+    read -r -p "Is this release required for every older build? [y/N] " answer || answer=""
+  fi
+  # Not "local choice=$(...)": that would hide the stop.
+  choice=$(required_choice "$answer")
+  case "$choice" in
+    yes) REQUIRED_BELOW="$APK_VERSION_CODE" ;;
+    no)
+      # Only a number this script could have written is carried forward.
+      # At most 10 digits: a longer one is above every build number, and
+      # bash's 64-bit arithmetic would wrap it and let it pass (2^63 did).
+      if [[ -n "$LIVE_REQUIRED_BELOW" ]]; then
+        [[ "$LIVE_REQUIRED_BELOW" =~ ^[1-9][0-9]{0,9}$ ]] && ((LIVE_REQUIRED_BELOW <= APK_VERSION_CODE)) ||
+          die "The live release requires builds below '$LIVE_REQUIRED_BELOW', which is not a build number up to this release's ($APK_VERSION_CODE). Run again with REQUIRED=yes or REQUIRED=clear. Nothing was published."
+      fi
+      REQUIRED_BELOW="$LIVE_REQUIRED_BELOW"
+      ;;
+    clear) REQUIRED_BELOW="" ;;
+  esac
+}
+
+# Stops unless FILE's requiredBelowVersionCode is EXPECTED (empty: no key).
+check_required_written() {
+  local written
+  written=$(json_raw requiredBelowVersionCode "$1")
+  [[ "$written" == "$2" ]] ||
+    die "The manifest says required below '${written:-nothing}', not '${2:-nothing}'. Nothing was published."
+}
+
 # Stops if tag v<version> exists, or any release (drafts too) uses it.
 check_tag_free() {
   local code
@@ -190,6 +266,12 @@ check_tag_free() {
 }
 
 write_manifest() {
+  # Builds in the field read only "mandatory" (a tag on their card).
+  local mandatory=false required_line=""
+  if [[ -n "$REQUIRED_BELOW" ]]; then
+    mandatory=true
+    required_line=$'\n'"  \"requiredBelowVersionCode\": $REQUIRED_BELOW,"
+  fi
   cat >"$MANIFEST_PATH" <<EOF
 {
   "version": "$APK_VERSION",
@@ -198,7 +280,7 @@ write_manifest() {
   "sha256": "$APK_SHA256",
   "size": $APK_SIZE,
   "releaseNotes": "- In-app updates: download and install new versions from the home screen\n- The update card now appears only when a new version is available\n- Added Check for updates to the side menu\n- Update checks run automatically during background sync\n- Long release notes can be expanded with Show more",
-  "mandatory": false,
+  "mandatory": $mandatory,$required_line
   "baseUrl": "$APK_BASE_URL",
   "tenantId": "$APK_TENANT_ID",
   "packageName": "$APK_PACKAGE",
@@ -208,6 +290,13 @@ EOF
 }
 
 confirm() {
+  local live_now=none required=no
+  [[ -n "$LIVE_VERSION" ]] && live_now="v$LIVE_VERSION (versionCode $LIVE_VERSION_CODE)"
+  if [[ -n "$REQUIRED_BELOW" ]]; then
+    required="for builds below $REQUIRED_BELOW"
+  elif [[ -n "$LIVE_REQUIRED_BELOW" ]]; then
+    required="no (requirement below $LIVE_REQUIRED_BELOW removed)"
+  fi
   cat <<EOF
 
   Repo        $APK_REPO
@@ -217,6 +306,9 @@ confirm() {
   Package     $APK_PACKAGE
   Signing key $APK_CERT
   APK         $ASSET_NAME  ($APK_SIZE bytes, sha256 $APK_SHA256)
+  Live now    $live_now
+  Newest release  ${NEWEST_TAG:-none}
+  Required    $required
 
 Phones reading $APK_REPO will be offered this build.
 EOF
@@ -230,6 +322,13 @@ EOF
 }
 
 RELEASE_ID=""
+# The live manifest's values, GitHub's latest release, and the number this
+# release is required below (empty: not required).
+LIVE_REQUIRED_BELOW=""
+LIVE_VERSION=""
+LIVE_VERSION_CODE=""
+NEWEST_TAG=""
+REQUIRED_BELOW=""
 PUBLISHED=no
 PUBLISH_SENT=no
 
@@ -315,6 +414,9 @@ main() {
   GITHUB_TOKEN=$(env_value GITHUB_TOKEN "$script_dir/secrets.env")
   [[ -n "$GITHUB_TOKEN" ]] || die "GITHUB_TOKEN is not set in tools/secrets.env."
 
+  # A mistyped REQUIRED stops here, not after the build.
+  required_choice "${REQUIRED:-}" >/dev/null
+
   WORK_DIR=$(mktemp -d)
   MANIFEST_PATH="$WORK_DIR/manifest.json"
   trap 'cleanup; rm -rf "$WORK_DIR"' EXIT
@@ -342,8 +444,11 @@ main() {
   APK_SIZE=$(wc -c <"$APK_PATH" | tr -d ' ')
 
   check_against_live
+  check_live_is_newest
   check_tag_free
+  ask_required
   write_manifest
+  check_required_written "$MANIFEST_PATH" "$REQUIRED_BELOW"
   confirm
   publish
   echo "==> Done: https://github.com/$APK_REPO/releases/tag/$TAG"

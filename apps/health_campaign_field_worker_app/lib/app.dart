@@ -37,6 +37,8 @@ import 'executors/stock_balance_executor.dart';
 import 'executors/update_identifier_status_executor.dart';
 import 'executors/navigate_to_downsync_executor.dart';
 import 'executors/load_unique_id_pool_executor.dart';
+import 'installer/app_update_controller.dart';
+import 'installer/required_update_layer.dart';
 import 'models/downsync/downsync.dart';
 import 'router/app_navigator_observer.dart';
 import 'router/app_router.dart';
@@ -67,6 +69,11 @@ class MainApplication extends StatefulWidget {
 
 class MainApplicationState extends State<MainApplication>
     with WidgetsBindingObserver {
+  /// Uses up Back while a required update covers the app.
+  final _backDispatcher = RequiredUpdateBackDispatcher(
+    isBlocked: () => AppUpdateController.instance.blocked,
+  );
+
   @override
   void initState() {
     LocalizationParams().setModule('boundary', true);
@@ -186,6 +193,13 @@ class MainApplicationState extends State<MainApplication>
               builder: (context, appConfigState) {
                 return BlocListener<AuthBloc, AuthState>(
                   listener: (context, authState) {
+                    // A required update started by another user must not
+                    // go on to install.
+                    AppUpdateController.instance.endRequiredRunUnlessUser(
+                      authState is AuthAuthenticatedState
+                          ? authState.userModel.uuid
+                          : null,
+                    );
                     if (authState is AuthAuthenticatedState) {
                       context.read<PushNotificationBloc>().add(
                             PushNotificationEvent.login(
@@ -408,24 +422,33 @@ class MainApplicationState extends State<MainApplication>
                                 debugShowCheckedModeBanner: false,
                                 builder: (context, child) {
                                   final env = envConfig.variables.envType;
+                                  // Above the navigator: a required update
+                                  // covers every screen and popup.
                                   if (env == EnvType.prod) {
-                                    return child ?? const SizedBox.shrink();
+                                    return RequiredUpdateLayer(
+                                      controller: AppUpdateController.instance,
+                                      child: child ?? const SizedBox.shrink(),
+                                    );
                                   }
 
-                                  return Banner(
-                                    message: envConfig.variables.envType.name,
-                                    location: BannerLocation.topEnd,
-                                    color: () {
-                                      switch (envConfig.variables.envType) {
-                                        case EnvType.uat || EnvType.demo:
-                                          return Colors.green;
-                                        case EnvType.qa:
-                                          return Colors.pink;
-                                        default:
-                                          return Colors.red;
-                                      }
-                                    }(),
-                                    child: child,
+                                  return RequiredUpdateLayer(
+                                    controller: AppUpdateController.instance,
+                                    child: Banner(
+                                      message:
+                                          envConfig.variables.envType.name,
+                                      location: BannerLocation.topEnd,
+                                      color: () {
+                                        switch (envConfig.variables.envType) {
+                                          case EnvType.uat || EnvType.demo:
+                                            return Colors.green;
+                                          case EnvType.qa:
+                                            return Colors.pink;
+                                          default:
+                                            return Colors.red;
+                                        }
+                                      }(),
+                                      child: child,
+                                    ),
                                   );
                                 },
                                 supportedLocales: languages != null
@@ -458,6 +481,7 @@ class MainApplicationState extends State<MainApplication>
                                 routeInformationParser:
                                     widget.appRouter.defaultRouteParser(),
                                 scaffoldMessengerKey: scaffoldMessengerKey,
+                                backButtonDispatcher: _backDispatcher,
                                 routerDelegate: AutoRouterDelegate.declarative(
                                   widget.appRouter,
                                   navigatorObservers: () =>

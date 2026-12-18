@@ -3,16 +3,30 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:bloc_test/bloc_test.dart';
 import 'package:digit_downloader/digit_downloader.dart' as downloads;
 import 'package:digit_installer/digit_installer.dart';
+import 'package:digit_ui_components/digit_components.dart' show DigitButton;
+import 'package:digit_ui_components/theme/digit_extended_theme.dart';
+import 'package:digit_ui_components/widgets/atoms/digit_tag.dart';
+import 'package:digit_ui_components/widgets/atoms/pop_up_card.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:health_campaign_field_worker_app/blocs/auth/auth.dart';
 import 'package:health_campaign_field_worker_app/installer/app_update_controller.dart';
 import 'package:health_campaign_field_worker_app/installer/installer_card.dart';
+import 'package:health_campaign_field_worker_app/installer/required_update_layer.dart';
 import 'package:health_campaign_field_worker_app/installer/update_decisions.dart';
+import 'package:health_campaign_field_worker_app/models/auth/auth_model.dart';
+import 'package:health_campaign_field_worker_app/models/role_actions/role_actions_model.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:mocktail/mocktail.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sync_service/blocs/sync/sync.dart';
 
 // Installed build 113; the server and tenant every manifest names.
 const _repo = 'owner/hcm-update-test';
@@ -26,6 +40,17 @@ UpdateManifest _release(int versionCode, [String sha = 'sha']) => UpdateManifest
       sha256: '$sha-$versionCode',
       baseUrl: _server,
       tenantId: _tenant,
+    );
+
+/// [_release], required for every build below [below].
+UpdateManifest _requiredRelease(int versionCode, {required int below}) => UpdateManifest(
+      version: '2.2.$versionCode',
+      versionCode: versionCode,
+      downloadUrl: Uri.parse('https://example.com/$versionCode.apk'),
+      sha256: 'sha-$versionCode',
+      baseUrl: _server,
+      tenantId: _tenant,
+      requiredBelowVersionCode: below,
     );
 
 /// What the release server answers next.
@@ -135,12 +160,77 @@ class _FakePlatform extends DigitInstallerPlatform {
   Future<void> abandonInstall(int sessionId) async => abandoned.add(sessionId);
 }
 
+/// The "install unknown apps" read answers only when [answer] completes.
+class _HeldPermissionPlatform extends _FakePlatform {
+  final answer = Completer<bool>();
+  bool asked = false;
+
+  @override
+  Future<bool> canRequestPackageInstalls() {
+    asked = true;
+    return answer.future;
+  }
+}
+
+/// The look for a file already on the phone answers only when [hold]
+/// completes (when set).
+class _HeldFileCheckDownloader extends _FakeDownloader {
+  _HeldFileCheckDownloader(super.apkPath);
+  Completer<bool>? hold;
+
+  @override
+  Future<bool> isComplete(downloads.DownloadRequest request) =>
+      hold?.future ?? super.isComplete(request);
+}
+
+/// An installer whose cancel has not landed: it still waits on Android's
+/// screen after the controller dropped the install.
+class _CancelNotLandedInstaller extends DigitInstaller {
+  _CancelNotLandedInstaller(super.config, {super.downloader, super.httpClient});
+
+  @override
+  Future<void> cancelInstall() async {}
+}
+
+class _MockAuthBloc extends MockBloc<AuthEvent, AuthState> implements AuthBloc {}
+
+class _MockSyncBloc extends MockBloc<SyncEvent, SyncState> implements SyncBloc {}
+
+/// Counts the popups opened on the root navigator.
+class _Popups extends NavigatorObserver {
+  int opened = 0;
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    if (route is PopupRoute) opened++;
+  }
+}
+
+/// A screen that holds a value of its own.
+class _Counter extends StatefulWidget {
+  const _Counter();
+
+  @override
+  State<_Counter> createState() => _CounterState();
+}
+
+class _CounterState extends State<_Counter> {
+  var _count = 0;
+
+  @override
+  Widget build(BuildContext context) =>
+      TextButton(onPressed: () => setState(() => _count++), child: Text('count $_count'));
+}
+
 void main() {
   late Directory tempDir;
   late String apkPath;
   late _FakePlatform platform;
   late _FakeDownloader downloader;
   late bool connected;
+
+  /// When set, the connection look-up answers only when it completes.
+  Completer<void>? connectionHold;
   late _Answer answer;
   late int requests;
   late StreamController<bool> connectivity;
@@ -159,12 +249,19 @@ void main() {
     DigitInstallerPlatform.instance = platform;
     downloader = _FakeDownloader(apkPath);
     connected = true;
+    connectionHold = null;
     answer = _Offers(_release(116));
     requests = 0;
     connectivity = StreamController<bool>.broadcast();
   });
 
-  Future<AppUpdateController> controller() async {
+  /// A controller whose start (reading the saved update) may still run.
+  AppUpdateController unstarted({
+    Duration? stopWaitingAfter,
+    String buildNumber = '113',
+    DigitInstaller Function(DigitInstallerConfig, {downloads.Downloader? downloader, http.Client? httpClient})
+        newInstaller = DigitInstaller.new,
+  }) {
     final client = MockClient((request) async {
       requests++;
       var next = answer;
@@ -175,8 +272,8 @@ void main() {
         _Drops() || _Waits() => throw const SocketException('Network is unreachable'),
       };
     });
-    final c = AppUpdateController.test(
-      installer: DigitInstaller(
+    return AppUpdateController.test(
+      installer: newInstaller(
         DigitInstallerConfig(
           manifestUrl: Uri.parse('https://example.com/manifest.json'),
           expectedBaseUrl: _server,
@@ -189,15 +286,20 @@ void main() {
         appName: 'HCM',
         packageName: 'com.digit.hcm',
         version: '2.2.113',
-        buildNumber: '113',
+        buildNumber: buildNumber,
       ),
-      isConnected: () async => connected,
+      isConnected: () => connectionHold?.future.then((_) => connected) ?? Future.value(connected),
       repo: _repo,
       expectedBaseUrl: _server,
       expectedTenantId: _tenant,
       connectivityChanges: () => connectivity.stream,
       resumeDelays: const [Duration.zero],
+      stopWaitingAfter: stopWaitingAfter,
     );
+  }
+
+  Future<AppUpdateController> controller({Duration? stopWaitingAfter}) async {
+    final c = unstarted(stopWaitingAfter: stopWaitingAfter);
     await c.start();
     return c;
   }
@@ -1295,6 +1397,1954 @@ void main() {
       await tap(c, UpdateAction.install);
       expect(c.state, isA<UpdateFailed>());
       expect(c.canRetryInstall, isFalse);
+    });
+  });
+
+  // A required update: the manifest names a version code, and every build
+  // below it must take the update. The installed build is 113.
+  group('required update', () {
+    const amit = 'user-a';
+    final release = _requiredRelease(116, below: 116);
+    const dropped = downloads.DownloadFailed(downloads.DownloadNetworkFailure('reset'));
+    const skipped = (outcome: UpdateOutcome.skipped, pending: null);
+
+    downloads.DownloadState progressAt(int bytes) => downloads.DownloadInProgress(
+          downloads.DownloadProgress(
+            bytesReceived: bytes,
+            totalBytes: 100,
+            bytesPerSecond: 1,
+            chunksTotal: 1,
+            chunksCompleted: 0,
+          ),
+        );
+
+    Future<ActionResult> act(
+      AppUpdateController c,
+      UpdateAction action, {
+      int? pending = 0,
+      String? user = amit,
+      bool Function()? mayInstallNow,
+      PendingRecordCount? count,
+    }) =>
+        c.runAction(action,
+            pendingRecords: count ?? () async => pending,
+            userId: user,
+            mayInstallNow: mayInstallNow);
+
+    /// Waits in real time until [holds].
+    Future<void> until(bool Function() holds) async {
+      for (var i = 0; i < 500 && !holds(); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(holds(), isTrue, reason: 'waited 5 s');
+    }
+
+    /// A count that answers only when the test says so.
+    ({PendingRecordCount count, Completer<int?> answer, bool Function() asked}) heldCount() {
+      final answer = Completer<int?>();
+      var asked = false;
+      return (
+        count: () {
+          asked = true;
+          return answer.future;
+        },
+        answer: answer,
+        asked: () => asked,
+      );
+    }
+
+    /// A card with the required release, found online.
+    Future<AppUpdateController> card({Duration? stopWaitingAfter}) async {
+      // A fresh phone: some tests build more than one card.
+      SharedPreferences.setMockInitialValues({});
+      answer = _Offers(release);
+      final c = await controller(stopWaitingAfter: stopWaitingAfter);
+      expect(await c.checkForUpdate(), UpdateOutcome.newer);
+      await settle();
+      return c;
+    }
+
+    /// A run whose download is open: the returned feed sends its states.
+    Future<(AppUpdateController, StreamController<downloads.DownloadState>)> downloading() async {
+      final c = await card();
+      final feed = StreamController<downloads.DownloadState>();
+      downloader.queued.add(feed.stream);
+      expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.done);
+      feed.add(progressAt(10));
+      await settle();
+      expect(c.requiredPhase, RequiredPhase.downloading);
+      return (c, feed);
+    }
+
+    /// A run whose file is verified: the card's install step is next.
+    Future<AppUpdateController> verifiedRun({Duration? stopWaitingAfter}) async {
+      final c = await card(stopWaitingAfter: stopWaitingAfter);
+      expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.done);
+      await settle();
+      expect(c.readyToContinue, isTrue);
+      expect(c.blocked, isTrue);
+      return c;
+    }
+
+    /// The install step of a run; the test sends Android's events.
+    Future<(AppUpdateController, Future<ActionResult>)> installing({Duration? stopWaitingAfter}) async {
+      final c = await verifiedRun(stopWaitingAfter: stopWaitingAfter);
+      platform.installEvents = StreamController<InstallProgressEvent>();
+      final step = act(c, UpdateAction.continueUpdate);
+      await until(() => platform.installs == 1);
+      return (c, step);
+    }
+
+    /// The install step, with Android waiting on its confirmation screen.
+    Future<(AppUpdateController, Future<ActionResult>)> onAndroidScreen({Duration? stopWaitingAfter}) async {
+      final (c, step) = await installing(stopWaitingAfter: stopWaitingAfter);
+      platform.installEvents!
+        ..add(const InstallProgress(0.5))
+        ..add(const InstallWaitingForUser(7));
+      await until(() => c.requiredPhase == RequiredPhase.confirm);
+      return (c, step);
+    }
+
+    /// The verified file on the card with no run: the worker cancelled.
+    Future<AppUpdateController> installNowCard() async {
+      final c = await verifiedRun();
+      c.cancelRequiredUpdate();
+      expect(c.blocked, isFalse);
+      expect(c.state, isA<UpdateVerified>());
+      return c;
+    }
+
+    /// A failed install with the file kept, and no run: "Try again" installs.
+    Future<AppUpdateController> failedInstallCard() async {
+      final (c, step) = await installing();
+      platform.installEvents!.add(const InstallFailed(userCancelled: false, nativeStatusCode: 1, message: 'boom'));
+      await platform.installEvents!.close();
+      expect((await step).outcome, UpdateOutcome.done);
+      expect(c.blocked, isFalse);
+      expect(c.canRetryInstall, isTrue);
+      return c;
+    }
+
+    group('the run', () {
+      test('a required update on the card with no tap blocks nothing (D2)', () async {
+        final c = await card();
+        expect(c.requiredNow, isTrue);
+        expect(c.blocked, isFalse);
+        expect(c.requiredPhase, isNull);
+      });
+
+      test('starts at the tap, before anything is awaited', () async {
+        final c = await card();
+        final waits = _Waits();
+        answer = waits;
+
+        final tapped = act(c, UpdateAction.update);
+        // Nothing awaited since the tap: the block is there in the same frame.
+        expect(c.blocked, isTrue);
+        expect(c.requiredPhase, RequiredPhase.checking);
+
+        waits.reply.complete(_Offers(release));
+        expect((await tapped).outcome, UpdateOutcome.done);
+        expect(c.blocked, isTrue);
+        await settle();
+        expect(c.requiredPhase, RequiredPhase.verifying);
+      });
+
+      test('a normal release never starts one, and works as today', () async {
+        final c = await confirmedCard(_release(116));
+        expect(c.requiredNow, isFalse);
+
+        final tapped = act(c, UpdateAction.update);
+        expect(c.blocked, isFalse);
+        expect((await tapped).outcome, UpdateOutcome.done);
+        await settle();
+        expect(c.blocked, isFalse);
+        expect(c.requiredPhase, isNull);
+        expect(c.readyToContinue, isTrue);
+        expect((await act(c, UpdateAction.continueUpdate)).outcome, UpdateOutcome.done);
+        expect(platform.installs, 1);
+        expect(c.blocked, isFalse);
+      });
+
+      test('a release required only below this build is a normal one', () async {
+        final c = await confirmedCard(_requiredRelease(116, below: 113));
+        expect(c.requiredNow, isFalse);
+        final tapped = act(c, UpdateAction.update);
+        expect(c.blocked, isFalse);
+        await tapped;
+        expect(c.blocked, isFalse);
+      });
+
+      test('a tap with no known user starts none: nothing is asked or downloaded', () async {
+        final c = await card();
+        final before = requests;
+        // Before the internet check: offline, the answer is still about records.
+        connected = false;
+
+        expect(await act(c, UpdateAction.update, user: null), (outcome: UpdateOutcome.recordsWaiting, pending: null));
+        expect(c.blocked, isFalse);
+        expect(c.busy, isFalse);
+        expect(requests, before);
+        expect(downloader.started, isEmpty);
+      });
+
+      test('a tap while another is handled is busy and starts none', () async {
+        final c = await card();
+        final waits = _Waits();
+        answer = waits;
+        final first = tap(c, UpdateAction.download);
+        await settle();
+        expect(c.busy, isTrue);
+
+        expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.busy);
+        expect(c.blocked, isFalse);
+
+        waits.reply.complete(_Offers(release));
+        await first;
+      });
+
+      test('one tap downloads, verifies and installs, with no second tap (D5)', () async {
+        final c = await verifiedRun();
+        expect(c.requiredPhase, RequiredPhase.verifying);
+        expect(platform.installs, 0);
+
+        expect(c.continueAllowedFor(amit), isTrue);
+        expect((await act(c, UpdateAction.continueUpdate)).outcome, UpdateOutcome.done);
+        expect(platform.installs, 1);
+        expect(c.blocked, isTrue, reason: 'Android closes the app: the block stays until then');
+        expect(c.requiredPhase, RequiredPhase.installing);
+      });
+
+      test('the install step waits again when the app is not in front, and the block stays', () async {
+        final c = await verifiedRun();
+        expect((await act(c, UpdateAction.continueUpdate, mayInstallNow: () => false)).outcome, UpdateOutcome.skipped);
+        expect(c.blocked, isTrue);
+        expect(c.readyToContinue, isTrue);
+        expect(platform.installs, 0);
+
+        expect((await act(c, UpdateAction.continueUpdate)).outcome, UpdateOutcome.done);
+        expect(platform.installs, 1);
+      });
+
+      test('"Install now" and "Try again" each start one', () async {
+        var c = await installNowCard();
+        var tapped = act(c, UpdateAction.install);
+        expect(c.blocked, isTrue);
+        await tapped;
+        expect(platform.installs, 1);
+
+        platform.installs = 0;
+        c = await failedInstallCard();
+        platform.installEvents = null;
+        tapped = act(c, UpdateAction.retry);
+        expect(c.blocked, isTrue);
+        await tapped;
+        expect(platform.installs, 2, reason: 'the failed one, then this one');
+      });
+    });
+
+    group('the run, at its edges', () {
+      test('a tap while the saved update is still read waits for it, then goes on', () async {
+        final held = _HeldFileCheckDownloader(apkPath)..hold = Completer<bool>();
+        downloader = held;
+        await saveUpdate(release);
+        answer = _Offers(release);
+        final c = unstarted();
+        await until(() => c.state is UpdateAvailable);
+
+        final tapped = act(c, UpdateAction.update);
+        expect(c.blocked, isTrue);
+        await settle();
+        expect(requests, 0, reason: 'the saved file is still looked for');
+        expect(c.requiredPhase, RequiredPhase.checking);
+
+        held.hold!.complete(false);
+        expect((await tapped).outcome, UpdateOutcome.done);
+        expect(requests, 1);
+      });
+
+      test('an unreadable build number: the release is a normal one', () async {
+        SharedPreferences.setMockInitialValues({});
+        answer = _Offers(release);
+        final c = unstarted(buildNumber: '');
+        await c.start();
+        expect(await c.checkForUpdate(), UpdateOutcome.newer);
+        await settle();
+        expect(c.requiredNow, isFalse);
+        expect(c.reminderDue(amit), isFalse);
+      });
+
+      test('after the worker confirmed, every further report from Android still reads "installing"', () async {
+        final (c, step) = await onAndroidScreen();
+        platform.installEvents!.add(const InstallProgress(0.6));
+        await until(() => c.requiredPhase == RequiredPhase.installing);
+        final first = (c.state as UpdateInstalling).fraction;
+
+        platform.installEvents!.add(const InstallProgress(0.7));
+        await until(() => c.state is UpdateInstalling && (c.state as UpdateInstalling).fraction != first);
+        expect(c.requiredPhase, RequiredPhase.installing);
+
+        platform.installEvents!.add(const InstallSucceeded());
+        await platform.installEvents!.close();
+        await step;
+      });
+    });
+
+    group('ends, and the worker is back on Home', () {
+      test('no internet at the tap', () async {
+        final c = await card();
+        connected = false;
+        expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.noInternet);
+        expect(c.blocked, isFalse);
+        expect(downloader.started, isEmpty);
+      });
+
+      test('the server is not reached', () async {
+        final c = await card();
+        answer = _Drops();
+        expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.unreachable);
+        expect(c.blocked, isFalse);
+        expect(downloader.started, isEmpty);
+      });
+
+      test('a newer release is offered: the card shows it', () async {
+        final c = await card();
+        final covered = <int?>[];
+        c.addListener(() {
+          if (c.blocked) covered.add(c.manifest?.versionCode);
+        });
+        answer = _Offers(_requiredRelease(117, below: 116));
+        expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.newer);
+        expect(covered, isNotEmpty);
+        expect(covered, everyElement(116), reason: 'the block never covers a release other than its own');
+        expect(c.blocked, isFalse);
+        expect(c.manifest!.versionCode, 117);
+        expect(downloader.started, isEmpty);
+      });
+
+      test('the release is no longer offered', () async {
+        final c = await card();
+        answer = _Offers(_release(113));
+        expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.upToDate);
+        expect(c.blocked, isFalse);
+        expect(c.isVisible, isFalse);
+      });
+
+      test('"Install unknown apps" is off: the card says so, nothing downloads', () async {
+        final c = await card();
+        platform.installPermitted = false;
+        expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.permissionNeeded);
+        expect(c.blocked, isFalse);
+        expect((c.state as UpdateFailed).reason, isA<InstallUnknownAppsNotPermitted>());
+        expect(downloader.started, isEmpty);
+      });
+
+      test('records wait at the tap: nothing downloads (D3)', () async {
+        final c = await card();
+        expect(await act(c, UpdateAction.update, pending: 1), (outcome: UpdateOutcome.recordsWaiting, pending: 1));
+        expect(c.blocked, isFalse);
+        expect(downloader.started, isEmpty);
+        expect(c.updateRequested, isFalse);
+      });
+
+      test('the count is unknown at the tap: nothing downloads (D3)', () async {
+        final c = await card();
+        expect(await act(c, UpdateAction.update, pending: null), (outcome: UpdateOutcome.recordsWaiting, pending: null));
+        expect(c.blocked, isFalse);
+        expect(downloader.started, isEmpty);
+      });
+
+      test('the count cannot be read at the tap: as unknown', () async {
+        final c = await card();
+        expect(await act(c, UpdateAction.update, count: () async => throw StateError('no user')),
+            (outcome: UpdateOutcome.recordsWaiting, pending: null));
+        expect(c.blocked, isFalse);
+        expect(downloader.started, isEmpty);
+      });
+
+      test('a download failure that does not restart by itself: the card shows it', () async {
+        final c = await card();
+        downloader.queued.add(Stream.fromIterable([
+          const downloads.DownloadFailed(
+            downloads.DownloadNetworkFailure('Unexpected status 404 for ranged request'),
+          ),
+        ]));
+        await act(c, UpdateAction.update);
+        await settle();
+        await settle();
+        expect(c.blocked, isFalse);
+        expect(c.state, isA<UpdateFailed>());
+        expect(c.isVisible, isTrue);
+        expect(downloader.started, hasLength(1));
+      });
+
+      test('a dropped download restarts by itself 3 times under the block; the fourth drop ends it', () async {
+        final c = await card();
+        for (var i = 0; i < 4; i++) {
+          downloader.queued.add(Stream.fromIterable([dropped]));
+        }
+        await act(c, UpdateAction.update);
+        for (var i = 0; i < 6; i++) {
+          await settle();
+        }
+        expect(downloader.started, hasLength(4), reason: 'the first try and 3 restarts');
+        expect(c.blocked, isFalse);
+        expect(c.state, isA<UpdateFailed>());
+      });
+
+      test('a restart that works keeps the block, and the install step follows', () async {
+        final c = await card();
+        downloader.queued.add(Stream.fromIterable([progressAt(10), dropped]));
+        await act(c, UpdateAction.update);
+        await settle();
+        await settle();
+        expect(downloader.started, hasLength(2));
+        expect(c.blocked, isTrue);
+        expect(c.readyToContinue, isTrue);
+      });
+
+      test('the install step is offline', () async {
+        final c = await verifiedRun();
+        connected = false;
+        expect((await act(c, UpdateAction.continueUpdate)).outcome, UpdateOutcome.noInternet);
+        expect(c.blocked, isFalse);
+        expect(c.state, isA<UpdateVerified>());
+        expect(platform.installs, 0);
+      });
+
+      test('the install step finds a newer release', () async {
+        final c = await verifiedRun();
+        answer = _Offers(_requiredRelease(117, below: 116));
+        expect((await act(c, UpdateAction.continueUpdate)).outcome, UpdateOutcome.newer);
+        expect(c.blocked, isFalse);
+        expect(platform.installs, 0);
+      });
+
+      test('a record saved during the download: the install step installs nothing (D3)', () async {
+        final c = await verifiedRun();
+        expect(await act(c, UpdateAction.continueUpdate, pending: 1), (outcome: UpdateOutcome.recordsWaiting, pending: 1));
+        expect(c.blocked, isFalse);
+        expect(platform.installs, 0);
+        expect(c.readyToContinue, isFalse);
+      });
+
+      test('the count is unknown at the install step (D3)', () async {
+        final c = await verifiedRun();
+        expect((await act(c, UpdateAction.continueUpdate, pending: null)).outcome, UpdateOutcome.recordsWaiting);
+        expect(c.blocked, isFalse);
+        expect(platform.installs, 0);
+      });
+
+      test('another user, or no one, is logged in at the install step', () async {
+        var c = await verifiedRun();
+        expect(c.continueAllowedFor('user-b'), isFalse);
+        expect(c.blocked, isFalse);
+        expect(c.readyToContinue, isFalse);
+
+        c = await verifiedRun();
+        expect(c.continueAllowedFor(null), isFalse);
+        expect(c.blocked, isFalse);
+      });
+
+      test('the logged-in user changes: the same user keeps the run, anyone else ends it', () async {
+        final (c, feed) = await downloading();
+        c.endRequiredRunUnlessUser(amit);
+        expect(c.blocked, isTrue);
+
+        c.endRequiredRunUnlessUser('user-b');
+        expect(c.blocked, isFalse);
+        expect(c.updateRequested, isFalse, reason: 'nothing installs without a new tap');
+        await feed.close();
+
+        final (again, feed2) = await downloading();
+        again.endRequiredRunUnlessUser(null);
+        expect(again.blocked, isFalse);
+        await feed2.close();
+      });
+
+      test('Android reports an install failure: the card shows it with Try again', () async {
+        final c = await failedInstallCard();
+        expect(c.state, isA<UpdateFailed>());
+        expect(c.isVisible, isTrue);
+        expect(c.busy, isFalse);
+      });
+
+      test('the worker cancels on the Android screen', () async {
+        final (c, step) = await onAndroidScreen();
+        platform.installEvents!.add(const InstallFailed(userCancelled: true));
+        await platform.installEvents!.close();
+        await step;
+        expect(c.blocked, isFalse);
+        expect((c.state as UpdateFailed).reason, isA<UserCancelled>());
+        expect(c.canRetryInstall, isTrue);
+        expect(platform.abandoned, isEmpty);
+      });
+
+      test('"Open install screen" brings the Android screen back while blocked', () async {
+        final (c, _) = await onAndroidScreen();
+        await c.openInstallConfirmation();
+        expect(platform.opened, [7]);
+        expect(c.requiredPhase, RequiredPhase.confirm);
+      });
+
+      test('"Open install screen" when Android dropped the install: the card shows the failure', () async {
+        final (c, step) = await onAndroidScreen();
+        platform.openAnswer = false;
+        await c.openInstallConfirmation();
+        await step;
+        expect(c.blocked, isFalse);
+        expect(c.state, isA<UpdateFailed>());
+        expect(c.isVisible, isTrue);
+      });
+
+      test('an install that ends with an error', () async {
+        final (c, step) = await installing();
+        expect(c.requiredPhase, RequiredPhase.copying);
+        platform.installEvents!.addError(StateError('channel'));
+        await expectLater(step, throwsStateError);
+        expect(c.blocked, isFalse);
+        expect(c.busy, isFalse);
+
+        // The "install was called" mark is gone: a new tap is not yet copying.
+        platform.installEvents = null;
+        final waits = _Waits();
+        answer = waits;
+        final again = act(c, UpdateAction.install);
+        expect(c.requiredPhase, RequiredPhase.verifying);
+        waits.reply.complete(_Offers(release));
+        await again;
+        expect(platform.installs, 2);
+      });
+
+      test('an install that ends with an error after Android reported progress', () async {
+        final (c, step) = await installing();
+        platform.installEvents!.add(const InstallProgress(0.3));
+        await until(() => c.state is UpdateInstalling);
+        expect(c.requiredPhase, RequiredPhase.copying);
+
+        platform.installEvents!.addError(StateError('channel'));
+        await expectLater(step, throwsStateError);
+        expect(c.blocked, isFalse, reason: 'not covered with no Cancel until "Stop waiting"');
+        expect(c.busy, isFalse);
+      });
+    });
+
+    group('Cancel', () {
+      test('while the connection is looked up: the tap ends with nothing to show', () async {
+        final c = await card();
+        final before = requests;
+        connected = false;
+        connectionHold = Completer<void>();
+        final tapped = act(c, UpdateAction.update);
+        await settle();
+        expect(c.requiredPhase, RequiredPhase.checking);
+
+        c.cancelRequiredUpdate();
+        expect(c.blocked, isFalse);
+        connectionHold!.complete();
+        expect(await tapped, skipped, reason: 'no "No internet" message after Cancel');
+        expect(requests, before);
+        expect(c.busy, isFalse);
+      });
+
+      test('right at the tap: the block ends at once, the server is not asked', () async {
+        final c = await card();
+        final before = requests;
+        // Offline too: the cancelled tap says nothing about the internet.
+        connected = false;
+
+        final tapped = act(c, UpdateAction.update);
+        c.cancelRequiredUpdate();
+        expect(c.blocked, isFalse, reason: 'in the same frame (D2)');
+
+        expect(await tapped, skipped);
+        expect(requests, before);
+        expect(c.busy, isFalse);
+      });
+
+      test('while the server is asked: the tap does nothing more (no permission, no count, no download)',
+          () async {
+        final c = await card();
+        final waits = _Waits();
+        answer = waits;
+        platform.installPermitted = false;
+        var counted = 0;
+
+        final tapped = act(c, UpdateAction.update, count: () async {
+          counted++;
+          return 2;
+        });
+        await settle();
+        expect(c.requiredPhase, RequiredPhase.checking);
+        c.cancelRequiredUpdate();
+        expect(c.blocked, isFalse);
+
+        // A second tap while the first still waits is refused, and changes nothing.
+        expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.busy);
+        expect(c.blocked, isFalse);
+
+        waits.reply.complete(_Offers(release));
+        expect(await tapped, skipped);
+        await settle();
+        expect(c.state, isA<UpdateAvailable>(), reason: 'no "Permission needed" view after Cancel');
+        expect(counted, 0);
+        expect(downloader.started, isEmpty);
+        expect(c.busy, isFalse);
+      });
+
+      test('while the server is asked, and it then offers a newer release: nothing is shown', () async {
+        final c = await card();
+        final waits = _Waits();
+        answer = waits;
+        final tapped = act(c, UpdateAction.update);
+        await settle();
+        c.cancelRequiredUpdate();
+
+        waits.reply.complete(_Offers(_requiredRelease(117, below: 116)));
+        expect(await tapped, skipped, reason: 'no "a newer version is available" popup after Cancel');
+        expect(c.manifest!.versionCode, 116);
+      });
+
+      test('while the install permission is read: no "Permission needed" view', () async {
+        final held = _HeldPermissionPlatform();
+        platform = held;
+        DigitInstallerPlatform.instance = held;
+        final c = await card();
+
+        final tapped = act(c, UpdateAction.update);
+        await until(() => held.asked);
+        c.cancelRequiredUpdate();
+        held.answer.complete(false);
+
+        expect(await tapped, skipped);
+        expect(c.state, isA<UpdateAvailable>());
+        expect(downloader.started, isEmpty);
+      });
+
+      test('while records are counted at the tap: no download and no popup', () async {
+        for (final pending in [0, 2]) {
+          downloader.started.clear();
+          final c = await card();
+          final held = heldCount();
+          final tapped = act(c, UpdateAction.update, count: held.count);
+          await until(held.asked);
+          c.cancelRequiredUpdate();
+          held.answer.complete(pending);
+
+          expect(await tapped, skipped, reason: 'count $pending');
+          await settle();
+          expect(downloader.started, isEmpty, reason: 'count $pending');
+          expect(c.updateRequested, isFalse);
+        }
+      });
+
+      test('while the download is prepared: it goes on, nothing installs', () async {
+        final c = await card();
+        final feed = StreamController<downloads.DownloadState>();
+        downloader.queued.add(feed.stream);
+        await act(c, UpdateAction.update);
+        expect(c.requiredPhase, RequiredPhase.preparing);
+
+        c.cancelRequiredUpdate();
+        expect(c.blocked, isFalse);
+        feed.add(downloads.DownloadCompleted(apkPath));
+        await feed.close();
+        await settle();
+        expect(c.state, isA<UpdateVerified>());
+        expect(c.readyToContinue, isFalse);
+        expect(platform.installs, 0);
+      });
+
+      test('during the download: it goes on and ends at "Install now", nothing installs', () async {
+        final (c, feed) = await downloading();
+
+        c.cancelRequiredUpdate();
+        expect(c.blocked, isFalse);
+        expect(c.updateRequested, isFalse);
+        expect(c.state, isA<UpdateDownloading>(), reason: 'the download is not stopped (ruling 1)');
+
+        feed.add(downloads.DownloadCompleted(apkPath));
+        await feed.close();
+        await settle();
+        expect(c.state, isA<UpdateVerified>());
+        expect(c.readyToContinue, isFalse);
+        expect(platform.installs, 0);
+        expect(downloader.started, hasLength(1));
+      });
+
+      test('while a stopped download waits to restart: it does not restart', () async {
+        final (c, feed) = await downloading();
+        connected = false;
+        feed.add(dropped);
+        await feed.close();
+        await settle();
+        expect(c.requiredPhase, RequiredPhase.waiting);
+
+        c.cancelRequiredUpdate();
+        expect(c.blocked, isFalse);
+        expect(c.resumingByItself, isFalse);
+
+        connected = true;
+        connectivity.add(true);
+        await settle();
+        await settle();
+        expect(downloader.started, hasLength(1));
+        expect(c.state, isA<UpdateFailed>());
+      });
+
+      test('with the file verified: "Install now" is left, and the install step does nothing', () async {
+        final c = await installNowCard();
+        expect(c.readyToContinue, isFalse);
+        expect((await act(c, UpdateAction.continueUpdate)).outcome, UpdateOutcome.skipped);
+        expect(platform.installs, 0);
+      });
+
+      test('while records are counted at the install step: nothing installs, no popup', () async {
+        for (final pending in [0, 1]) {
+          platform.installs = 0;
+          final c = await verifiedRun();
+          final held = heldCount();
+          final step = act(c, UpdateAction.continueUpdate, count: held.count);
+          await until(held.asked);
+          expect(c.requiredPhase, RequiredPhase.verifying);
+          c.cancelRequiredUpdate();
+          held.answer.complete(pending);
+
+          expect(await step, skipped, reason: 'count $pending');
+          expect(platform.installs, 0, reason: 'count $pending');
+          expect(c.readyToContinue, isFalse);
+        }
+      });
+
+      test('while records are counted after "Install now": nothing installs, no popup', () async {
+        for (final pending in [0, 2]) {
+          platform.installs = 0;
+          final c = await installNowCard();
+          final held = heldCount();
+          final tapped = act(c, UpdateAction.install, count: held.count);
+          await until(held.asked);
+          c.cancelRequiredUpdate();
+          held.answer.complete(pending);
+
+          expect(await tapped, skipped, reason: 'count $pending');
+          expect(platform.installs, 0, reason: 'count $pending');
+        }
+      });
+
+      test('does nothing while the file is copied, on the Android screen, or while it installs', () async {
+        final (c, step) = await installing();
+        expect(c.requiredPhase, RequiredPhase.copying);
+        c.cancelRequiredUpdate();
+        expect(c.blocked, isTrue);
+
+        platform.installEvents!.add(const InstallProgress(0.2));
+        await until(() => c.state is UpdateInstalling);
+        expect(c.requiredPhase, RequiredPhase.copying);
+        c.cancelRequiredUpdate();
+        expect(c.blocked, isTrue);
+
+        platform.installEvents!.add(const InstallWaitingForUser(7));
+        await until(() => c.requiredPhase == RequiredPhase.confirm);
+        c.cancelRequiredUpdate();
+        expect(c.blocked, isTrue);
+        expect(platform.abandoned, isEmpty, reason: 'ruling 5: the worker cancels on the Android screen');
+
+        platform.installEvents!.add(const InstallProgress(0.9));
+        await until(() => c.requiredPhase == RequiredPhase.installing);
+        c.cancelRequiredUpdate();
+        expect(c.blocked, isTrue);
+
+        platform.installEvents!.add(const InstallSucceeded());
+        await platform.installEvents!.close();
+        await step;
+        expect(c.blocked, isTrue);
+      });
+
+      test('with no run does nothing', () async {
+        final c = await card();
+        var notified = 0;
+        c.addListener(() => notified++);
+        c.cancelRequiredUpdate();
+        c.stopWaitingForInstall();
+        c.endRequiredRunUnlessUser('user-b');
+        expect(notified, 0);
+        expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.done);
+      });
+    });
+
+    group('rules on every button', () {
+      test('"Update anyway" and "Install anyway" do nothing, and ask the server nothing', () async {
+        final c = await card();
+        final before = requests;
+        var notified = 0;
+        c.addListener(() => notified++);
+        expect(await act(c, UpdateAction.updateAnyway, pending: 2), skipped);
+        expect(notified, 0, reason: 'nothing is changed: the card does not even show "checking"');
+        expect(requests, before);
+        expect(c.busy, isFalse);
+        expect(downloader.started, isEmpty);
+
+        final v = await installNowCard();
+        final asked = requests;
+        expect(await act(v, UpdateAction.installAnyway, pending: 2), skipped);
+        expect(await act(v, UpdateAction.updateAnyway, pending: 2), skipped);
+        expect(requests, asked);
+        expect(platform.installs, 0);
+
+        final f = await failedInstallCard();
+        expect(await act(f, UpdateAction.installAnyway, pending: 2), skipped);
+        expect(platform.installs, 1, reason: 'only the install that failed');
+      });
+
+      test('"Install now" needs a count of 0', () async {
+        final c = await installNowCard();
+        expect(await act(c, UpdateAction.install, pending: 2), (outcome: UpdateOutcome.recordsWaiting, pending: 2));
+        expect(await act(c, UpdateAction.install, pending: null), (outcome: UpdateOutcome.recordsWaiting, pending: null));
+        expect(c.blocked, isFalse);
+        expect(platform.installs, 0);
+
+        expect((await act(c, UpdateAction.install)).outcome, UpdateOutcome.done);
+        expect(platform.installs, 1);
+      });
+
+      test('"Update now" on a verified file installs only with a count of 0', () async {
+        final c = await installNowCard();
+        expect(await act(c, UpdateAction.update, pending: 2), (outcome: UpdateOutcome.recordsWaiting, pending: 2));
+        expect(platform.installs, 0);
+        expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.done);
+        expect(platform.installs, 1);
+      });
+
+      test('"Try again" after a failed install needs a count of 0', () async {
+        final c = await failedInstallCard();
+        platform.installEvents = null;
+        expect(await act(c, UpdateAction.retry, pending: 1), (outcome: UpdateOutcome.recordsWaiting, pending: 1));
+        expect(c.blocked, isFalse);
+        expect(platform.installs, 1);
+
+        expect((await act(c, UpdateAction.retry)).outcome, UpdateOutcome.done);
+        expect(platform.installs, 2);
+      });
+
+      test('"Try again" when the verified file is gone counts first, then runs the whole update', () async {
+        final c = await installNowCard();
+        await File(apkPath).delete();
+        await act(c, UpdateAction.install);
+        expect(c.state, isA<UpdateFailed>());
+        expect(c.canRetryInstall, isFalse);
+        expect(c.blocked, isFalse);
+        final started = downloader.started.length;
+
+        expect(await act(c, UpdateAction.retry, pending: 2), (outcome: UpdateOutcome.recordsWaiting, pending: 2));
+        expect(downloader.started, hasLength(started), reason: 'the count comes before the download');
+
+        await File(apkPath).writeAsBytes([1, 2, 3]);
+        expect((await act(c, UpdateAction.retry)).outcome, UpdateOutcome.done);
+        await settle();
+        expect(downloader.started, hasLength(started + 1));
+        expect(c.blocked, isTrue);
+        expect(c.readyToContinue, isTrue, reason: 'the card installs it, as after "Update now"');
+      });
+
+      test('"Install now" on a file not checked yet counts first, restarts after a drop, and the card installs',
+          () async {
+        await saveUpdate(release);
+        downloader.completeTaskIds.add(DigitInstaller.taskIdFor(release));
+        final c = await controller();
+        expect(c.savedFileReady, isTrue);
+        expect(c.requiredNow, isTrue);
+
+        expect(await act(c, UpdateAction.install, pending: 2), (outcome: UpdateOutcome.recordsWaiting, pending: 2));
+        expect(downloader.started, isEmpty, reason: 'the count comes before the file is checked or fetched');
+        expect(c.blocked, isFalse);
+
+        downloader.queued.add(Stream.fromIterable([progressAt(10), dropped]));
+        expect((await act(c, UpdateAction.install)).outcome, UpdateOutcome.done);
+        expect(c.updateRequested, isTrue, reason: 'the tap does not wait for the download');
+        await settle();
+        await settle();
+        expect(downloader.started, hasLength(2), reason: 'a drop restarts by itself');
+        expect(c.blocked, isTrue);
+        expect(c.readyToContinue, isTrue);
+        expect(platform.installs, 0);
+
+        expect((await act(c, UpdateAction.continueUpdate)).outcome, UpdateOutcome.done);
+        expect(platform.installs, 1);
+      });
+
+      test('a one-tap update that turns out to be required when verified loses its request', () async {
+        // Found earlier as a normal release; the server now marks the same file required.
+        await saveUpdate(_release(116));
+        answer = _Offers(release);
+        final c = await controller();
+        expect(c.requiredNow, isFalse);
+
+        expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.done);
+        await settle();
+        expect(c.blocked, isFalse);
+        expect(c.requiredNow, isTrue, reason: 'the verified file carries the number');
+        expect(c.readyToContinue, isTrue);
+        final before = requests;
+        final busySeen = <bool>[];
+        c.addListener(() => busySeen.add(c.busy));
+
+        expect(await act(c, UpdateAction.continueUpdate), skipped);
+        expect(busySeen, [false], reason: 'told once, and never shown as "checking"');
+        expect(requests, before);
+        expect(c.updateRequested, isFalse);
+        expect(c.readyToContinue, isFalse, reason: "the card's timer stops asking");
+        expect(platform.installs, 0);
+
+        // "Install now" then follows the required rules.
+        expect((await act(c, UpdateAction.install, pending: 2)).outcome, UpdateOutcome.recordsWaiting);
+        expect(platform.installs, 0);
+      });
+
+      test(
+          '"Install now" on a saved copy with no number, when the server\'s copy has one: '
+          'nothing installs, and the next tap is the required update', () async {
+        // Found earlier as a normal release, with its file on the phone; the
+        // server now marks the same file required. The number arrives with
+        // the file check, inside the tap.
+        await saveUpdate(_release(116));
+        downloader.completeTaskIds.add(DigitInstaller.taskIdFor(release));
+        answer = _Offers(release);
+        final c = await controller();
+        expect(c.requiredNow, isFalse);
+        expect(c.state, isNot(isA<UpdateVerified>()));
+        final blockedSeen = <bool>[];
+        c.addListener(() => blockedSeen.add(c.blocked));
+
+        final first = await act(c, UpdateAction.install);
+        expect(first, (outcome: UpdateOutcome.becameRequired, pending: null));
+        expect(platform.installs, 0, reason: 'a required update installs only under its block');
+        expect(blockedSeen, isNot(contains(true)), reason: 'the block starts at a tap, not half-way through one');
+        expect(c.busy, isFalse);
+        expect(c.state, isA<UpdateVerified>());
+        expect(c.requiredNow, isTrue, reason: 'the card now shows it as required');
+
+        // The next tap is a required update from its first step.
+        expect(await act(c, UpdateAction.install, pending: 2), (outcome: UpdateOutcome.recordsWaiting, pending: 2));
+        expect(platform.installs, 0);
+        platform.installEvents = StreamController<InstallProgressEvent>();
+        final second = act(c, UpdateAction.install);
+        await until(() => platform.installs == 1);
+        expect(c.blocked, isTrue);
+        platform.installEvents!.add(const InstallSucceeded());
+        await platform.installEvents!.close();
+        expect((await second).outcome, UpdateOutcome.done);
+      });
+
+      test('"Install now" on a saved copy with no number installs when the server\'s copy has none either',
+          () async {
+        await saveUpdate(_release(116));
+        downloader.completeTaskIds.add(DigitInstaller.taskIdFor(_release(116)));
+        answer = _Offers(_release(116));
+        final c = await controller();
+
+        expect((await act(c, UpdateAction.install)).outcome, UpdateOutcome.done);
+        expect(platform.installs, 1);
+        expect(c.blocked, isFalse);
+      });
+
+      test('the install step needs a count of 0, whatever an older request agreed to', () async {
+        // A normal one-tap update whose worker agreed to 3 unsynced records;
+        // the verified file then turns out to be required.
+        await saveUpdate(_release(116));
+        answer = _Offers(release);
+        final c = await controller();
+        expect((await act(c, UpdateAction.update, pending: 3)).outcome, UpdateOutcome.recordsWaiting);
+        final anyway = await c.runAction(UpdateAction.updateAnyway,
+            pendingRecords: () async => 3, userId: amit, agreedPending: 3);
+        expect(anyway.outcome, UpdateOutcome.done);
+        await settle();
+        expect(c.requiredNow, isTrue);
+        expect(c.readyToContinue, isTrue);
+
+        // "Install now" with no internet starts a run and leaves that request.
+        connected = false;
+        expect((await act(c, UpdateAction.install)).outcome, UpdateOutcome.noInternet);
+        expect(c.readyToContinue, isTrue);
+        connected = true;
+
+        final step = await act(c, UpdateAction.continueUpdate, pending: 2);
+        expect(platform.installs, 0, reason: '2 records are not synced');
+        expect(step, (outcome: UpdateOutcome.recordsWaiting, pending: 2));
+        expect(c.blocked, isFalse);
+      });
+
+      test('"Install now" shows "Preparing to install" before Android reports anything', () async {
+        final c = await installNowCard();
+        platform.installEvents = StreamController<InstallProgressEvent>();
+        final tapped = act(c, UpdateAction.install);
+        await until(() => platform.installs == 1);
+
+        expect(c.state, isA<UpdateVerified>());
+        expect(c.requiredPhase, RequiredPhase.copying);
+
+        platform.installEvents!.add(const InstallSucceeded());
+        await platform.installEvents!.close();
+        await tapped;
+      });
+
+      test('so does "Try again" after a failed install', () async {
+        final c = await failedInstallCard();
+        platform.installEvents = StreamController<InstallProgressEvent>();
+        final tapped = act(c, UpdateAction.retry);
+        await until(() => platform.installs == 2);
+
+        expect(c.state, isA<UpdateFailed>());
+        expect(c.requiredPhase, RequiredPhase.copying);
+
+        platform.installEvents!.add(const InstallSucceeded());
+        await platform.installEvents!.close();
+        await tapped;
+      });
+    });
+
+    group('"Stop waiting"', () {
+      const quiet = Duration(milliseconds: 150);
+
+      test('is offered only after a quiet time: in the copy, on the Android screen and while installing',
+          () async {
+        final (c, step) = await installing(stopWaitingAfter: quiet);
+        expect(c.canStopWaiting, isFalse);
+        c.stopWaitingForInstall();
+        expect(c.blocked, isTrue, reason: 'not offered yet: does nothing');
+
+        await until(() => c.canStopWaiting);
+        expect(c.requiredPhase, RequiredPhase.copying);
+
+        platform.installEvents!.add(const InstallWaitingForUser(7));
+        await until(() => c.requiredPhase == RequiredPhase.confirm);
+        expect(c.canStopWaiting, isFalse, reason: 'a report from Android starts the wait again');
+        await until(() => c.canStopWaiting);
+
+        platform.installEvents!.add(const InstallProgress(0.9));
+        await until(() => c.requiredPhase == RequiredPhase.installing);
+        expect(c.canStopWaiting, isFalse);
+        await until(() => c.canStopWaiting);
+
+        c.stopWaitingForInstall();
+        expect(c.blocked, isFalse);
+        expect(c.canStopWaiting, isFalse);
+        expect(platform.abandoned, isEmpty, reason: 'nothing waits for a confirmation');
+
+        platform.installEvents!.add(const InstallSucceeded());
+        await platform.installEvents!.close();
+        await step;
+      });
+
+      test('is not offered while the file downloads or is verified', () async {
+        final c = await verifiedRun(stopWaitingAfter: quiet);
+        await Future<void>.delayed(quiet * 3);
+        expect(c.canStopWaiting, isFalse);
+        expect(c.blocked, isTrue);
+      });
+
+      test('during the copy: a confirmation that arrives later is dropped', () async {
+        final (c, step) = await installing(stopWaitingAfter: quiet);
+        platform.installEvents!.add(const InstallProgress(0.2));
+        await until(() => c.canStopWaiting);
+        c.stopWaitingForInstall();
+        expect(c.blocked, isFalse);
+
+        platform.installEvents!.add(const InstallWaitingForUser(7));
+        await until(() => platform.abandoned.isNotEmpty);
+        expect(platform.abandoned, [7]);
+        await step;
+        expect(c.state, isA<UpdateVerified>());
+        expect(c.busy, isFalse);
+        expect(platform.opened, isEmpty);
+      });
+
+      test('on the Android screen: the install that waits is dropped', () async {
+        final (c, step) = await onAndroidScreen(stopWaitingAfter: quiet);
+        await until(() => c.canStopWaiting);
+        c.stopWaitingForInstall();
+        expect(c.blocked, isFalse);
+
+        await step;
+        expect(platform.abandoned, [7]);
+        expect(c.state, isA<UpdateVerified>());
+      });
+
+      test('a user change on the Android screen drops it too', () async {
+        final (c, step) = await onAndroidScreen();
+        c.endRequiredRunUnlessUser('user-b');
+        expect(c.blocked, isFalse);
+
+        await step;
+        expect(platform.abandoned, [7]);
+        expect(c.state, isA<UpdateVerified>());
+        expect(c.readyToContinue, isFalse);
+      });
+
+      test("a normal update's wait on the Android screen is left alone", () async {
+        final c = await confirmedCard(_release(116));
+        await tap(c, UpdateAction.download);
+        await settle();
+        platform.installEvents = StreamController<InstallProgressEvent>();
+        unawaited(tap(c, UpdateAction.install));
+        platform.installEvents!.add(const InstallWaitingForUser(7));
+        await until(() => c.state is UpdateInstalling);
+        await settle();
+
+        expect((c.state as UpdateInstalling).waitingForUser, isTrue);
+        expect(platform.abandoned, isEmpty);
+        await c.openInstallConfirmation();
+        expect(platform.opened, [7]);
+      });
+    });
+
+    group('background checks during a run', () {
+      test('ask the server nothing, and the run goes on', () async {
+        final (c, feed) = await downloading();
+        final before = requests;
+        answer = _Offers(_requiredRelease(117, below: 116));
+
+        expect(await c.checkForUpdate(), UpdateOutcome.busy);
+        expect(c.blocked, isTrue);
+
+        connected = false;
+        feed.add(dropped);
+        await feed.close();
+        await settle();
+        expect(c.requiredPhase, RequiredPhase.waiting);
+        connected = true;
+        // Asked before the restart's own check of the connection can run.
+        expect(await c.checkForUpdate(), UpdateOutcome.skipped);
+        expect(c.blocked, isTrue);
+        expect(requests, before);
+      });
+
+      test('on the Android screen too', () async {
+        final (c, _) = await onAndroidScreen();
+        final before = requests;
+        expect(await c.checkForUpdate(), UpdateOutcome.busy);
+        expect(requests, before);
+        expect(c.requiredPhase, RequiredPhase.confirm);
+      });
+
+      test('one still running at the tap, looking for the file on the phone: busy, nothing installs', () async {
+        final held = _HeldFileCheckDownloader(apkPath)
+          ..completeTaskIds.add(DigitInstaller.taskIdFor(release));
+        downloader = held;
+        await saveUpdate(release);
+        final c = await controller();
+        expect(c.savedFileReady, isTrue);
+        held.hold = Completer<bool>();
+        final waits = _Waits();
+        answer = waits;
+
+        final check = c.checkForUpdate();
+        await settle();
+        final tapped = act(c, UpdateAction.install);
+        expect(c.blocked, isTrue);
+        waits.reply.complete(_Offers(release));
+
+        expect((await tapped).outcome, UpdateOutcome.busy);
+        expect(c.blocked, isFalse);
+        held.hold!.complete(false);
+        await check;
+        await settle();
+        expect(platform.installs, 0);
+        expect(downloader.started, isEmpty);
+      });
+    });
+
+    group('tag and reminder', () {
+      test('requiredNow holds in every state of a required update', () async {
+        final (c, feed) = await downloading();
+        expect(c.requiredNow, isTrue);
+        feed.add(downloads.DownloadCompleted(apkPath));
+        await feed.close();
+        await settle();
+        expect(c.state, isA<UpdateVerified>());
+        expect(c.requiredNow, isTrue);
+
+        final f = await failedInstallCard();
+        expect(f.requiredNow, isTrue);
+      });
+
+      test('requiredNow is false for a refused release, a normal one, and no card', () async {
+        final c = await card();
+        platform.apkIdentity =
+            const PackageIdentity(packageName: 'org.other.app', versionCode: 116, signingCertSha256: null);
+        await act(c, UpdateAction.update);
+        // The refused file is deleted from the disk: real time.
+        await until(() => c.isRefused);
+        expect(c.requiredNow, isFalse);
+        expect(c.reminderDue(amit), isFalse);
+        expect(c.blocked, isFalse);
+
+        platform.apkIdentity = null;
+        expect((await confirmedCard(_release(117))).requiredNow, isFalse);
+
+        answer = _Offers(_release(113));
+        final none = await controller();
+        await none.checkForUpdate();
+        expect(none.requiredNow, isFalse);
+      });
+
+      test('the reminder is due once per user', () async {
+        final c = await card();
+        expect(c.reminderDue(amit), isTrue);
+        expect(c.reminderDue(null), isFalse);
+
+        var notified = 0;
+        c.addListener(() => notified++);
+        c.markReminded(amit);
+        expect(notified, 1, reason: "the card's timer stops");
+        expect(c.reminderDue(amit), isFalse);
+        expect(c.reminderDue('user-b'), isTrue);
+      });
+
+      test('the reminder waits while the update runs, and is due again at "Install now"', () async {
+        final (c, feed) = await downloading();
+        expect(c.reminderDue(amit), isFalse, reason: 'blocked');
+
+        c.cancelRequiredUpdate();
+        expect(c.reminderDue(amit), isFalse, reason: 'downloading');
+
+        feed.add(downloads.DownloadCompleted(apkPath));
+        await feed.close();
+        await settle();
+        expect(c.state, isA<UpdateVerified>());
+        expect(c.reminderDue(amit), isTrue);
+
+        final waits = _Waits();
+        answer = waits;
+        final tapped = tap(c, UpdateAction.download);
+        await settle();
+        expect(c.busy, isTrue);
+        expect(c.reminderDue(amit), isFalse, reason: 'a tap is handled');
+        waits.reply.complete(_Drops());
+        await tapped;
+      });
+
+      test('no reminder under the block while the verified file waits for its install step', () async {
+        final c = await verifiedRun();
+        expect(c.state, isA<UpdateVerified>());
+        expect(c.busy, isFalse);
+        expect(c.reminderDue(amit), isFalse);
+      });
+
+      test('no reminder over a failure view, nor while the saved file is looked for', () async {
+        final f = await failedInstallCard();
+        expect(f.reminderDue(amit), isFalse);
+
+        final held = _HeldFileCheckDownloader(apkPath)..hold = Completer<bool>();
+        downloader = held;
+        SharedPreferences.setMockInitialValues({});
+        answer = _Offers(release);
+        final c = await controller();
+        final check = c.checkForUpdate();
+        await until(() => c.checkingExistingDownload);
+        expect(c.state, isA<UpdateAvailable>());
+        expect(c.requiredNow, isTrue);
+        expect(c.reminderDue(amit), isFalse);
+
+        held.hold!.complete(false);
+        await check;
+        expect(c.reminderDue(amit), isTrue);
+      });
+
+      test('a normal release has no reminder', () async {
+        final c = await confirmedCard(_release(116));
+        expect(c.reminderDue(amit), isFalse);
+      });
+    });
+
+    group('required update layer', () {
+      /// The layer where the app builds it: around the navigator. [seen]
+      /// gets every navigation notification that passes the layer.
+      Future<void> pumpLayer(
+        WidgetTester tester,
+        AppUpdateController c,
+        Widget home, {
+        List<NavigationNotification>? seen,
+      }) async {
+        tester.view.physicalSize = const Size(1080, 2400);
+        tester.view.devicePixelRatio = 3;
+        addTearDown(tester.view.reset);
+        await tester.pumpWidget(MaterialApp(
+          theme: DigitExtendedTheme.instance.getLightTheme(),
+          builder: (context, child) => NotificationListener<NavigationNotification>(
+            onNotification: (notification) {
+              seen?.add(notification);
+              return true;
+            },
+            child: RequiredUpdateLayer(controller: c, child: child!),
+          ),
+          home: Scaffold(body: home),
+        ));
+        await tester.pump();
+      }
+
+      /// A tap on the layer runs in the test's fake time and the controller
+      /// in real time: lets both go on until [done].
+      Future<void> bothClocks(WidgetTester tester, bool Function() done) async {
+        for (var i = 0; i < 300 && !done(); i++) {
+          await tester.pump();
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+        }
+        expect(done(), isTrue, reason: 'waited 3 s');
+      }
+
+      testWidgets('a tap under the layer does nothing while blocked, and works after Cancel', (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => (c, _) = await downloading());
+        var taps = 0;
+        await pumpLayer(
+          tester,
+          c,
+          Align(
+            alignment: Alignment.topLeft,
+            child: TextButton(onPressed: () => taps++, child: const Text('Register')),
+          ),
+        );
+
+        expect(find.byType(RequiredUpdatePage), findsOneWidget);
+        await tester.tap(find.text('Register'), warnIfMissed: false);
+        expect(taps, 0);
+
+        await tester.tap(find.text('Cancel'));
+        await tester.pump();
+        expect(c.blocked, isFalse);
+        expect(find.byType(RequiredUpdatePage), findsNothing);
+        await tester.tap(find.text('Register'));
+        expect(taps, 1);
+      });
+
+      testWidgets('while blocked the app below takes no pointer, no focus and is not read out', (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => c = await card());
+        final semantics = tester.ensureSemantics();
+        final focus = FocusNode();
+        addTearDown(focus.dispose);
+        await pumpLayer(
+          tester,
+          c,
+          Column(children: [
+            TextField(focusNode: focus, autofocus: true),
+            const Text('Register'),
+          ]),
+        );
+        IgnorePointer cover() => tester.widget<IgnorePointer>(find
+            .descendant(of: find.byType(RequiredUpdateLayer), matching: find.byType(IgnorePointer))
+            .first);
+
+        expect(focus.hasFocus, isTrue);
+        expect(find.semantics.byLabel('Register'), findsOne);
+        expect(cover().ignoring, isFalse);
+
+        await tester.runAsync(() async {
+          downloader.queued.add(StreamController<downloads.DownloadState>().stream);
+          await act(c, UpdateAction.update);
+        });
+        await tester.pump();
+        expect(c.blocked, isTrue);
+        expect(focus.hasFocus, isFalse);
+        expect(find.semantics.byLabel('Register'), findsNothing);
+        expect(cover().ignoring, isTrue);
+
+        c.cancelRequiredUpdate();
+        await tester.pump();
+        expect(find.semantics.byLabel('Register'), findsOne);
+        expect(cover().ignoring, isFalse);
+        semantics.dispose();
+      });
+
+      testWidgets('a screen with its own state keeps it when the block comes and goes', (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => c = await card());
+        await pumpLayer(tester, c, const _Counter());
+        await tester.tap(find.text('count 0'));
+        await tester.pump();
+        expect(find.text('count 1'), findsOneWidget);
+        final before = tester.state(find.byType(_Counter));
+
+        await tester.runAsync(() async {
+          downloader.queued.add(StreamController<downloads.DownloadState>().stream);
+          await act(c, UpdateAction.update);
+        });
+        await tester.pump();
+        expect(c.blocked, isTrue);
+        expect(find.byType(RequiredUpdatePage), findsOneWidget);
+        expect(tester.state(find.byType(_Counter)), same(before));
+
+        c.cancelRequiredUpdate();
+        await tester.pump();
+        expect(find.byType(RequiredUpdatePage), findsNothing);
+        expect(tester.state(find.byType(_Counter)), same(before));
+        expect(find.text('count 1'), findsOneWidget);
+      });
+
+      testWidgets('the page follows the run: progress, then nothing when the run ends', (tester) async {
+        late AppUpdateController c;
+        late StreamController<downloads.DownloadState> feed;
+        await tester.runAsync(() async => (c, feed) = await downloading());
+        await pumpLayer(tester, c, const Text('Home'));
+        expect(find.text('10%'), findsOneWidget);
+
+        await tester.runAsync(() async {
+          feed.add(progressAt(60));
+          await settle();
+        });
+        await tester.pump();
+        expect(find.text('60%'), findsOneWidget);
+
+        await tester.runAsync(() async {
+          feed.add(const downloads.DownloadFailed(
+              downloads.DownloadChecksumMismatch(expectedSha256: 'a', actualSha256: 'b')));
+          await feed.close();
+          await until(() => !c.blocked);
+        });
+        await tester.pump();
+        expect(find.byType(RequiredUpdatePage), findsNothing);
+      });
+
+      testWidgets('"Open install screen" and "Stop waiting" on the layer reach the controller', (tester) async {
+        late AppUpdateController c;
+        late Future<ActionResult> step;
+        await tester.runAsync(
+            () async => (c, step) = await onAndroidScreen(stopWaitingAfter: const Duration(milliseconds: 150)));
+        await pumpLayer(tester, c, const Text('Home'));
+        expect(find.text('Cancel'), findsNothing);
+
+        await tester.tap(find.text('Open Install Screen'));
+        await bothClocks(tester, () => platform.opened.isNotEmpty);
+        expect(platform.opened, [7]);
+
+        await tester.runAsync(() => until(() => c.canStopWaiting));
+        await tester.pump();
+        await tester.tap(find.text('Stop Waiting'));
+        await tester.pump();
+        expect(c.blocked, isFalse);
+        expect(find.byType(RequiredUpdatePage), findsNothing);
+        var stepEnded = false;
+        unawaited(step.whenComplete(() => stepEnded = true));
+        await bothClocks(tester, () => stepEnded);
+        expect(platform.abandoned, [7]);
+      });
+
+      testWidgets('a navigation notification from below stops at the layer while blocked, and passes when not',
+          (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => c = await card());
+        final handlesBack = <Object?>[];
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+          if (call.method == 'SystemNavigator.setFrameworkHandlesBack') handlesBack.add(call.arguments);
+          return null;
+        });
+        addTearDown(
+            () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+        final seen = <NavigationNotification>[];
+        late BuildContext below;
+        await pumpLayer(
+          tester,
+          c,
+          Builder(builder: (context) {
+            below = context;
+            return const Text('Home');
+          }),
+          seen: seen,
+        );
+
+        seen.clear();
+        const NavigationNotification(canHandlePop: false).dispatch(below);
+        expect(seen, hasLength(1), reason: 'not blocked: passes, as today');
+        expect(handlesBack, isEmpty);
+
+        await tester.runAsync(() async {
+          downloader.queued.add(StreamController<downloads.DownloadState>().stream);
+          await act(c, UpdateAction.update);
+        });
+        await tester.pump();
+        expect(c.blocked, isTrue);
+        seen.clear();
+        handlesBack.clear();
+        const NavigationNotification(canHandlePop: false).dispatch(below);
+        expect(seen, isEmpty, reason: 'blocked: the app must not hear "nothing handles Back"');
+        expect(handlesBack, [true]);
+
+        c.cancelRequiredUpdate();
+        await tester.pump();
+        seen.clear();
+        handlesBack.clear();
+        const NavigationNotification(canHandlePop: false).dispatch(below);
+        expect(seen, hasLength(1));
+        expect(handlesBack, isEmpty);
+      });
+
+      /// Android's install screen is in front: the app is not "resumed".
+      Future<List<Object?>> backReports(WidgetTester tester) async {
+        final handlesBack = <Object?>[];
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+          if (call.method == 'SystemNavigator.setFrameworkHandlesBack') handlesBack.add(call.arguments);
+          return null;
+        });
+        addTearDown(
+            () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+        addTearDown(() => tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed));
+        return handlesBack;
+      }
+
+      testWidgets("a run that ends behind Android's screen: Back on Home is as before once the app is in front",
+          (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => (c, _) = await downloading());
+        final handlesBack = await backReports(tester);
+        late BuildContext below;
+        await pumpLayer(
+          tester,
+          c,
+          Builder(builder: (context) {
+            below = context;
+            return const Text('Home');
+          }),
+        );
+        // Under the block the layer told Android that Flutter handles Back.
+        handlesBack.clear();
+        const NavigationNotification(canHandlePop: false).dispatch(below);
+        expect(handlesBack, [true]);
+        handlesBack.clear();
+
+        // The run ends while the app is behind Android's screen. Flutter
+        // drops what Home reports then.
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        c.cancelRequiredUpdate();
+        await tester.pump();
+        const NavigationNotification(canHandlePop: false).dispatch(below);
+        expect(handlesBack, isEmpty);
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        expect(handlesBack, isEmpty, reason: 'only when the app is in front again');
+
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        expect(handlesBack, [false], reason: 'else Back on Home would close the app');
+
+        // Once only.
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        expect(handlesBack, [false]);
+      });
+
+      testWidgets('with no required update the layer never reports Back to Android', (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => c = await card());
+        final handlesBack = await backReports(tester);
+        late BuildContext below;
+        await pumpLayer(
+          tester,
+          c,
+          Builder(builder: (context) {
+            below = context;
+            return const Text('Home');
+          }),
+        );
+        handlesBack.clear();
+
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        const NavigationNotification(canHandlePop: true).dispatch(below);
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        expect(handlesBack, isEmpty, reason: 'as before this change');
+      });
+
+      testWidgets('a report made while the app is in front is left to Flutter', (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => (c, _) = await downloading());
+        final handlesBack = await backReports(tester);
+        late BuildContext below;
+        await pumpLayer(
+          tester,
+          c,
+          Builder(builder: (context) {
+            below = context;
+            return const Text('Home');
+          }),
+        );
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        const NavigationNotification(canHandlePop: false).dispatch(below);
+        c.cancelRequiredUpdate();
+        await tester.pump();
+        handlesBack.clear();
+
+        // In front: Flutter's own handler passes this one on.
+        const NavigationNotification(canHandlePop: false).dispatch(below);
+        handlesBack.clear();
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        expect(handlesBack, isEmpty, reason: 'nothing was missed');
+      });
+
+      testWidgets('a run that ends while the app is detached: the missed report is sent when it is in front again',
+          (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => (c, _) = await downloading());
+        final handlesBack = await backReports(tester);
+        late BuildContext below;
+        await pumpLayer(
+          tester,
+          c,
+          Builder(builder: (context) {
+            below = context;
+            return const Text('Home');
+          }),
+        );
+        handlesBack.clear();
+        const NavigationNotification(canHandlePop: false).dispatch(below);
+        expect(handlesBack, [true]);
+        handlesBack.clear();
+
+        // Flutter drops a report in "detached" too (widgets/app.dart).
+        for (final state in [
+          AppLifecycleState.inactive,
+          AppLifecycleState.hidden,
+          AppLifecycleState.paused,
+          AppLifecycleState.detached,
+        ]) {
+          tester.binding.handleAppLifecycleStateChanged(state);
+        }
+        c.cancelRequiredUpdate();
+        expect(c.blocked, isFalse);
+        const NavigationNotification(canHandlePop: false).dispatch(below);
+        expect(handlesBack, isEmpty);
+
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        expect(handlesBack, [false], reason: 'else Back on Home would close the app');
+      });
+    });
+
+    group('more edges of the run', () {
+      test('"Stop waiting" is offered after 5 minutes when no other time is given (design 6.4)', () {
+        expect(AppUpdateController.defaultStopWaitingAfter, const Duration(minutes: 5));
+      });
+
+      test('a tap while the cancelled download still runs is refused, and does not cover the app again', () async {
+        final (c, feed) = await downloading();
+        c.cancelRequiredUpdate();
+        expect(c.blocked, isFalse);
+        expect(c.state, isA<UpdateDownloading>(), reason: 'the download goes on in the background (ruling 1)');
+        final before = requests;
+
+        for (final action in [UpdateAction.update, UpdateAction.install, UpdateAction.retry]) {
+          var covered = false;
+          void watch() => covered = covered || c.blocked;
+          c.addListener(watch);
+          expect((await act(c, action)).outcome, UpdateOutcome.busy, reason: '$action');
+          c.removeListener(watch);
+          expect(covered, isFalse, reason: '$action: not even for a moment');
+          expect(c.blocked, isFalse, reason: '$action');
+        }
+        expect(requests, before, reason: 'refused before the server is asked');
+        expect(platform.installs, 0);
+
+        feed.add(downloads.DownloadCompleted(apkPath));
+        await feed.close();
+        await settle();
+      });
+
+      test('with no run, "Open install screen" of a required release does not reach Android, '
+          'even when the installer still waits (rule 6)', () async {
+        SharedPreferences.setMockInitialValues({});
+        answer = _Offers(release);
+        final c = unstarted(newInstaller: _CancelNotLandedInstaller.new);
+        await c.start();
+        expect(await c.checkForUpdate(), UpdateOutcome.newer);
+        await settle();
+        expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.done);
+        await until(() => c.readyToContinue);
+        platform.installEvents = StreamController<InstallProgressEvent>();
+        final step = act(c, UpdateAction.continueUpdate);
+        await until(() => platform.installs == 1);
+        platform.installEvents!
+          ..add(const InstallProgress(0.5))
+          ..add(const InstallWaitingForUser(7));
+        await until(() => c.requiredPhase == RequiredPhase.confirm);
+
+        // Under the block the screen opens.
+        await c.openInstallConfirmation();
+        expect(platform.opened, [7]);
+
+        // Another user logs in: the run ends, and this installer's cancel
+        // has not landed, so it still waits on Android's screen.
+        c.endRequiredRunUnlessUser('user-b');
+        expect(c.blocked, isFalse);
+        expect(c.installer!.waitingForInstallConfirmation, isTrue, reason: 'what this test needs');
+
+        await c.openInstallConfirmation();
+        expect(platform.opened, [7], reason: 'not opened again over records saved since');
+
+        platform.installEvents!.add(const InstallFailed(userCancelled: true, nativeStatusCode: 3, message: 'aborted'));
+        await platform.installEvents!.close();
+        await step;
+      });
+    });
+
+    group('the card on Home', () {
+      late _MockSyncBloc sync;
+      late _Popups popups;
+
+      Finder button(String label) => find.byWidgetPredicate((w) => w is DigitButton && w.label == label);
+      Finder requiredTag() => find.byWidgetPredicate((w) => w is Tag && w.label == 'Required');
+      Finder popup(String title) => find.byWidgetPredicate((w) => w is Popup && w.title == title);
+
+      /// The card where Home builds it, under the layer, with [user] logged
+      /// in and [pending] of their records waiting to sync.
+      ///
+      /// With [inRoute], the card (one State, moved by its key) is above the
+      /// navigator while that is false, where no popup can open, and on the
+      /// home route once it is true.
+      Future<void> pumpCard(
+        WidgetTester tester,
+        AppUpdateController c, {
+        String user = amit,
+        int? pending = 0,
+        ValueNotifier<bool>? inRoute,
+      }) async {
+        final movable = InstallerCard(key: GlobalObjectKey(c), controller: c);
+        tester.view.physicalSize = const Size(1080, 2400);
+        tester.view.devicePixelRatio = 3;
+        addTearDown(tester.view.reset);
+        final auth = _MockAuthBloc();
+        when(() => auth.state).thenReturn(AuthState.authenticated(
+          accessToken: 'access',
+          refreshToken: 'refresh',
+          userModel: UserRequestModel(uuid: user),
+          actionsWrapper: const RoleActionsWrapperModel(),
+        ));
+        sync = _MockSyncBloc();
+        when(() => sync.state).thenReturn(const SyncState.loading());
+        when(() => sync.pendingSyncCount(any())).thenAnswer((_) async => pending);
+        popups = _Popups();
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await tester.pumpWidget(MultiBlocProvider(
+          providers: [
+            BlocProvider<AuthBloc>.value(value: auth),
+            BlocProvider<SyncBloc>.value(value: sync),
+          ],
+          child: MaterialApp(
+            theme: DigitExtendedTheme.instance.getLightTheme(),
+            navigatorObservers: [popups],
+            builder: (context, child) => inRoute == null
+                ? RequiredUpdateLayer(controller: c, child: child!)
+                : ValueListenableBuilder<bool>(
+                    valueListenable: inRoute,
+                    builder: (_, there, __) => there ? child! : Material(child: movable),
+                  ),
+            home: inRoute == null
+                ? Scaffold(
+                    body: SingleChildScrollView(child: InstallerCard(key: ObjectKey(c), controller: c)),
+                  )
+                : ValueListenableBuilder<bool>(
+                    valueListenable: inRoute,
+                    builder: (_, there, __) =>
+                        there ? Scaffold(body: SingleChildScrollView(child: movable)) : const SizedBox(),
+                  ),
+          ),
+        ));
+        await tester.pump();
+      }
+
+      /// The card's timer runs in the test's fake time and the controller in
+      /// real time: lets both go on until [done].
+      Future<void> bothClocks(WidgetTester tester, bool Function() done, {String? what}) async {
+        for (var i = 0; i < 300 && !done(); i++) {
+          await tester.pump(const Duration(milliseconds: 250));
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+        }
+        expect(done(), isTrue, reason: 'waited 75 s of the card\'s time${what == null ? '' : ' for $what'}');
+      }
+
+      /// Lets [seconds] of the card's time pass, with the controller going on.
+      Future<void> pass(WidgetTester tester, int seconds) async {
+        for (var i = 0; i < seconds * 4; i++) {
+          await tester.pump(const Duration(milliseconds: 250));
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 5)));
+        }
+      }
+
+      /// Something else on top of Home, as "No internet" or "Sync failed".
+      void coverHome(WidgetTester tester) {
+        showDialog<void>(
+          context: tester.element(find.byType(InstallerCard)),
+          builder: (_) => const AlertDialog(title: Text('No internet')),
+        );
+      }
+
+      testWidgets('the "Required" tag shows for a required release (ruling 4)', (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => c = await card());
+        c.markReminded(amit);
+        await pumpCard(tester, c);
+
+        expect(find.text('Version 2.2.116 is available'), findsOneWidget);
+        expect(requiredTag(), findsOneWidget);
+      });
+
+      testWidgets('a normal release has no "Required" tag', (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => c = await confirmedCard(_release(116)));
+        await pumpCard(tester, c);
+
+        expect(find.text('Version 2.2.116 is available'), findsOneWidget);
+        expect(requiredTag(), findsNothing);
+      });
+
+      testWidgets('records waiting, required update: "Sync first", with no way to go on (ruling 2)', (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => c = await card());
+        c.markReminded(amit);
+        await pumpCard(tester, c, pending: 2);
+
+        await tester.tap(button('Update now'));
+        await bothClocks(tester, () => popups.opened == 1, what: 'the popup');
+        await tester.pump(const Duration(milliseconds: 500));
+
+        expect(popup('Sync first'), findsOneWidget);
+        expect(tester.widget<Popup>(popup('Sync first')).description, requiredRecordsMessage(2));
+        expect(popup('Records not synced'), findsNothing);
+        expect(button('Update anyway'), findsNothing);
+        expect(button('Install anyway'), findsNothing);
+        expect(c.blocked, isFalse, reason: 'the worker must reach Sync');
+        expect(downloader.started, isEmpty);
+        verify(() => sync.add(const SyncRefreshEvent(amit))).called(1);
+      });
+
+      testWidgets('records waiting, normal update: "Records not synced" still offers "Update anyway"',
+          (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => c = await confirmedCard(_release(116)));
+        await pumpCard(tester, c, pending: 2);
+
+        await tester.tap(button('Update now'));
+        await bothClocks(tester, () => popups.opened == 1, what: 'the popup');
+        await tester.pump(const Duration(milliseconds: 500));
+
+        expect(popup('Records not synced'), findsOneWidget);
+        expect(button('Update anyway'), findsOneWidget);
+        expect(popup('Sync first'), findsNothing);
+        expect(downloader.started, isEmpty);
+      });
+
+      testWidgets('the install step of a required update starts under a popup that covers Home', (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => c = await verifiedRun());
+        platform.installEvents = StreamController<InstallProgressEvent>();
+        await pumpCard(tester, c);
+        coverHome(tester);
+        await tester.pump();
+        expect(find.text('No internet'), findsOneWidget);
+        expect(c.blocked, isTrue);
+
+        await bothClocks(tester, () => platform.installs == 1, what: 'the install');
+
+        platform.installEvents!.add(const InstallFailed(userCancelled: true, nativeStatusCode: 3, message: 'aborted'));
+        await tester.runAsync(() => platform.installEvents!.close());
+        await bothClocks(tester, () => !c.busy, what: 'the end of the install');
+      });
+
+      testWidgets('the install step of a normal update waits while a popup covers Home', (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => c = await confirmedCard(_release(116)));
+        platform.installEvents = StreamController<InstallProgressEvent>();
+        // The download ends before the card is built: the card then starts
+        // its every-second check in the test's time, where [pass] can move
+        // it. Started inside runAsync it would tick in real time only, and
+        // "no install" below would hold whatever the card did.
+        await tester.runAsync(() async {
+          expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.done);
+          await until(() => c.readyToContinue);
+        });
+        await pumpCard(tester, c);
+        coverHome(tester);
+        await tester.pump();
+        expect(find.text('No internet'), findsOneWidget);
+        expect(c.blocked, isFalse);
+
+        await pass(tester, 4);
+        expect(c.readyToContinue, isTrue, reason: 'still waiting to install');
+        expect(platform.installs, 0, reason: 'never over a popup');
+
+        Navigator.of(tester.element(find.text('No internet'))).pop();
+        await bothClocks(tester, () => platform.installs == 1, what: 'the install');
+
+        platform.installEvents!.add(const InstallFailed(userCancelled: true, nativeStatusCode: 3, message: 'aborted'));
+        await tester.runAsync(() => platform.installEvents!.close());
+        await bothClocks(tester, () => !c.busy, what: 'the end of the install');
+      });
+
+      testWidgets('the reminder comes back when it is closed without OK, and OK ends it (ruling 4)', (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => c = await card());
+        await pumpCard(tester, c);
+
+        await bothClocks(tester, () => popups.opened == 1, what: 'the reminder');
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(popup('Update required'), findsOneWidget);
+        expect(tester.widget<Popup>(popup('Update required')).description,
+            startsWith('Version 2.2.116 must be installed on this phone.'));
+
+        // Closed by other code, not by OK.
+        Navigator.of(tester.element(popup('Update required')), rootNavigator: true).pop();
+        await bothClocks(tester, () => popups.opened == 2, what: 'the reminder to open again');
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(c.reminderDue(amit), isTrue);
+
+        await tester.tap(button('OK'));
+        await bothClocks(tester, () => !c.reminderDue(amit), what: 'OK to be taken');
+        await pass(tester, 4);
+        expect(popups.opened, 2, reason: 'once seen, not shown again');
+        expect(popup('Update required'), findsNothing);
+      });
+
+      testWidgets('a reminder that could not open is tried again, and opens', (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => c = await card());
+        // No navigator above the card: opening the popup throws.
+        final inRoute = ValueNotifier(false);
+        addTearDown(inRoute.dispose);
+        // The card's timer starts in this zone, so what its tick throws
+        // arrives here and not at the test as a failure.
+        final thrown = <Object>[];
+        await runZonedGuarded(() => pumpCard(tester, c, inRoute: inRoute), (e, _) => thrown.add(e));
+        final state = tester.state(find.byType(InstallerCard));
+
+        await tester.pump(const Duration(milliseconds: 1100));
+        expect(thrown.single, isFlutterError, reason: 'the popup had no navigator to open on');
+        expect(popups.opened, 0);
+
+        // The same card, now where a popup can open.
+        inRoute.value = true;
+        await tester.pump();
+        expect(tester.state(find.byType(InstallerCard)), same(state), reason: 'the card that failed, not a new one');
+
+        await bothClocks(tester, () => popups.opened == 1, what: 'the reminder');
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(popup('Update required'), findsOneWidget);
+
+        await tester.tap(button('OK'));
+        await bothClocks(tester, () => !c.reminderDue(amit), what: 'OK to be taken');
+      });
+
+      testWidgets('the card keeps Back with Flutter while the app is covered, and gives it back after',
+          (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => (c, _) = await downloading());
+        await pumpCard(tester, c);
+        bool canPop() => tester
+            .widget<PopScope>(find.descendant(of: find.byType(InstallerCard), matching: find.byType(PopScope)))
+            .canPop;
+
+        expect(c.blocked, isTrue);
+        expect(canPop(), isFalse);
+
+        c.cancelRequiredUpdate();
+        await tester.pump();
+        expect(canPop(), isTrue);
+      });
     });
   });
 }

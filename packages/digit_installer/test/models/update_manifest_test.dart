@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:digit_installer/digit_installer.dart';
 
@@ -45,6 +47,69 @@ void main() {
       expect(manifest.mandatory, isFalse);
       expect(manifest.baseUrl, isNull);
       expect(manifest.tenantId, isNull);
+    });
+  });
+
+  group('requiredBelowVersionCode', () {
+    UpdateManifest read(Object? value, {bool present = true}) =>
+        UpdateManifest.fromJson({
+          'version': '1.0.0',
+          'versionCode': 1,
+          'downloadUrl': 'https://example.com/app.apk',
+          'sha256': 'abc123',
+          if (present) 'requiredBelowVersionCode': value,
+        });
+
+    test('absent: not set', () {
+      expect(read(null, present: false).requiredBelowVersionCode, isNull);
+    });
+
+    test('a positive whole number is read', () {
+      expect(read(125).requiredBelowVersionCode, 125);
+    });
+
+    test('a wrong type is "not set", never an unreadable manifest', () {
+      expect(read('125').requiredBelowVersionCode, isNull);
+      expect(read(125.5).requiredBelowVersionCode, isNull);
+      expect(read(true).requiredBelowVersionCode, isNull);
+      expect(read(null).requiredBelowVersionCode, isNull);
+    });
+
+    test('a whole number written as a decimal is "not set"', () {
+      // What the phone gets from JSON text: 120.0 decodes as a double.
+      final manifest = UpdateManifest.fromJson(
+        jsonDecode('{"version": "1.0.0", "versionCode": 1, '
+            '"downloadUrl": "https://example.com/app.apk", "sha256": "abc123", '
+            '"requiredBelowVersionCode": 120.0}') as Map<String, dynamic>,
+      );
+      expect(manifest.requiredBelowVersionCode, isNull);
+      expect(read(120.0).requiredBelowVersionCode, isNull);
+    });
+
+    test('"mandatory": true without the number sets no number', () {
+      final manifest = UpdateManifest.fromJson({
+        'version': '1.0.0',
+        'versionCode': 12,
+        'downloadUrl': 'https://example.com/app.apk',
+        'sha256': 'abc123',
+        'mandatory': true,
+      });
+      expect(manifest.mandatory, isTrue);
+      expect(manifest.requiredBelowVersionCode, isNull);
+    });
+
+    test('zero and negative are "not set"', () {
+      expect(read(0).requiredBelowVersionCode, isNull);
+      expect(read(-3).requiredBelowVersionCode, isNull);
+    });
+
+    test('toJson writes it when set, and leaves it out when not', () {
+      final set = read(125);
+      expect(set.toJson()['requiredBelowVersionCode'], 125);
+      expect(
+          UpdateManifest.fromJson(set.toJson()).requiredBelowVersionCode, 125);
+      expect(read(null, present: false).toJson(),
+          isNot(contains('requiredBelowVersionCode')));
     });
   });
 }
