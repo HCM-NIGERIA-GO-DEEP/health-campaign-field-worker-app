@@ -996,10 +996,12 @@ O1 is needed by M2. It decides how the first field APK reaches phones (M3 step 0
     - Tests run on LF copies.
 
 ##### 25. `.gitattributes` (Create or Modify, repository root)
+*   **Update 2026-12-22:** done with `*.sh text eol=lf` (CI plan, block B0). Nothing left to do here.
 *   **Type / Scope:** line endings.
 *   **Proposed Changes:** `tools/**/*.sh text eol=lf`. This checkout uses `core.autocrlf=true`, and a CRLF `release_common.sh` would fail when sourced.
 
 ##### 26. `.github/workflows/build-apk.yml`, `.github/workflows/flutter-build-apk.yml` (Modify)
+*   **Update 2026-12-22:** both files were removed from this branch (CI plan, block B0). They printed server values, and `flutter-build-apk.yml` also uploaded `.env`. Block B8 makes a new build workflow; it must write these keys.
 *   **Type / Scope:** CI `.env` writing (commit 7).
 *   **Proposed Changes:** write `UPDATE_MANIFEST_URL`, `UPDATE_MOVE_TARGETS` and `UPDATE_MOVE_FALLBACK_CHECKS` from per-state CI variables (around `build-apk.yml:99` and `flutter-build-apk.yml:38-48`). Today they write no update keys.
 

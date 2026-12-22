@@ -1,0 +1,2 @@
+# Windows checkouts must keep LF in shell scripts: bash cannot run CRLF ones.
+*.sh text eol=lf
