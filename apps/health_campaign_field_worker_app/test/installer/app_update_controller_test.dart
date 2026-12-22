@@ -345,6 +345,15 @@ void main() {
   // Let unawaited downloads and saves finish.
   Future<void> settle() => pumpEventQueue();
 
+  /// Waits in real time until [holds]: for real file work, which [settle]
+  /// does not wait for (a refused file is deleted from the disk).
+  Future<void> until(bool Function() holds) async {
+    for (var i = 0; i < 500 && !holds(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(holds(), isTrue, reason: 'waited 5 s');
+  }
+
   /// A card with [release] confirmed in this run (found online).
   Future<AppUpdateController> confirmedCard(UpdateManifest release) async {
     answer = _Offers(release);
@@ -801,8 +810,7 @@ void main() {
       platform.apkIdentity =
           const PackageIdentity(packageName: 'org.other.app', versionCode: 116, signingCertSha256: null);
       await tap(c, UpdateAction.download);
-      await settle();
-      expect(c.isRefused, isTrue);
+      await until(() => c.isRefused);
       expect(await savedVersion(), isNull);
 
       // Restart, same prefs: nothing saved to show offline.
@@ -883,7 +891,7 @@ void main() {
         platform.apkIdentity =
             const PackageIdentity(packageName: 'org.other.app', versionCode: 116, signingCertSha256: null);
         await tap(c, UpdateAction.download);
-        await settle();
+        await until(() => c.isRefused);
         expect(menuCheckMessage(await c.checkNow(), c), 'An update was found but refused. It is for another app.');
       });
 
@@ -1449,14 +1457,6 @@ void main() {
             pendingRecords: count ?? () async => pending,
             userId: user,
             mayInstallNow: mayInstallNow);
-
-    /// Waits in real time until [holds].
-    Future<void> until(bool Function() holds) async {
-      for (var i = 0; i < 500 && !holds(); i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-      }
-      expect(holds(), isTrue, reason: 'waited 5 s');
-    }
 
     /// A count that answers only when the test says so.
     ({PendingRecordCount count, Completer<int?> answer, bool Function() asked}) heldCount() {
@@ -2457,25 +2457,44 @@ void main() {
     group('"Stop waiting"', () {
       const quiet = Duration(milliseconds: 150);
 
+      /// Runs [body] with the quiet time in the test's hand: it ends only at
+      /// [timeUp]. For tests that check that the button is NOT there yet: on a
+      /// busy machine, 150 real milliseconds are over before the check.
+      late List<_HandTimer> quietTimes;
+      Future<void> byHand(Future<void> Function() body) {
+        quietTimes = [];
+        return runZoned(body, zoneSpecification: ZoneSpecification(createTimer: (_, parent, zone, duration, callback) {
+          if (duration != quiet) return parent.createTimer(zone, duration, callback);
+          quietTimes.add(_HandTimer(callback));
+          return quietTimes.last;
+        }));
+      }
+
+      _HandTimer running() => quietTimes.singleWhere((t) => t.isActive);
+      void timeUp(AppUpdateController c) {
+        running().end();
+        expect(c.canStopWaiting, isTrue);
+      }
+
       test('is offered only after a quiet time: in the copy, on the Android screen and while installing',
-          () async {
+          () => byHand(() async {
         final (c, step) = await installing(stopWaitingAfter: quiet);
         expect(c.canStopWaiting, isFalse);
         c.stopWaitingForInstall();
         expect(c.blocked, isTrue, reason: 'not offered yet: does nothing');
 
-        await until(() => c.canStopWaiting);
+        timeUp(c);
         expect(c.requiredPhase, RequiredPhase.copying);
 
         platform.installEvents!.add(const InstallWaitingForUser(7));
         await until(() => c.requiredPhase == RequiredPhase.confirm);
         expect(c.canStopWaiting, isFalse, reason: 'a report from Android starts the wait again');
-        await until(() => c.canStopWaiting);
+        timeUp(c);
 
         platform.installEvents!.add(const InstallProgress(0.9));
         await until(() => c.requiredPhase == RequiredPhase.installing);
         expect(c.canStopWaiting, isFalse);
-        await until(() => c.canStopWaiting);
+        timeUp(c);
 
         c.stopWaitingForInstall();
         expect(c.blocked, isFalse);
@@ -2485,7 +2504,7 @@ void main() {
         platform.installEvents!.add(const InstallSucceeded());
         await platform.installEvents!.close();
         await step;
-      });
+      }));
 
       test('is offered while a verified file waits for the install step (D9), and leaves "Install now"',
           () async {
@@ -2511,7 +2530,7 @@ void main() {
         expect(await tapped, skipped);
       });
 
-      test('a new phase with no report from the installer starts the wait again', () async {
+      test('a new phase with no report from the installer starts the wait again', () => byHand(() async {
         final c = await card(stopWaitingAfter: quiet);
         final waits = _Waits();
         answer = waits;
@@ -2519,13 +2538,13 @@ void main() {
         final tapped = act(c, UpdateAction.update);
         await settle();
         expect(c.requiredPhase, RequiredPhase.checking);
-        await until(() => c.canStopWaiting);
+        timeUp(c);
 
         waits.reply.complete(_Offers(release));
         await tapped;
         expect(c.requiredPhase, RequiredPhase.preparing);
         expect(c.canStopWaiting, isFalse, reason: 'checking -> preparing is progress');
-      });
+      }));
 
       test('preparing with no state yet: offered, and nothing else changes when it ends the run', () async {
         final c = await card(stopWaitingAfter: quiet);
@@ -2578,7 +2597,7 @@ void main() {
         expect(((c.state as UpdateFailed).reason as UnknownFailure).error, 'No progress for 5 minutes');
       });
 
-      test('a download held at the same bytes gets the button; one that moves does not', () async {
+      test('a download held at the same bytes gets the button; one that moves does not', () => byHand(() async {
         final c2 = await card(stopWaitingAfter: quiet);
         final feed2 = StreamController<downloads.DownloadState>();
         downloader.queued.add(feed2.stream);
@@ -2586,26 +2605,26 @@ void main() {
         feed2.add(progressAt(10));
         await until(() => c2.requiredPhase == RequiredPhase.downloading);
 
-        // Reports with more bytes keep the button away.
+        // A report with more bytes starts the quiet time again.
         for (var bytes = 11; bytes < 20; bytes++) {
-          await Future<void>.delayed(quiet ~/ 3);
+          final before = running();
           feed2.add(progressAt(bytes));
           await settle();
+          expect(running(), isNot(same(before)), reason: 'bytes $bytes');
           expect(c2.canStopWaiting, isFalse, reason: 'bytes $bytes');
         }
-        // Reports with the same bytes do not.
-        for (var i = 0; i < 8 && !c2.canStopWaiting; i++) {
-          await Future<void>.delayed(quiet ~/ 3);
-          feed2.add(progressAt(19));
-          await settle();
-        }
-        expect(c2.canStopWaiting, isTrue);
+        // A report with the same bytes does not.
+        final last = running();
+        feed2.add(progressAt(19));
+        await settle();
+        expect(running(), same(last));
+        timeUp(c2);
         // New bytes take the button away again.
         feed2.add(progressAt(25));
         await settle();
         expect(c2.canStopWaiting, isFalse);
         expect(c2.blocked, isTrue);
-      });
+      }));
 
       test('is not offered while the download waits to restart ("Back to Home" is there)', () async {
         final c = await card(stopWaitingAfter: quiet);
@@ -2623,10 +2642,11 @@ void main() {
         expect(c.canStopWaiting, isFalse);
       });
 
-      test('during the copy: a confirmation that arrives later is dropped', () async {
+      test('during the copy: a confirmation that arrives later is dropped', () => byHand(() async {
         final (c, step) = await installing(stopWaitingAfter: quiet);
         platform.installEvents!.add(const InstallProgress(0.2));
-        await until(() => c.canStopWaiting);
+        await settle();
+        timeUp(c);
         c.stopWaitingForInstall();
         expect(c.blocked, isFalse);
 
@@ -2637,7 +2657,7 @@ void main() {
         expect(c.state, isA<UpdateVerified>());
         expect(c.busy, isFalse);
         expect(platform.opened, isEmpty);
-      });
+      }));
 
       test('on the Android screen: the install that waits is dropped', () async {
         final (c, step) = await onAndroidScreen(stopWaitingAfter: quiet);
@@ -3751,4 +3771,22 @@ void main() {
       });
     });
   });
+}
+
+/// A timer that ends when the test says so.
+class _HandTimer implements Timer {
+  _HandTimer(this._callback);
+  final void Function() _callback;
+
+  @override
+  bool isActive = true;
+  @override
+  int get tick => 0;
+  @override
+  void cancel() => isActive = false;
+
+  void end() {
+    isActive = false;
+    _callback();
+  }
 }

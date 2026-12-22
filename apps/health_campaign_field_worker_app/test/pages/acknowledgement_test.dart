@@ -33,8 +33,9 @@ void main() {
     setUpAll(() {
       for (final element in [
         i18.acknowledgementSuccess.acknowledgementLabelText,
-        i18.acknowledgementSuccess.acknowledgementDescriptionText,
         i18.acknowledgementSuccess.actionLabelText,
+        i18.acknowledgementSuccess.goToHome,
+        i18.acknowledgementSuccess.downloadmoredata,
       ]) {
         when(() => mockLocalization.translate(element)).thenReturn(element);
       }
@@ -52,16 +53,10 @@ void main() {
         findsOneWidget,
       );
       expect(
-        find.text(
-          i18.acknowledgementSuccess.acknowledgementDescriptionText,
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.widgetWithText(
-          DigitButton,
-          i18.acknowledgementSuccess.actionLabelText,
-        ),
+        // By label: the button draws its text with other capitals.
+        find.byWidgetPredicate((w) =>
+            w is DigitButton &&
+            w.label == i18.acknowledgementSuccess.actionLabelText),
         findsOneWidget,
       );
     });
