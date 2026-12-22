@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+# Runs tools/release/get_settings.sh against small local git repos.
+# Nothing reaches the network.
+#   bash tools/test/get_settings_test.sh
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT="${GET_SETTINGS:-$HERE/../release/get_settings.sh}"
+PASS=0
+FAIL=0
+ROOT="$(mktemp -d)"
+trap 'rm -rf "${ROOT:?}"' EXIT
+
+# No setting of the person who runs this; line endings as on our Windows machines.
+export GIT_CONFIG_GLOBAL="$ROOT/gitconfig" GIT_CONFIG_NOSYSTEM=1
+git config --global user.name t
+git config --global user.email t@example.org
+git config --global core.autocrlf true
+git config --global core.safecrlf false
+git config --global init.defaultBranch main
+
+# The settings repo on "GitHub": C1 and C2 on main, C3 on side.
+WORK="$ROOT/work"
+git init -q "$WORK"
+commit() { # name value
+  mkdir -p "$WORK/json" "$WORK/mdms_out"
+  printf '{"v": %s}\n' "$2" >"$WORK/json/A.json"
+  echo "$2" | tee "$WORK/mdms_out/notes.txt" >"$WORK/mdms_out/$1.txt"
+  git -C "$WORK" add -A
+  git -C "$WORK" commit -qm "$1"
+  git -C "$WORK" rev-parse HEAD
+}
+C1="$(commit c1 1)"
+C2="$(commit c2 2)"
+git -C "$WORK" checkout -q -b side
+C3="$(commit c3 3)"
+git -C "$WORK" checkout -q main
+
+# A fresh app repo in a folder with a space, and its "GitHub". The app folder is
+# a git repo itself, so a git command in a wrong folder would answer for it.
+start() { # test name
+  NAME="$1"
+  T="$(mktemp -d "$ROOT/case.XXXX")"
+  REMOTE="$T/remote.git"
+  git clone -q --bare "$WORK" "$REMOTE"
+  APP="$T/my app"
+  D="$APP/apps/health_campaign_field_worker_app/assets/configs"
+  mkdir -p "$APP/tools/release" "$(dirname "$D")"
+  git init -q "$APP"
+  git -C "$APP" commit -q --allow-empty -m app
+  cp "$SCRIPT" "$APP/tools/release/get_settings.sh" 2>/dev/null
+}
+
+pin() { # commit [branch]
+  printf '{\r\n  "repo": "%s",\r\n  "branch": "%s",\r\n  "commit": "%s"\r\n}\r\n' \
+    "$REMOTE" "${2:-main}" "$1" >"$APP/tools/release/settings-pin.json"
+}
+
+run() { OUT="$(bash "$APP/tools/release/get_settings.sh" "$@" 2>&1)"; CODE=$?; }
+head_is() { [[ "$(git -C "$D" rev-parse HEAD)" == "$1" ]]; }
+
+check() { # what, then the condition as a command
+  local what="$1"; shift
+  if "$@"; then PASS=$((PASS + 1)); else
+    FAIL=$((FAIL + 1)); echo "FAIL: $NAME: $what (exit $CODE: $OUT)"
+  fi
+}
+ok() { check "exit 0" test "$CODE" -eq 0; }
+stops() { # part of the message
+  check "exit 1" test "$CODE" -eq 1
+  check "says '$1'" grep -qF -- "$1" <<<"$OUT"
+}
+
+moves() {
+start "no folder: cloned at the pin, not at the newest commit"
+pin "$C1"; run
+ok; check "at the pin" head_is "$C1"
+
+start "an empty folder is filled"
+pin "$C1"; mkdir "$D"; run
+ok; check "at the pin" head_is "$C1"
+
+start "moves forward and back"
+pin "$C1"; run; pin "$C2"; run
+ok; check "forward" head_is "$C2"
+pin "$C1"; run
+ok; check "back" head_is "$C1"
+
+start "a branch that is newer than the clone, and back again"
+pin "$C1"; run
+git -C "$WORK" push -q "$REMOTE" side:later
+git -C "$D" update-ref -d refs/remotes/origin/side
+pin "$C3" later; run
+ok; check "at the pin" head_is "$C3"
+pin "$C2"; run
+ok; check "back on main" head_is "$C2"
+
+start "already at the pin: the branch stays checked out"
+pin "$C2"; git clone -q "$REMOTE" "$D"; run
+ok; check "still on main" test "$(git -C "$D" symbolic-ref --short HEAD)" = main
+
+start "git will not overwrite a new file outside json"
+pin "$C1"; run; echo mine >"$D/mdms_out/c2.txt"; pin "$C2"; run
+stops "could not move"; check "file kept" grep -q mine "$D/mdms_out/c2.txt"
+check "not moved" head_is "$C1"
+
+start "git will not overwrite a file outside json that it ignores"
+pin "$C1"; run; echo c2.txt >"$D/.git/info/exclude"; echo mine >"$D/mdms_out/c2.txt"; pin "$C2"; run
+stops "could not move"; check "file kept" grep -q mine "$D/mdms_out/c2.txt"
+}
+
+only_look() {
+start "--check"
+pin "$C1"; run --check
+stops "get_settings.sh"; check "made nothing" test ! -e "$D"
+run; run --check
+ok
+mv "$REMOTE" "$REMOTE.off"; run --check
+ok; mv "$REMOTE.off" "$REMOTE"
+pin "$C2"; run --check
+stops "${C1:0:9}"; stops "${C2:0:9}"; stops "get_settings.sh"
+check "not moved" head_is "$C1"
+
+}
+
+stops_in() { # mode
+  mode="$1"
+  start "changed file ${mode:-move}"
+  pin "$C1"; run; echo '{"v": 9}' >"$D/json/A.json"
+  [[ -n "$mode" ]] || pin "$C2"
+  run $mode
+  stops "json/A.json"; check "change kept" grep -q 9 "$D/json/A.json"
+  check "not moved" head_is "$C1"
+
+  start "changed file outside json ${mode:-move}"
+  pin "$C1"; run; echo mine >"$D/mdms_out/notes.txt"; run $mode
+  stops "mdms_out/notes.txt"; check "change kept" grep -q mine "$D/mdms_out/notes.txt"
+
+  start "new file in json ${mode:-move}"
+  pin "$C1"; run; echo '{}' >"$D/json/my new.json"
+  [[ -n "$mode" ]] || pin "$C2"
+  run $mode
+  stops "my new.json"; check "file kept" test -f "$D/json/my new.json"
+  check "not moved" head_is "$C1"
+
+  start "new file in json that git ignores ${mode:-move}"
+  pin "$C1"; run; echo '*.bak' >"$D/.git/info/exclude"; echo x >"$D/json/A.bak"; run $mode
+  stops "A.bak"; check "file kept" test -f "$D/json/A.bak"
+
+  start "new file outside json does not reach the APK: no stop ${mode:-move}"
+  pin "$C1"; run; echo x >"$D/mdms_out/new.json"; run $mode
+  ok; check "file kept" test -f "$D/mdms_out/new.json"
+
+  start "folder is not a git clone ${mode:-move}"
+  pin "$C1"; mkdir -p "$D/json"; echo mine >"$D/json/A.json"; run $mode
+  stops "not a git clone"; check "file kept" grep -q mine "$D/json/A.json"
+
+  # Git then answers for the app repo around the folder, which would be moved.
+  start "a broken .git folder ${mode:-move}"
+  pin "$C1"; git -C "$APP" add tools; git -C "$APP" commit -qm tools
+  git -C "$APP" update-ref refs/remotes/origin/main HEAD
+  APP_HEAD="$(git -C "$APP" rev-parse HEAD)"; mkdir -p "$D/.git"; run $mode
+  stops "not a git clone"
+  check "app repo not moved" test "$(git -C "$APP" rev-parse HEAD)" = "$APP_HEAD"
+  check "app files kept" test -f "$APP/tools/release/get_settings.sh"
+
+  for flag in --skip-worktree --assume-unchanged; do
+    start "a change that git was told to hide, $flag ${mode:-move}"
+    pin "$C1"; run; git -C "$D" update-index $flag json/A.json; echo '{"v": 9}' >"$D/json/A.json"
+    [[ -n "$mode" ]] || pin "$C2"
+    run $mode
+    stops "json/A.json"; check "change kept" grep -q 9 "$D/json/A.json"
+  done
+
+  for bad in "" "${C1:0:9}" "$C1; echo hi" main; do
+    start "bad commit '$bad' in the pin file ${mode:-move}"
+    pin "$bad"; run $mode
+    stops "settings-pin.json"; check "made nothing" test ! -e "$D"
+  done
+
+  start "no pin file ${mode:-move}"
+  run $mode
+  stops "settings-pin.json"; check "made nothing" test ! -e "$D"
+}
+
+github() {
+start "a commit that is not on GitHub is not left behind"
+pin "$C1"; run
+echo '{"v": 7}' >"$D/json/A.json"; git -C "$D" commit -qam mine; MINE="$(git -C "$D" rev-parse HEAD)"
+pin "$C2"; run
+stops "not on GitHub"; check "not moved" head_is "$MINE"
+
+start "the pin is only on this machine"
+pin "$C1"; run
+echo '{"v": 7}' >"$D/json/A.json"; git -C "$D" commit -qam mine; MINE="$(git -C "$D" rev-parse HEAD)"
+pin "$MINE"; run
+stops "Push the settings commit"
+
+start "the pin is not known anywhere"
+pin "$C1"; run; pin 1234567890123456789012345678901234567890; run
+stops "Push the settings commit"; check "not moved" head_is "$C1"
+
+start "the pin is on another branch than the file says"
+pin "$C1"; run; pin "$C3" main; run
+stops "Push the settings commit"; check "not moved" head_is "$C1"
+
+start "GitHub does not answer"
+pin "$C1"; run; pin "$C2"; mv "$REMOTE" "$REMOTE.off"; run
+stops "Could not get"; check "not moved" head_is "$C1"
+
+start "GitHub does not answer, no folder yet"
+pin "$C1"; mv "$REMOTE" "$REMOTE.off"; run
+stops "Could not"
+
+start "a wrong option moves nothing"
+pin "$C1"; run; pin "$C2"; run --chek
+stops "--chek"; check "not moved" head_is "$C1"
+run --check extra
+stops "option"
+
+}
+
+# Each group in its own process: about three times faster.
+i=0
+for group in moves only_look "stops_in ''" "stops_in --check" github; do
+  i=$((i + 1))
+  ( eval "$group"; echo "$PASS $FAIL" >"$ROOT/result.$i" ) &
+done
+wait
+for n in 1 2 3 4 5; do
+  read -r p f 2>/dev/null <"$ROOT/result.$n" || { echo "FAIL: group $n did not finish"; p=0 f=1; }
+  PASS=$((PASS + p)) FAIL=$((FAIL + f))
+done
+echo "$PASS passed, $FAIL failed"
+[[ "$FAIL" -eq 0 ]]

@@ -4,8 +4,8 @@
 //
 // A finding fails the test unless known_findings.txt lists it with a reason; a
 // listed finding that no longer occurs also fails, so the list only shrinks.
-// known_findings.txt belongs to the config branch named in its header: run
-// with the config clone on that branch.
+// known_findings.txt belongs to the settings commit in
+// tools/release/settings-pin.json: run with the config clone at that commit.
 //
 // Run from the app folder (apps/health_campaign_field_worker_app): the paths
 // below are relative to it.
@@ -19,6 +19,7 @@ import 'flow_config_lint.dart';
 
 const _configDir = 'assets/configs/json';
 const _configGitHead = 'assets/configs/.git/HEAD';
+const _pinFile = '../../tools/release/settings-pin.json';
 const _knownFile = 'test/config_lint/known_findings.txt';
 const _executorFile = '../../packages/digit_flow_builder/lib/action_handler/'
     'executors/transformer_executor.dart';
@@ -80,6 +81,22 @@ void main() {
     expect(hasConfigs, isTrue,
         reason: '$_configDir is empty: clone the config repo there first. '
             'The APK cannot be built without it either.');
+  });
+
+  test('settings folder is at the commit in tools/release/settings-pin.json',
+      () {
+    final pin = (jsonDecode(File(_pinFile).readAsStringSync())
+        as Map<String, dynamic>)['commit'];
+    // Without a clone of its own, git would answer for the app repo.
+    final git = File(_configGitHead).existsSync()
+        ? Process.runSync('git', ['-C', 'assets/configs', 'rev-parse', 'HEAD'])
+        : null;
+    final head = git?.exitCode == 0 ? '${git!.stdout}'.trim() : 'not a clone';
+    expect(head, pin,
+        reason: 'assets/configs is at $head, but settings-pin.json says $pin. '
+            'Run tools/release/get_settings.sh, or put the new commit in '
+            'settings-pin.json. Fix this first: with other settings, the '
+            'findings below are not about this app.');
   });
 
   test('the engine context keys can be read from the executor source', () {

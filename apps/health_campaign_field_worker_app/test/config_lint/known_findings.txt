@@ -1,6 +1,6 @@
 # Known findings of the flow config lint (flow_configs_quality_test.dart).
-# Config branch: feat/smc-mc-base-apk-updates-tech-debts. This list is per config branch: with the config
-# clone on another branch, expect new and stale lines that are not regressions.
+# This list belongs to the settings commit in tools/release/settings-pin.json: with the config
+# clone at another commit, expect new and stale lines that are not regressions.
 # Format: rule | file | where | detail | reason (reason >= 20 characters).
 # A line whose finding no longer occurs fails the test: delete it when the
 # config is fixed. config-file-name and config-json-invalid cannot be listed.
