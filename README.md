@@ -53,6 +53,8 @@ The high-level architecture of the app is divided into three core parts:
 
 -   **Dio**: HTTP client for network communication.
 
+To set up a machine and build an APK, see [docs/release/SETUP.md](docs/release/SETUP.md).
+
 --------
 
 ✨ Design Considerations
