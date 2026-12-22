@@ -109,6 +109,45 @@ dev_dependencies:
   hrk_flutter_test_batteries: ^0.8.0
   chopper_generator: ^6.0.0
 
+# The packages of this repo. Listed here, not in pubspec_overrides.yaml, so that a
+# clean checkout resolves them. A local pubspec_overrides.yaml still wins over this
+# list; `flutter pub get --enforce-lockfile` stops when its result differs.
+dependency_overrides:
+  attendance_management:
+    path: ../../packages/attendance_management
+  dart_mappable_builder:
+    path: ../../packages/dart_mappable_builder
+  digit_crud_bloc:
+    path: ../../packages/digit_crud_bloc
+  digit_data_converter:
+    path: ../../packages/digit_data_converter
+  digit_data_model:
+    path: ../../packages/digit_data_model
+  digit_dss:
+    path: ../../packages/digit_dss
+  digit_flow_builder:
+    path: ../../packages/digit_flow_builder
+  digit_forms_engine:
+    path: ../../packages/digit_forms_engine
+  digit_formula_parser:
+    path: ../../packages/digit_formula_parser
+  digit_location_tracker:
+    path: ../../packages/digit_location_tracker
+  digit_scanner:
+    path: ../../packages/digit_scanner
+  digit_showcase:
+    path: ../../packages/digit_showcase
+  survey_form:
+    path: ../../packages/survey_form
+  sync_service:
+    path: ../../packages/sync_service
+  transit_post:
+    path: ../../packages/transit_post
+  digit_firebase_services:
+    path: ../../packages/digit_firebase_services
+  digit_analytics:
+    path: ../../packages/digit_analytics
+
 flutter_icons:
   android: "ic_launcher"
   ios: true
