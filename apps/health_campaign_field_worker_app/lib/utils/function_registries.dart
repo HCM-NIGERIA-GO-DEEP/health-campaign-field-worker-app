@@ -636,7 +636,7 @@ class FunctionRegistries {
     // not show as received stock. Other report types (dispatch/returned/
     // damaged/loss) never carry an ACCEPTED status and are left unfiltered.
     // args: [records, dateFieldKey, reportType?] e.g. (StockModel, 'dateOfEntry', navigation.reportType)
-    FunctionRegistry.register('filterRecordsInCurrentCycle',
+    FunctionRegistry.register('filterRecordsWithinCurrentCycle',
         (args, stateData) {
       if (args.isEmpty || args.first == null) return <dynamic>[];
       final records = args.first;

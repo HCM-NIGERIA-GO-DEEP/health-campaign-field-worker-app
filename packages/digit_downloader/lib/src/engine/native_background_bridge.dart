@@ -155,7 +155,7 @@ class NativeBackgroundBridge {
           bytesReceived: event['bytesReceived'] as int? ?? 0,
           totalBytes: event['totalBytes'] as int? ?? 0,
         );
-      case 'storageFull':
+      case 'insufficientStorage':
         return DownloadInsufficientStorage(
           neededBytes: (event['neededBytes'] as num?)?.toInt(),
           availableBytes: (event['availableBytes'] as num?)?.toInt(),
