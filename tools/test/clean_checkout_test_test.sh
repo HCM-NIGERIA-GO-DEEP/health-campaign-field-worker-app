@@ -41,16 +41,22 @@ case "$1" in
     sed 's/$/\r/' assets/configs/json/A.json >"$in/A.json"
     [[ -z "${FAKE_OTHER:-}" ]] || echo other >"$in/A.json"
     [[ -z "${FAKE_EXTRA:-}" ]] || echo x >"$in/B.json"
+    [[ -z "${FAKE_ZIP:-}" ]] || { mv "$out" build/in; "$SYSTEMROOT/System32/tar.exe" --format zip -cf "$out" -C build/in "${in#"$out/"}/A.json"; }
     exit 0 ;;
 esac
 EOF
-# The fake APK is a folder.
+# The fake APK is a folder. With FAKE_ZIP, it is a real zip file.
 cat >"$ROOT/bin/unzip" <<'EOF'
 #!/usr/bin/env bash
-case "$1" in
-  -Z1) cd "$2" && find . -type f | sed 's#^\./##' ;;
-  -p) cat "$2/$3" ;;
+case "$*" in
+  "-Z1 "*) cd "$2" && find . -type f | sed 's#^\./##' ;;
+  "-P x -p "*) cat "$4/$5" ;;
 esac
+EOF
+# With BASH_ENV=$ROOT/no_unzip, no script finds an unzip: as in Git for Windows 2.56.1.
+cat >"$ROOT/no_unzip" <<'EOF'
+command() { [[ "$*" != *unzip* ]] && builtin command "$@"; }
+unzip() { return 127; }
 EOF
 cat >"$ROOT/sdk/build-tools/34.0.0/aapt2" <<'EOF'
 #!/usr/bin/env bash
@@ -79,7 +85,7 @@ start() { # name, [key folder]
   export SEEN="$T/seen" TMPDIR="$T/tmp"
   mkdir -p "$TMPDIR" "$R/tools/release" "$R/$APP/android/app" "$(dirname "$KEY")"
   cp "$SCRIPT" "$R/tools/release/clean_checkout_test.sh"
-  cp "$HERE/../release/get_settings.sh" "$R/tools/release/"
+  cp "$HERE/../release/get_settings.sh" "$HERE/../release/read_zip.sh" "$R/tools/release/"
   pin "$PIN"
   printf '{\n  "flutter": "3.22.2"\n}\n' >"$R/.fvmrc"
   echo lock >"$R/$APP/pubspec.lock"
@@ -188,6 +194,15 @@ refusals() {
   start "wrong option"; run --tets; refuses "unknown option '--tets'"
 }
 
+no_unzip() {
+  start "nothing can read a zip file"
+  export BASH_ENV="$ROOT/no_unzip" SYSTEMROOT= # without SYSTEMROOT, the tar.exe of Windows is not found
+  run --build; refuses "--build needs unzip: nothing here can read a zip file."
+  run; passes # only --build needs it
+}
+tar_reads() { start "without unzip, $1"; BASH_ENV="$ROOT/no_unzip" FAKE_ZIP=yes run --build; passes; }
+tar_of_windows() { only_on_windows tar_reads "the tar.exe of Windows reads the APK"; }
+
 from_a_git_hook() { # git then says which repo to use, and that is the one of the developer
   start "started from a git hook"
   local branch; branch="$(git -C "$R" symbolic-ref HEAD)"
@@ -196,7 +211,8 @@ from_a_git_hook() { # git then says which repo to use, and that is the one of th
   check "the developer is still on the branch" test "$(git -C "$R" symbolic-ref HEAD)" = "$branch"
 }
 
-groups="from_a_git_hook all_good short_key_paths full_key_paths steps_can_fail tests_can_fail build_can_fail refusals"
+groups="from_a_git_hook all_good short_key_paths full_key_paths steps_can_fail tests_can_fail build_can_fail refusals
+  no_unzip tar_of_windows"
 for group in $groups; do
   ( $group; echo "$PASS $FAIL" >"$ROOT/result.$group" ) &
 done

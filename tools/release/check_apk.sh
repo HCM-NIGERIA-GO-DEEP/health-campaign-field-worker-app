@@ -34,6 +34,7 @@ ON_GITHUB=HCM-NIGERIA-GO-DEEP/health-campaign-field-worker-app
 CHECKS=8
 source "$REPO/tools/github_publish.sh" || stop "There is no tools/github_publish.sh"
 set +e # that file switches it on, but a check that fails must not end this script
+source "$REPO/tools/release/read_zip.sh" || stop "There is no tools/release/read_zip.sh"
 
 save=no
 if [[ "${1:-}" == --save ]]; then
@@ -76,10 +77,8 @@ awk -F= '/^[ \t]*(#|$)/ { next } !/^[A-Z0-9_]+=/ || seen[$1]++ { bad = 1 } END {
 
 no_apk="This file is not an APK, or it cannot be read"
 [[ -f "$apk" ]] || stop "There is no such APK. Build it first"
-command -v unzip || stop "There is no 'unzip' here"
-# If an entry of the APK is locked, unzip asks for a password in the terminal, and waits. So it gets one.
-unzip() { command unzip -P x "$@"; }
-cp "$apk" app.apk && command unzip -Z1 app.apk >names && grep -qxF AndroidManifest.xml names || stop "$no_apk"
+can_read_zip || stop "There is no 'unzip' here"
+cp "$apk" app.apk && zip_names app.apk >names && grep -qxF AndroidManifest.xml names || stop "$no_apk"
 
 if [[ -z "${BUILD_TOOLS:-}${ANDROID_HOME:-}${ANDROID_SDK_ROOT:-}" ]]; then
   ANDROID_HOME="$(sed -nE 's/^sdk\.dir=(.*[^[:space:]])[[:space:]]*$/\1/p' "$REPO/$APP/android/local.properties" |
@@ -112,7 +111,7 @@ read_key() { # sets fingerprint. Empty: the signature is not valid, or there is 
   fingerprint="$(AAPT2=made_up identity | sed -n 4p)"
   [[ "$fingerprint" =~ ^[0-9a-f]{64}$ ]] || fingerprint=""
 }
-read_dotenv() { unzip -p app.apk "$IN_APK/.env" | sed $'1s/^\xef\xbb\xbf//' >dotenv; } # a byte order mark: the app drops it too
+read_dotenv() { zip_file app.apk "$IN_APK/.env" | sed $'1s/^\xef\xbb\xbf//' >dotenv; } # a byte order mark: the app drops it too
 
 only_one() { # pattern: prints the one text in the compiled code that fits it
   local found; found="$(grep -aoE "$1" libapp.so | sort -u)"
@@ -125,7 +124,7 @@ only_one() { # pattern: prints the one text in the compiled code that fits it
 alone() { grep -aqF -- "$(printf "\\x$(printf %x $((128 + 2 * ${#1})))")$1" libapp.so; }
 read_firebase() { # sets app_id, api_key and project. If they are not right: problem
   local bucket sender
-  unzip -p app.apk lib/arm64-v8a/libapp.so >libapp.so || { problem="no 64-bit code"; return 1; }
+  zip_file app.apk lib/arm64-v8a/libapp.so >libapp.so || { problem="no 64-bit code"; return 1; }
   app_id="$(only_one '1:[0-9]{6,}:android:[0-9a-f]{16,}')" && api_key="$(only_one 'AIza[0-9A-Za-z_-]{35}')" &&
     bucket="$(only_one '[a-z0-9-]+\.(appspot\.com|firebasestorage\.app)')" ||
     { problem="not one app ID, API key and bucket"; return 1; }
@@ -249,7 +248,7 @@ answered() { # key: its first value, because the whole answer can be one long li
 commit="" # stays empty when the APK does not have one single commit
 check_commit() {
   local stamp changes head text line='([0-9a-f]{40}) ([0-9]+)'
-  stamp="$(unzip -p app.apk assets/build_stamp.txt | tr -d '\r')" ||
+  stamp="$(zip_file app.apk assets/build_stamp.txt | tr -d '\r')" ||
     { result COMMIT FAIL "built before the stamp existed, commit not known"; return; }
   [[ "$stamp" != *=none* ]] || { result COMMIT FAIL "git did not answer during the build"; return; }
   [[ "$stamp" =~ ^start=$line$'\n'end=$line$ ]] || { result COMMIT FAIL "the stamp is not readable"; return; }
@@ -295,7 +294,7 @@ check_config() {
   comm -3 in_apk in_commit | tr -d '\t' >differs
   while IFS= read -r f; do
     # Line ends can differ: Windows checkouts change them.
-    cmp -s <(unzip -p app.apk "$IN_APK/assets/configs/$f" | tr -d '\r') \
+    cmp -s <(zip_file app.apk "$IN_APK/assets/configs/$f" | tr -d '\r') \
       <(git -C "$CONFIG" show "$pin:$f" | tr -d '\r') || echo "$f" >>differs
   done < <(comm -12 in_apk in_commit)
   if [[ -s differs ]]; then

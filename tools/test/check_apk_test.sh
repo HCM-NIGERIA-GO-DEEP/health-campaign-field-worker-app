@@ -4,9 +4,10 @@
 #   bash tools/test/check_apk_test.sh
 set -uo pipefail
 [[ "${BASH_VERSINFO[0]}" -ge 5 ]] || { echo "This needs bash 5. On a Mac: brew install bash" >&2; exit 2; }
-command -v unzip >/dev/null || { echo "This needs unzip" >&2; exit 2; }
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$HERE/../release/read_zip.sh"
+can_read_zip || { echo "This needs unzip" >&2; exit 2; }
 SCRIPT="${CHECK_APK:-$HERE/../release/check_apk.sh}"
 APP=apps/health_campaign_field_worker_app
 ONLINE=HCM-NIGERIA-GO-DEEP/health-campaign-field-worker-app
@@ -135,6 +136,14 @@ EOF
 chmod +x "$ROOT"/bin/* "$ROOT"/sdk/build-tools/*/*
 export PATH="$ROOT/bin:$PATH" ONLINE
 
+# All tools that the command needs, but no unzip: as in Git for Windows 2.56.1.
+mkdir "$ROOT/few"
+for tool in awk bash cat cmp comm cp curl cut date dirname git grep mktemp od paste rm sed sha256sum sort tail tr wc; do
+  printf '#!%s\nexec "%s" "$@"\n' "$BASH" "$(type -P "$tool")" >"$ROOT/few/$tool"
+done
+chmod +x "$ROOT/few"/*
+NO_UNZIP="PATH=$ROOT/few"
+
 # The config repo, the app repo with the config clone in it, and the values file.
 git init -q "$ROOT/config"
 mkdir "$ROOT/config/json"
@@ -150,6 +159,7 @@ mkdir -p "$BASE/tools/release" "$BASE/$APP/android"
 git init -q "$BASE"
 cp "$HERE/../github_publish.sh" "$BASE/tools/"
 cp "$SCRIPT" "$BASE/tools/release/check_apk.sh"
+cp "$HERE/../release/read_zip.sh" "$BASE/tools/release/"
 printf '%s\n' "$APP/assets/configs/" tools/apk-values.env build/ local.properties >"$BASE/.gitignore"
 git -C "$BASE" add -A
 git -C "$BASE" commit -qm "no config commit yet"
@@ -372,20 +382,17 @@ no_apk() {
 }
 
 no_tools() {
-  local tool
   start no_publish_script own; rm "$R/tools/github_publish.sh"; apk
   could_not_start "There is no tools/github_publish.sh"
+  start no_zip_script own; rm "$R/tools/release/read_zip.sh"; apk
+  could_not_start "There is no tools/release/read_zip.sh"
   start no_sdk own; old_report; apk ANDROID_HOME=
   could_not_start "No Android build tools. Set ANDROID_HOME"
   start wrong_sdk; apk "ANDROID_HOME=$T"
   could_not_start "No Android build tools. Set ANDROID_HOME"
   start half_of_the_tools; mkdir "$T/bt"; cp "$TOOLS/aapt2" "$T/bt/"; apk "BUILD_TOOLS=$T/bt"
   could_not_start "No Android build tools. Set ANDROID_HOME"
-  start no_unzip; mkdir "$T/few"
-  for tool in bash git dirname rm mktemp tr grep awk; do
-    printf '#!%s\nexec "%s" "$@"\n' "$BASH" "$(type -P "$tool")" >"$T/few/$tool"
-  done
-  chmod +x "$T/few"/*; old_report; apk "PATH=$T/few"
+  start no_unzip; old_report; apk "$NO_UNZIP" SYSTEMROOT= # so the tar.exe of Windows is not found
   could_not_start "There is no 'unzip' here"
   start no_java; old_report; apk FAKE_SIGNER=no_java
   could_not_start "apksigner does not start. It needs Java: set JAVA_HOME to your JDK folder (flutter doctor -v shows it)"
@@ -466,11 +473,48 @@ temporary_folder() {
   could_not_start "There is no temporary folder"
 }
 
+fake_tar() { # lines of a script. With SYSTEMROOT=$T, it runs in the place of the tar.exe of Windows
+  mkdir "$T/System32"; printf '%s\n' "#!$BASH" "$@" >"$T/System32/tar.exe"; chmod +x "$T/System32/tar.exe"
+}
+
 asks_nothing() { # a question is not on the screen, and the command waits for ever
-  start asks_nothing; mkdir "$T/bin" # unzip asks for a password, if an entry of the APK is locked
-  printf '#!%s\n[[ "$1" == -Z1 || "$1" == -P ]] || exit 9\nexec "%s" "$@"\n' "$BASH" "$(type -P unzip)" >"$T/bin/unzip"
-  chmod +x "$T/bin/unzip"; apk "PATH=$T/bin:$PATH" <<<"an answer"
+  # unzip and tar.exe ask for a password, if an entry of the APK is locked.
+  if command -v unzip >/dev/null; then
+    start unzip_asks_nothing; mkdir "$T/bin"
+    printf '#!%s\n[[ "$1" == -Z1 || "$1" == -P ]] || exit 9\nexec "%s" "$@"\n' "$BASH" "$(type -P unzip)" >"$T/bin/unzip"
+    chmod +x "$T/bin/unzip"; apk "PATH=$T/bin:$PATH" <<<"an answer"
+    check "exit 0" test "$CODE" -eq 0
+  fi
+  windows || return 0
+  start tar_asks_nothing
+  fake_tar '[[ "$1" == -tf || "$1" == --passphrase ]] || exit 9' "exec '$SYSTEMROOT/System32/tar.exe' \"\$@\""
+  apk "$NO_UNZIP" "SYSTEMROOT=$T" <<<"an answer"
   check "exit 0" test "$CODE" -eq 0
+}
+
+without_unzip() { # the tar.exe of Windows reads the APK then, and the results must be the same
+  local json="$IN_APK/assets/configs/json"
+  windows || return 0
+  start without_unzip; apk "$NO_UNZIP"
+  check "exit 0" test "$CODE" -eq 0
+  says "Passed. demo-uat 2.2.130 (130): 8 of 8 checks."
+  # The grep and sed of Git Bash would hide a Windows line end.
+  check "no Windows line ends" lacks "$(PATH="$ROOT/few" zip_names "$APK" | od -c)" '\r'
+  start faults_without_unzip
+  faults() { rm "$IN_APK/.env"; mv "$json/A.json" "$json/-n \$w.json"; echo '{}' >"$json/B.json"; }
+  change_apk faults; apk "$NO_UNZIP"; only SERVER CONFIG
+  result SERVER FAIL "no .env in the APK"
+  result CONFIG FAIL "differs from ${PIN:0:9}: -n _w.json, A.json, B.json"
+  start half_without_unzip; head -c 700 "$ROOT/good.apk" >"$APK"; apk "$NO_UNZIP"
+  could_not_start "This file is not an APK"
+  # For tar.exe alone, the next two are good files.
+  start no_last_byte_without_unzip; head -c -1 "$ROOT/good.apk" >"$APK"; apk "$NO_UNZIP"
+  could_not_start "This file is not an APK"
+  start no_middle_without_unzip; { head -c 300 "$ROOT/good.apk"; tail -c +401 "$ROOT/good.apk"; } >"$APK"; apk "$NO_UNZIP"
+  could_not_start "This file is not an APK"
+  start tar_cannot_read_a_name # it leaves that name out, and ends with 1
+  fake_tar 'echo AndroidManifest.xml' 'exit 1'; apk "$NO_UNZIP" "SYSTEMROOT=$T"
+  could_not_start "This file is not an APK"
 }
 
 package() {
@@ -753,6 +797,7 @@ report() {
 stopped_by_hand() {
   local signal pid i
   export STARTED="$ROOT/started"
+  trap - INT # this case runs in the background, and bash 5.3 lets each program there ignore Ctrl-C
   for signal in INT TERM; do
     start "stopped_by_$signal"; old_report; rm -f "$STARTED"
     set -m # an own group of processes, as in a terminal
@@ -856,7 +901,7 @@ the_search_for_private_values() { # finds each of them, also in capital letters
 
 # Each test has its own folder, so some can run side by side.
 TESTS=(all_good wrong_options no_values no_apk no_tools finds_the_sdk finds_the_apk on_windows windows_line_ends
-  byte_order_mark from_a_git_hook git_config_is_broken temporary_folder asks_nothing
+  byte_order_mark from_a_git_hook git_config_is_broken temporary_folder asks_nothing without_unzip
   package version key server empty_in_the_file updates_off firebase firebase_of_two_projects
   firebase_not_one_of_each commit uncommitted commit_on_github config config_commit_not_known
   config_commit_without_files source_checks strange_answers report stopped_by_hand save

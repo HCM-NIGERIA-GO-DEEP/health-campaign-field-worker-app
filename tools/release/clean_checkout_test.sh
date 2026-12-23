@@ -29,6 +29,8 @@ done
 
 key=""
 if [[ "$build" == yes ]]; then
+  source "$REPO/tools/release/read_zip.sh" && can_read_zip ||
+    die "--build needs unzip: nothing here can read a zip file."
   for f in .env android/key.properties; do
     [[ -f "$REPO/$APP/$f" ]] || die "--build needs $APP/$f. See docs/release/SETUP.md."
   done
@@ -130,11 +132,11 @@ apk_settings() {
   local settings="$new/$APP/assets/configs" inside=assets/flutter_assets/assets/configs files f
   files="$(git -C "$settings" ls-tree -r --name-only HEAD json/ | sort)"
   [[ -n "$files" ]] || { echo "The config commit has no json files."; return 1; }
-  diff <(unzip -Z1 "$apk" | sed -n "s#^$inside/##p" | sort) <(echo "$files") ||
+  diff <(zip_names "$apk" | sed -n "s#^$inside/##p" | sort) <(echo "$files") ||
     { echo "The APK has other config files than the commit."; return 1; }
   while read -r f; do
     # Line endings can differ: Windows checkouts change them.
-    cmp <(unzip -p "$apk" "$inside/$f" | tr -d '\r') <(git -C "$settings" show "HEAD:$f" | tr -d '\r') || return 1
+    cmp <(zip_file "$apk" "$inside/$f" | tr -d '\r') <(git -C "$settings" show "HEAD:$f" | tr -d '\r') || return 1
   done <<<"$files"
 }
 

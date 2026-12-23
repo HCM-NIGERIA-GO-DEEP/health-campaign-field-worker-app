@@ -54,6 +54,11 @@ jobs:
           bad=0
           for test in tools/test/*_test.sh; do
             echo "== $test"
-            bash "$test" || bad=1
+            bash "$test" 2>&1 | tee "$RUNNER_TEMP/test.log" && continue
+            bad=1
+            # So the reason is also on the page of the run, not only in the log.
+            why="$(grep -am 5 FAIL "$RUNNER_TEMP/test.log" || tail -n 5 "$RUNNER_TEMP/test.log")"
+            why="${why//'%'/%25}" why="${why//$'\r'/%0D}"
+            echo "::error title=$test::${why//$'\n'/%0A}"
           done
           exit "$bad"

@@ -49,8 +49,14 @@ exit 7
 EOF
   cat >"$T/bin/unzip" <<'EOF'
 #!/usr/bin/env bash
+[[ "$*" == "-P x -p build/app/outputs/flutter-apk/app-release.apk assets/flutter_assets/.env" ]] || exit 10
 [[ -f "$FAKE_ENV" ]] || exit 11
 cat "$FAKE_ENV"
+EOF
+  # With BASH_ENV=$T/no_unzip, no script finds an unzip: as in Git for Windows 2.56.1.
+  cat >"$T/no_unzip" <<'EOF'
+command() { [[ "$*" != *unzip* ]] && builtin command "$@"; }
+unzip() { return 127; }
 EOF
   cat >"$T/build-tools/aapt2" <<'EOF'
 #!/usr/bin/env bash
@@ -77,8 +83,9 @@ setup_case() {
   unset FIRST_RELEASE FAKE_SECOND_SIGNER FAKE_VERSION_NAME
   export REQUIRED=no LOCK_HOME=no
   : >"$CALLS"
-  mkdir -p "$T/repo/tools" "$T/repo/apps/health_campaign_field_worker_app/build/app/outputs/flutter-apk" "$FIXTURES"
+  mkdir -p "$T/repo/tools/release" "$T/repo/apps/health_campaign_field_worker_app/build/app/outputs/flutter-apk" "$FIXTURES"
   cp "$SCRIPT" "$T/repo/tools/github_publish.sh"
+  cp "$HERE/../release/read_zip.sh" "$T/repo/tools/release/"
   printf 'GITHUB_TOKEN=github_pat_test\r\n' >"$T/repo/tools/secrets.env"
   APK="$T/repo/apps/health_campaign_field_worker_app/build/app/outputs/flutter-apk/app-release.apk"
   printf 'fake apk bytes' >"$APK"
@@ -386,6 +393,43 @@ test_apk_without_env() {
   rm "$FAKE_ENV"
   run
   expect_stop "APK without a .env" "no bundled .env"
+}
+
+test_nothing_can_read_a_zip_file() {
+  setup_case
+  # Without SYSTEMROOT, the tar.exe of Windows is not found.
+  BASH_ENV="$T/no_unzip" SYSTEMROOT= SKIP_BUILD=no FLUTTER=true run
+  expect_stop "nothing can read a zip file" "Nothing here can read a zip file. Install unzip."
+  [[ ! -s "$CALLS" && "$OUTPUT" != *Building* ]] && check "  ... before the build and before any request" ok ||
+    check "  ... before the build and before any request" bad
+}
+
+test_tar_of_windows_reads_the_apk() {
+  local tar="${SYSTEMROOT:-}/System32/tar.exe" ok=bad
+  [[ -x "$tar" ]] || return 0
+  setup_case
+  mkdir -p "$T/in/assets/flutter_assets"; mv "$FAKE_ENV" "$T/in/assets/flutter_assets/.env"
+  "$tar" --format zip -cf "$APK" -C "$T/in" assets/flutter_assets/.env
+  BASH_ENV="$T/no_unzip" run
+  [[ $STATUS -eq 0 ]] && called PATCH && grep -qF '"tenantId": "ng"' "$UPLOADED/manifest.json" && ok=ok
+  check "without unzip, the tar.exe of Windows reads the APK" "$ok"
+}
+
+test_functions_without_main() { # a dry run loads the script, and calls its functions one by one
+  local ok=bad
+  setup_case
+  mkdir "$T/work"
+  OUTPUT=$(
+    exec 2>&1
+    source "$SCRIPT"
+    cd "$T/repo/apps/health_campaign_field_worker_app"
+    PATH="$T/bin:$PATH" WORK_DIR="$T/work" AAPT2="$BUILD_TOOLS/aapt2" APKSIGNER="$BUILD_TOOLS/apksigner"
+    read_apk_identity
+    echo "repo: $APK_REPO"
+  )
+  STATUS=$?
+  [[ "$OUTPUT" == "repo: egov/hcm-releases" ]] && ok=ok
+  check "loaded with source, it reads the APK without main" "$ok"
 }
 
 test_two_signers() {

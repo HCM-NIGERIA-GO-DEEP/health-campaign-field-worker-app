@@ -24,6 +24,7 @@
 #                      this APK's version code. no (default): an earlier
 #                      requirement is kept. clear: removes it.
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/release/read_zip.sh"
 
 APK_PATH="build/app/outputs/flutter-apk/app-release.apk"
 API="https://api.github.com"
@@ -126,7 +127,7 @@ read_apk_identity() {
   [[ "$APK_CERT" =~ ^[0-9a-f]{64}$ ]] || die "Could not read the signing certificate digest."
 
   env_file="$WORK_DIR/apk.env"
-  unzip -p "$APK_PATH" assets/flutter_assets/.env >"$env_file" 2>/dev/null || die "The APK has no bundled .env."
+  zip_file "$APK_PATH" assets/flutter_assets/.env >"$env_file" 2>/dev/null || die "The APK has no bundled .env."
   APK_REPO=$(env_value UPDATE_RELEASE_REPO "$env_file")
   APK_BASE_URL=$(env_value BASE_URL "$env_file")
   APK_TENANT_ID=$(env_value TENANT_ID "$env_file")
@@ -471,6 +472,7 @@ main() {
   # A mistyped REQUIRED stops here, not after the build.
   required_choice "${REQUIRED:-}" >/dev/null
   lock_choice "${LOCK_HOME:-}" >/dev/null
+  can_read_zip || die "Nothing here can read a zip file. Install unzip."
 
   WORK_DIR=$(mktemp -d)
   MANIFEST_PATH="$WORK_DIR/manifest.json"
