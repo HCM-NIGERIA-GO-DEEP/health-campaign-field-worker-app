@@ -1,0 +1,11 @@
+# Commits fix_ledger must never list as "missing" - one sha (>= 7 chars) per line.
+# These are campaign-identity commits: they belong to exactly one campaign and
+# must NOT be propagated (package name, application id/label, firebase id,
+# hardcoded tenant campaign ids). '#' starts a comment.
+# Applies to whichever repo you point the tool at; shas are commit-specific.
+
+a9eef7d46                                 # package name org.egov.borno + firebase id
+6cd69acd3a82c95a167922523b198066c0c4fc13  # application ID and label (health campaign app)
+de2c47212855698629ffafaa9f7c1034b541276a  # application ID and label for Kogi
+6dc5a707f                                 # hardcoded ri campaign id (plateau tenant)
+5cc5c47a3656de17065775f5bf3f48e8aef62a94  # application ID and label for Oyo

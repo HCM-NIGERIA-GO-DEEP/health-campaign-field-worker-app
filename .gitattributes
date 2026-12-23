@@ -1,2 +1,4 @@
 # Windows checkouts must keep LF in shell scripts: bash cannot run CRLF ones.
 *.sh text eol=lf
+# When two people add a line at the same time, both lines stay, without a conflict.
+tools/fix_ledger/decisions.md text eol=lf merge=union

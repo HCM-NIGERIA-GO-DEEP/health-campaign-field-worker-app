@@ -98,6 +98,36 @@ GitHub runs the same command after each push to this branch, and also the tests 
 [Actions page](https://github.com/HCM-NIGERIA-GO-DEEP/health-campaign-field-worker-app/actions) and next to the commit:
 green is good, red shows the check that failed. GitHub does not stop a push with a problem.
 
+## Fixes of other branches
+
+```bash
+bash tools/ci/missing_fixes.sh
+```
+
+This shows the changes of `azm-develop`, `smc-nmep-develop`, `smc-mc-develop` and `smc-mc-base` (in the config
+`feat/smc-mc-base`) that this branch does not have, in the app and in the config. It needs the network, and it changes no
+branch and no file of yours. Run it before you repair something, because another branch can have the fix already, and run
+it before a release. GitHub does not show this report yet. That comes when the first decisions are in the list.
+
+Decide on each line below "New" once, for the whole team. `git show <number>` shows the change. For a line that starts
+with "Config", run it in `apps/health_campaign_field_worker_app/assets/configs`.
+
+1. Copy the line to the end of [decisions.md](../../tools/fix_ledger/decisions.md). Do not type it.
+2. Write the decision in it. "later": we want it, or it is not decided yet. "not needed": we have it in another form, or
+   it is not for us.
+3. Write a short reason, and commit the file.
+
+The list is public: no names of people, no addresses, no passwords, and nothing about an open security problem. Is the
+change a security fix? Then take it now. A line with "later" would tell everybody that the problem is still open.
+
+To take a change, use `git cherry-pick <number>`. For the config, also follow "Change the config" below: a change counts
+only when `settings-pin.json` names a commit that has it. Most lines with "later" then leave the report by themselves. A
+line stays when you changed the cherry-pick or wrote the repair yourself, or when the lines next to the change are
+different here. Then change it to "not needed", with the reason "already here as <number of our commit>".
+
+`NOT CHECKED` means that a branch was not compared, so it can have new fixes. The report says why. The command does not
+look at campaign branches and ITN branches.
+
 ## Change the config
 
 `get_settings.sh` puts the config at a commit, not on a branch. So go to the branch first:
