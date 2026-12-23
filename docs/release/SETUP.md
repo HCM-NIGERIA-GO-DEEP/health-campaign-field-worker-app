@@ -11,10 +11,11 @@ If a step stops with a message that you cannot solve, tell the team, so that we 
 | Java | 17, not newer: Gradle 7.4 cannot run on a newer one. Flutter takes the Java of Android Studio first, and a new Android Studio has a newer one. If `flutter doctor -v` does not show 17, install JDK 17 and run `flutter config --jdk-dir <its folder>` |
 | Android SDK | Platform 34 and the command line tools. Accept the licences with `flutter doctor --android-licenses` |
 | Git | Any recent version. Windows: 2.40 or newer |
+| Bash | 5. Windows: it comes with Git. Mac: `brew install bash` |
 
 `flutter doctor` must show no problem for Flutter and for the Android toolchain.
 
-## 2. Code and screen settings
+## 2. Code and config
 
 ```bash
 git clone https://github.com/HCM-NIGERIA-GO-DEEP/health-campaign-field-worker-app.git
@@ -25,7 +26,7 @@ bash tools/release/get_settings.sh
 
 That is the branch of the Bauchi UAT test release. For another release, ask the person who makes the releases.
 
-The screen settings (what each screen shows) are in a repo of their own. The last command puts them in
+The config (the JSON files that say what each screen shows) is in a repo of its own. The last command puts it in
 `apps/health_campaign_field_worker_app/assets/configs`, at the commit in
 [settings-pin.json](../../tools/release/settings-pin.json). It stops when that folder has unsaved work.
 
@@ -82,12 +83,27 @@ bash tools/release/clean_checkout_test.sh --tests --build
 This clones the current commit into a new folder, and installs, tests and builds it there. Each line must start with
 `PASS`. It takes about 20 minutes, and longer the first time. It does not test changes that you did not commit.
 
-## Change the screen settings
+## Check before you push
 
-`get_settings.sh` puts the settings at a commit, not on a branch. So go to the branch first:
+```bash
+bash tools/ci/check.sh
+```
 
-1. In `apps/health_campaign_field_worker_app/assets/configs`: `git checkout <branch in settings-pin.json> && git pull`.
+This checks the config, the install, the code and all tests in your folder, with the changes that you did not commit.
+It takes 5 to 15 minutes. It goes on after a failure where it can, so that you see more than one problem at once. Push when it ends with
+`All checks passed.`
+
+GitHub runs the same command after each push to this branch, and also the tests of our scripts. So after a change in
+`tools/`, run its test too, for example `bash tools/test/ci_check_test.sh`. The result is on the
+[Actions page](https://github.com/HCM-NIGERIA-GO-DEEP/health-campaign-field-worker-app/actions) and next to the commit:
+green is good, red shows the check that failed. GitHub does not stop a push with a problem.
+
+## Change the config
+
+`get_settings.sh` puts the config at a commit, not on a branch. So go to the branch first:
+
+1. In `apps/health_campaign_field_worker_app/assets/configs`: `git fetch && git checkout <branch in settings-pin.json> && git pull`.
 2. Make the change, commit it and push it.
 3. Put the new commit (`git rev-parse HEAD` in that folder) in `tools/release/settings-pin.json`, and commit that file in
    the app repo.
-4. Run `flutter test test/config_lint` in the app folder.
+4. Check before you push, as above.
