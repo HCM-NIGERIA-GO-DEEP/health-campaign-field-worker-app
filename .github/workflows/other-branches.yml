@@ -1,6 +1,8 @@
-# Tests tools/fix_ledger after each push to the CI branch or to a demo branch.
-# That tool shows the changes of other branches that we do not have. You start
-# it with: bash tools/ci/missing_fixes.sh
+# Tests two tools after each push to the CI branch or to a demo branch:
+# - tools/fix_ledger shows the changes of other branches that we do not have.
+#   You start it with: bash tools/ci/missing_fixes.sh
+# - tools/server_config compares the config on the server with ours.
+#   You start it with: dart tools/server_config/check.dart
 # The logs are public. This workflow has no secrets and builds no APK.
 name: Other branches
 
@@ -20,7 +22,7 @@ concurrency:
 
 jobs:
   tool:
-    name: Tests of the tool
+    name: Tests of the tools
     strategy:
       fail-fast: false
       matrix:
@@ -35,7 +37,24 @@ jobs:
       - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           flutter-version-file: .fvmrc
-      - name: Test
+      - name: Changes of other branches
         shell: bash
         working-directory: tools/fix_ledger
         run: dart pub get --enforce-lockfile && dart analyze && dart test && bash test/missing_fixes_test.sh
+      - name: Config on the server
+        if: ${{ !cancelled() }} # also when the tests above failed
+        shell: bash
+        run: |
+          code=0
+          dart analyze tools/server_config || code=1
+          for t in tools/server_config/*_test.dart; do
+            echo "== $t"
+            dart "$t" 2>&1 | tee "$RUNNER_TEMP/test.log" && continue
+            code=1
+            # So the reason is also on the page of the run, not only in the log.
+            why="$(grep -a -A 3 -m 5 FAILED "$RUNNER_TEMP/test.log" || tail -n 5 "$RUNNER_TEMP/test.log")"
+            why="${why:-The program ended before its last test.}"
+            why="${why//'%'/%25}" why="${why//$'\r'/%0D}"
+            echo "::error title=$t::${why//$'\n'/%0A}"
+          done
+          exit "$code"

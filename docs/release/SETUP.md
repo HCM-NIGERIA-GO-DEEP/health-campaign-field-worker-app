@@ -115,7 +115,7 @@ it with the APK.
 - `SOURCE` needs a finished green run on GitHub, see "Check before you push".
 - The command needs Java. If it does not find it, set `JAVA_HOME` to your JDK folder. `flutter doctor -v` shows that folder.
 - It does not look at the other lines of `.env`, at the Flutter version, and at the config on the server. Phones use that
-  config first.
+  config first, see "Compare the config on the server".
 
 **The first time**, the command needs to know the right values of the state. Take them from an APK that phones already
 run, not from the APK that you want to check:
@@ -183,3 +183,61 @@ look at campaign branches and ITN branches.
 3. Put the new commit (`git rev-parse HEAD` in that folder) in `tools/release/settings-pin.json`, and commit that file in
    the app repo.
 4. Check before you push, as above.
+5. When phones have an app with this commit, compare the config on the server as described below. If the module has no
+   line in part 2 and 3, put it on the server. Then save the answer of the server again and compare once more. Until then
+   phones keep the config that is on the server.
+
+## Compare the config on the server
+
+Phones use the config on the server first. They use the copy in the APK only for a module that they never got from the
+server. This command shows where the server is different from the config of one app:
+
+```bash
+dart tools/server_config/check.dart --app <app commit> <saved answer>
+```
+
+- **App commit:** the one that phones run now. The report of "Check your APK" names it.
+- **Saved answer:** send the search below to the server of the app, and save the whole answer to a file outside of the
+  repo. This file is private: do not send it by chat or email.
+
+```text
+POST <server>/mdms-v2/v2/_search
+
+{
+  "RequestInfo": {"authToken": "<token>"},
+  "MdmsCriteria": {
+    "tenantId": "<tenant>",
+    "schemaCode": "HCM-ADMIN-CONSOLE.FormConfig",
+    "filters": {"project": "<campaign ID>"},
+    "limit": 100
+  }
+}
+```
+
+Without `limit` the server gives only 10 records. Without `filters` it gives the records of all campaigns: then the command
+lists them, and you add `--project <campaign ID>`.
+
+It takes less than a minute, and it changes nothing on the server and none of your files. The report has no private
+values, so you can send it. It is in `apps/health_campaign_field_worker_app/build/server-config/report.md`. Send this
+file, not the text on the screen: the screen also shows the campaign ID and the tenant.
+
+| Part of the report | What it means | What to do |
+| --- | --- | --- |
+| 1. Not on the server yet | The server has an older version. The report names the commits that are missing there | Put the module on the server, but only if it has no line in part 2 and 3: a paste replaces all screens of a module |
+| 2. Only on the server | Somebody changed it on the server. It is in no commit | Take the change into our config first, or decide to drop it. Only then paste our file |
+| 3. Same as another commit | The server has the version of another branch, or one that is newer than this app | Find out which one is right |
+| 4. Does not fit the app | The server asks for something that this app does not have, or has a screen twice | Correct the config, or wait until phones have an app with it. If the screen is also in part 1, our file repairs it |
+
+More words in the report:
+
+- `(partly there)`: some places of this screen are as in our config, some are older. The report shows them below "Partly
+  there". Look at them before you paste: somebody can also have removed something on the server.
+- `(see part 2)`: this screen is older, and somebody also changed it on the server.
+- `NOT RUN`: this module was not compared, for example because it is not in the saved file.
+- `This answer may be cut off`: the file has exactly 10 or 100 records. Search again with a higher `limit`, if yours was
+  not higher already.
+
+In a script: the command ends with 0 if there is nothing to look at, with 1 if there is something, and with 2 if it could
+not compare.
+
+Our config repo is public. So never take names of people, phone numbers or other private texts from the server into it.
