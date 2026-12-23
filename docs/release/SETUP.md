@@ -83,6 +83,52 @@ bash tools/release/clean_checkout_test.sh --tests --build
 This clones the current commit into a new folder, and installs, tests and builds it there. Each line must start with
 `PASS`. It takes about 20 minutes, and longer the first time. It does not test changes that you did not commit.
 
+## Check your APK
+
+An APK does not show what it was made from. This command reads the finished APK and says it. Use it before you send an
+APK to other people:
+
+```bash
+bash tools/release/check_apk.sh bauchi-uat 2.2.130+130
+```
+
+Give the state and the version of your build command. Without a file name it takes the APK of the last release build.
+For another file, add its name at the end. Do not change files or the branch while a build runs, because the APK gets
+the commit before the build ends.
+
+It checks the package, version, signing key, server, Firebase project, app commit and config, and if GitHub shows the
+commit as green. It takes less than a minute. The report is next to the APK and has no private values, so you can send
+it with the APK.
+
+| Result | What to do |
+| --- | --- |
+| `Passed.` | Nothing. The last line of the report says what was not checked |
+| `Not passed.` | Do not publish this APK. Look at the lines with `FAIL`, correct the problem and build again. If the only problem is `not on GitHub, push it`, you do not need a new build: push the commit to this branch or to `ci-demo/<name>`, wait for the green run, and run the command again |
+| `Not passed yet.` | A check could not run. Look at the lines with `NOT RUN`, do what they say, and run the command again. You do not need a new build |
+
+- `COMMIT` passes only when all your changes in `apps/` and `packages/` are committed and pushed. An old
+  `pubspec_overrides.yaml` in the app folder counts as a change too. Does it say that your folder is at another commit?
+  Then this can be an older APK, because a build that fails leaves the old file there.
+- `SERVER` fails when the app folder has more files like `.env-prod`. The build packs them all, and everybody who has the
+  APK can read them. Move them out of the app folder and build again.
+- `CONFIG` needs the config commit in your config folder. Is it missing? Run `git fetch` there.
+- `SOURCE` needs a finished green run on GitHub, see "Check before you push".
+- The command needs Java. If it does not find it, set `JAVA_HOME` to your JDK folder. `flutter doctor -v` shows that folder.
+- It does not look at the other lines of `.env`, at the Flutter version, and at the config on the server. Phones use that
+  config first.
+
+**The first time**, the command needs to know the right values of the state. Take them from an APK that phones already
+run, not from the APK that you want to check:
+
+```bash
+bash tools/release/check_apk.sh --save bauchi-uat <APK that phones already run>
+```
+
+This writes them to `tools/apk-values.env`. That file is private: do not send it by chat or email. Git ignores it. It has
+one part for each state and environment, and you can change a value there by hand. Does the command say
+`Not in this APK: UPDATE_RELEASE_REPO`? Then that APK has no updates inside the app. If your new APKs have them, write the
+repo into that line.
+
 ## Check before you push
 
 ```bash

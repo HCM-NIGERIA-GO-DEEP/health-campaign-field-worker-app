@@ -94,6 +94,34 @@ android {
     }
 }
 
+// Writes the commit into each APK, for tools/release/check_apk.sh. Never stops a build.
+def gitLines = { String... args ->
+    def git = new ProcessBuilder(['git', '--no-optional-locks', '-C', rootDir.path] + args.toList())
+    // Set in a git hook: git would then answer for another repo.
+    git.environment().keySet().removeAll { it.startsWith('GIT_') }
+    def p = git.start()
+    def out = new StringBuffer()
+    p.waitForProcessOutput(out, new StringBuffer())
+    if (p.exitValue() != 0) throw new IOException('git failed')
+    out.toString().readLines()
+}
+def sourceState = {
+    try {
+        // ':/' counts from the top of the repo. Without it git says 0 here.
+        def changed = gitLines('status', '--porcelain', '--untracked-files=all', '--', ':/apps', ':/packages')
+        def hidden = gitLines('ls-files', '-v', '--', ':/apps', ':/packages').findAll { it ==~ /[a-zS].*/ }
+        def override = new File(rootDir, '../pubspec_overrides.yaml').exists() ? 1 : 0
+        "${gitLines('rev-parse', 'HEAD')[0]} ${changed.size() + hidden.size() + override}"
+    } catch (ignored) { 'none' }
+}
+def stampStart = sourceState()
+tasks.whenTaskAdded { task ->
+    // The target folder is not known before the task runs.
+    if (task.name.startsWith('copyFlutterAssets')) task.doLast {
+        new File(task.destinationDir, 'build_stamp.txt').text = "start=$stampStart\nend=${sourceState()}\n"
+    }
+}
+
 // Exclude sqlite3_flutter_libs since sqlcipher_flutter_libs is used as a drop-in replacement
 // Both share the same Android package (eu.simonbinder.sqlite3_flutter_libs) causing duplicate class errors
 configurations.all {

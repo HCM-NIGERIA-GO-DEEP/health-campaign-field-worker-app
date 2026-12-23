@@ -1,0 +1,882 @@
+#!/usr/bin/env bash
+# Runs tools/release/check_apk.sh on small APKs, with a fake aapt2, apksigner
+# and curl. Needs no Android tools, Java, key or network. All values are made up.
+#   bash tools/test/check_apk_test.sh
+set -uo pipefail
+[[ "${BASH_VERSINFO[0]}" -ge 5 ]] || { echo "This needs bash 5. On a Mac: brew install bash" >&2; exit 2; }
+command -v unzip >/dev/null || { echo "This needs unzip" >&2; exit 2; }
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT="${CHECK_APK:-$HERE/../release/check_apk.sh}"
+APP=apps/health_campaign_field_worker_app
+ONLINE=HCM-NIGERIA-GO-DEEP/health-campaign-field-worker-app
+unset $(git rev-parse --local-env-vars) # set in a git hook: these tests would then write to that repo
+unset ANDROID_HOME ANDROID_SDK_ROOT JAVA_HOME BUILD_TOOLS
+# The space is on purpose. No text may show a folder, and each one has this name in it.
+ROOT="$(mktemp -d "${TMPDIR:-/tmp}/hcm-private-folder XXXXXX")" || exit 2
+trap 'rm -rf "${ROOT:?}"' EXIT
+export GIT_CONFIG_GLOBAL="$ROOT/gitconfig" GIT_CONFIG_NOSYSTEM=1
+git config --global user.name t
+git config --global user.email t@example.org
+git config --global core.safecrlf false
+git config --global core.excludesFile /dev/null # else your own ignore list keeps files out of the fake APKs
+export GIT_TEMPLATE_DIR="$ROOT/no_template" # else each repo gets 14 example files
+mkdir "$GIT_TEMPLATE_DIR"
+
+# The values of two states. The keys are made here, because GitHub reports
+# each text in a public repo that looks like a Google key.
+repeat() { printf "$1%.0s" $(seq "$2"); }
+PACKAGE=org.example.one
+VERSION=2.2.130 NUMBER=130
+CERT="$(repeat a1 32)" CERT_2="$(repeat b2 32)"
+URL=https://server-one.example.invalid/ URL_2=https://server-two.example.invalid/
+TENANT=tenantone TENANT_2=tenanttwo
+ENVIRONMENT=ENVONE ENVIRONMENT_2=ENVTWO
+UPDATES=owner-one/updates-one UPDATES_2=owner-two/updates-two
+PROJECT=project-one PROJECT_2=project-two
+SENDER=111111111111 SENDER_2=222222222222
+APP_ID="1:$SENDER:android:$(repeat c3 11)" APP_ID_2="1:$SENDER_2:android:$(repeat d4 11)"
+API_KEY="AIza$(repeat K 35)" API_KEY_2="AIza$(repeat L 35)"
+PERSON="CN=Some Person"  # apksigner shows the owner of a key
+ADDRESS=203.0.113.7      # GitHub shows your network address in an error
+PRIVATE=("$CERT" "$CERT_2" server-one server-two "$TENANT" "$TENANT_2" "$ENVIRONMENT" "$ENVIRONMENT_2"
+  "$UPDATES" "$UPDATES_2" "$PROJECT" "$PROJECT_2" "$SENDER" "$SENDER_2" "$API_KEY" "$API_KEY_2"
+  "$PERSON" "$ADDRESS" hcm-private-folder)
+
+# Each fake also says private things on both channels, as the real ones do.
+mkdir -p "$ROOT/bin" "$ROOT/sdk/build-tools/9.0.0" "$ROOT/sdk/build-tools/34.0.0" "$ROOT/tmp" "$ROOT/apk"
+TOOLS="$ROOT/sdk/build-tools/34.0.0"
+export CERT PACKAGE VERSION NUMBER NOISE="${PRIVATE[*]}"
+cat >"$TOOLS/aapt2" <<'EOF'
+#!/usr/bin/env bash
+echo "$0 $PWD $NOISE" >&2
+[[ "$*" == "dump badging app.apk" && -f app.apk ]] || exit 9
+[[ "${FAKE_AAPT2:-}" != fails ]] || { echo "app.apk: error in $PWD"; exit 1; }
+echo "package: name='${FAKE_PACKAGE:-$PACKAGE}' versionCode='${FAKE_NUMBER:-$NUMBER}' versionName='${FAKE_VERSION:-$VERSION}' platformBuildVersionName='14'"
+echo "a file: $PWD/app.apk $NOISE"
+EOF
+cat >"$TOOLS/apksigner" <<'EOF'
+#!/usr/bin/env bash
+echo "$0 $PWD $NOISE" >&2
+! read -r || exit 9 # the real one is a .bat file on Windows: after Ctrl-C it asks a question, and waits
+[[ "${FAKE_SIGNER:-}" != no_java ]] || exit 1
+[[ "$1" != --version ]] || { echo "0.9 $NOISE"; exit 0; }
+[[ "$*" == "verify --print-certs app.apk" && -f app.apk ]] || exit 9
+case "${FAKE_SIGNER:-}" in
+  broken) echo "DOES NOT VERIFY"; echo "ERROR: $PWD/app.apk $NOISE"; exit 1 ;;
+  two) echo "Signer #2 certificate SHA-256 digest: $(sed s/a1/b2/g <<<"$CERT")" ;;
+  slow) # Java ends in this way, so bash does not see that it was stopped
+    sleep 30 & trap 'kill $!; exit 130' INT TERM; echo started >"$STARTED"; wait ;;
+esac
+echo "Signer #1 certificate DN: CN=Some Person"
+echo "Signer #1 certificate SHA-256 digest: ${FAKE_CERT:-$CERT}"
+EOF
+printf '#!/usr/bin/env bash\nexit 9\n' | tee "$ROOT/sdk/build-tools/9.0.0/aapt2" >"$ROOT/sdk/build-tools/9.0.0/apksigner"
+# FAKE_COMMIT and FAKE_RUN: a HTTP number, or for a run the word that GitHub says.
+cat >"$ROOT/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+echo "$PWD $NOISE" >&2
+out="" url="" format="" limit=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o) out="$2"; shift ;;
+    -w) format="$2"; shift ;;
+    --max-time) limit="$2"; shift ;;
+    -H) shift ;;
+    http*) url="$1" ;;
+  esac
+  shift
+done
+[[ "$limit" -gt 0 ]] || exit 2 # without a limit, a bad network can hold the command for ever
+number() { printf '%s' "${format//'%{http_code}'/$1}"; }
+echo "$url" >>"$CALLS"
+R="https://api.github.com/repos/$ONLINE"
+runs="$R/actions/workflows/source-checks.yml/runs?head_sha="
+sha="${url#"$runs"}" sha="${sha%%&*}"
+answer() { # HTTP number, body
+  printf '%s\n' "$2" | if [[ -n "${FAKE_ONE_LINE:-}" ]]; then tr -d '\n'; else cat; fi >"$out"; number "$1"
+  [[ "$1" != 000 ]] || exit 7
+  exit 0
+}
+run() { # status, conclusion: as GitHub writes it, the run first and then other links
+  answer 200 "{
+  \"total_count\": 1,
+  \"workflow_runs\": [
+    {
+      \"id\": 7, \"display_title\": \"say \\\"conclusion\\\": \\\"success\\\"\",
+      \"head_sha\": \"${FAKE_SHA:-$sha}\",
+      \"status\": \"$1\",
+      \"conclusion\": $2,
+      \"html_url\": \"${FAKE_LINK:-https://github.com/$ONLINE/actions/runs/7}\",
+      \"actor\": { \"html_url\": \"https://github.com/some-person\" }
+    }
+  ]
+}"
+}
+error="{ \"message\": \"API rate limit exceeded for 203.0.113.7\", \"status\": \"success\", \"conclusion\": \"success\" }"
+case "$url" in
+  "$R/commits/"*)
+    [[ "${FAKE_COMMIT:-200}" != cut ]] || { echo '{' >"$out"; number 200; exit 28; }
+    answer "${FAKE_COMMIT:-200}" "$error" ;;
+  "$runs"*)
+    case "${FAKE_RUN:-success} ${url#"$runs$sha"}" in
+      [0-9][0-9][0-9]\ *) answer "$FAKE_RUN" "$error" ;;
+      "no_run &"* | in_progress*"&status=completed&per_page=1" | strange_status*"&status=completed&per_page=1")
+        answer 200 '{ "total_count": 0, "workflow_runs": [] }' ;;
+      "in_progress &per_page=1") run in_progress null ;;
+      "strange_status &per_page=1") run "$NOISE" null ;;
+      "not_json "*) answer 200 "<html>$NOISE</html>" ;;
+      *"&status=completed&per_page=1") run completed "\"${FAKE_RUN:-success}\"" ;;
+      *) answer 400 "$error" ;;
+    esac ;;
+  *) answer 400 "$error" ;;
+esac
+EOF
+chmod +x "$ROOT"/bin/* "$ROOT"/sdk/build-tools/*/*
+export PATH="$ROOT/bin:$PATH" ONLINE
+
+# The config repo, the app repo with the config clone in it, and the values file.
+git init -q "$ROOT/config"
+mkdir "$ROOT/config/json"
+printf '{\n  "A": 1\n}\n' >"$ROOT/config/json/A.json"
+printf '{\r\n  "B": 1\r\n}\r\n' >"$ROOT/config/json/B.json" # some are saved with Windows line ends
+echo "not in the APK" >"$ROOT/config/README.md"
+git -C "$ROOT/config" add -A
+git -C "$ROOT/config" commit -qm config
+PIN="$(git -C "$ROOT/config" rev-parse HEAD)"
+
+BASE="$ROOT/my repo"
+mkdir -p "$BASE/tools/release" "$BASE/$APP/android"
+git init -q "$BASE"
+cp "$HERE/../github_publish.sh" "$BASE/tools/"
+cp "$SCRIPT" "$BASE/tools/release/check_apk.sh"
+printf '%s\n' "$APP/assets/configs/" tools/apk-values.env build/ local.properties >"$BASE/.gitignore"
+git -C "$BASE" add -A
+git -C "$BASE" commit -qm "no config commit yet"
+OLD="$(git -C "$BASE" rev-parse HEAD)"
+printf '{\n  "repo": "x",\n  "commit": "%s"\n}\n' "$PIN" >"$BASE/tools/release/settings-pin.json"
+git -C "$BASE" add -A
+git -C "$BASE" commit -qm app
+COMMIT="$(git -C "$BASE" rev-parse HEAD)"
+git clone -q "$ROOT/config" "$BASE/$APP/assets/configs"
+
+part() { # name of the part, [line that is different]
+  local line
+  echo "[$1]"
+  for line in "PACKAGE=\"$PACKAGE\"" "KEY_SHA256=\"$CERT\"" "BASE_URL=\"$URL\"" "TENANT_ID=\"$TENANT\"" \
+    "ENV_NAME=\"$ENVIRONMENT\"" "UPDATE_RELEASE_REPO=\"$UPDATES\"" "FIREBASE_PROJECT=\"$PROJECT\"" \
+    "FIREBASE_APP_ID=\"$APP_ID\"" "FIREBASE_API_KEY=\"$API_KEY\""; do
+    [[ "${line%%=*}" != "${2%%=*}" ]] || line="$2"
+    echo "$line"
+  done
+}
+{ part other-uat "PACKAGE=org.example.two"
+  part demo-uat x
+  printf '\n  \n# BASE_URL="%s"\n\t# by hand\n' "$URL_2"
+  part windows-uat x | sed 's/$/\r/'
+  part package-differs PACKAGE=org.example.two
+  part key-differs "KEY_SHA256=$CERT_2"
+  part url-differs "BASE_URL=$URL_2"
+  part tenant-differs "TENANT_ID=$TENANT_2"
+  part env-differs "ENV_NAME=${ENVIRONMENT,,}"
+  part updates-differ "UPDATE_RELEASE_REPO=$UPDATES_2"
+  part updates-off 'UPDATE_RELEASE_REPO=""'
+  part empty-lines x | sed -E 's/^(BASE_URL|TENANT_ID|ENV_NAME|UPDATE_RELEASE_REPO)=.*/\1=""/'
+  part project-differs "FIREBASE_PROJECT=$PROJECT_2"
+  part app-id-differs "FIREBASE_APP_ID=$APP_ID_2"
+  part api-key-differs "FIREBASE_API_KEY=$API_KEY_2"
+  part key-by-hand "KEY_SHA256=$(sed 's/../&: /g' <<<"${CERT^^}")"
+  part space-in-front x; echo " [next-uat]"
+  part no-equals x; echo "BASE_URL $URL_2"
+  part key-twice x; echo "TENANT_ID=$TENANT_2"
+  echo "[empty-uat]"
+  part twice-uat x; part twice-uat x
+  echo "[Not A Part $URL]"
+} >"$BASE/tools/apk-values.env"
+
+# The files in a good APK. A test changes a copy of them.
+IN_APK=assets/flutter_assets
+mkdir -p "$ROOT/apk/$IN_APK/assets/configs" "$ROOT/apk/lib/arm64-v8a"
+echo x >"$ROOT/apk/AndroidManifest.xml"
+cp -r "$ROOT/config/json" "$ROOT/apk/$IN_APK/assets/configs/"
+printf 'start=%s 0\nend=%s 0\n' "$COMMIT" "$COMMIT" >"$ROOT/apk/assets/build_stamp.txt"
+dotenv() { # url, tenant, environment, update repo
+  printf '# Server\r\n#BASE_URL="%s"\r\nBASE_URL="%s"\r\nTENANT_ID="%s"\r\nENV_NAME="%s"\r\nUPDATE_RELEASE_REPO="%s" \r\n' \
+    "$URL_2" "$@"
+}
+dotenv "$URL" "$TENANT" "$ENVIRONMENT" "$UPDATES" >"$ROOT/apk/$IN_APK/.env"
+echo x >"$ROOT/apk/$IN_APK/_env.json" # not an .env file
+code() { # app ID, sender ID, API key, project, bucket: the texts in compiled code
+  local text n
+  printf 'ELF\0\1\2\r\n'
+  for text in "$@" "$3"; do # a value can be there more than once
+    # As Dart writes a text: 2 x its length, 7 bits in a byte, 128 more in the last one.
+    n=$((2 * ${#text}))
+    [[ "$n" -lt 128 ]] || { printf "\\x$(printf %x $((n % 128)))"; n=$((n / 128)); }
+    printf "\\x$(printf %x $((n + 128)))%s" "$text"
+  done
+}
+code "$APP_ID" "$SENDER" "$API_KEY" "$PROJECT" "$PROJECT.appspot.com" >"$ROOT/apk/lib/arm64-v8a/libapp.so"
+
+make_apk() { # folder with the files, name of the APK: a real zip file
+  local git=(git --git-dir="$T/zip" --work-tree="$1" -c core.autocrlf=false)
+  git init -q --bare "$T/zip"
+  "${git[@]}" add -A && "${git[@]}" archive --format=zip -o "$2" "$("${git[@]}" write-tree)"
+}
+
+PASS=0 FAIL=0
+start() { # name, ["own" for an own copy of the repo]
+  NAME="$1" CODE="" OUT="" REPORT=""
+  T="$(mktemp -d "$ROOT/case.XXXX")" || exit # after Ctrl-C, for example
+  R="$BASE" APK="$T/my app.apk"
+  export CALLS="$T/calls" TMPDIR="$T/tmp"
+  mkdir "$TMPDIR"; : >"$CALLS"
+  cp "$ROOT/good.apk" "$APK"
+  [[ "${2:-}" != own ]] || { R="$T/own repo"; cp -r "$BASE" "$R"; }
+}
+change_apk() { # command that runs in a copy of the files of the good APK
+  cp -r "$ROOT/apk/." "$T/in"
+  change_apk_again "$@"
+}
+change_apk_again() { # command that runs in that copy
+  (cd "$T/in" && "$@") && make_apk "$T/in" "$APK"
+}
+with_code() { code "$@" >"$T/code"; change_apk cp "$T/code" lib/arm64-v8a/libapp.so; }
+stamp() { # start, end
+  printf 'start=%s\nend=%s\n' "$@" >"$T/stamp"
+  change_apk cp "$T/stamp" assets/build_stamp.txt
+}
+old_report() { echo "**Passed.** of an old run" >"$APK.report.md"; }
+private_in() { # text: prints the first private value in it
+  local text="${1,,}" value
+  for value in "${PRIVATE[@]}"; do
+    [[ "$text" != *"${value,,}"* ]] || { echo "$value"; return 0; }
+  done
+  return 1
+}
+check() { # what, command
+  local what="$1"; shift
+  if "$@"; then PASS=$((PASS + 1)); else
+    FAIL=$((FAIL + 1)); echo "FAIL: $NAME: $what (exit $CODE: $OUT)"
+  fi
+}
+run_in() { # folder, then variables and arguments of the command
+  local folder="$1" vars=(); shift
+  while [[ "${1:-}" == *=* ]]; do vars+=("$1"); shift; done
+  [[ "${vars[*]}" == *BUILD_TOOLS=* || "${vars[*]}" == *ANDROID_* ]] || vars+=("BUILD_TOOLS=$TOOLS")
+  OUT="$(cd "$folder" && env "${vars[@]}" bash "$R/tools/release/check_apk.sh" "$@" 2>&1)"; CODE=$?
+  REPORT="$(cat "$APK.report.md" 2>/dev/null)"
+  check "shows nothing private" test -z "$(private_in "$OUT$REPORT")"
+  check "sends nothing private" test -z "$(private_in "$(cat "$CALLS")")"
+  check "leaves no temporary folder" test -z "$(ls -A "$TMPDIR")"
+}
+run() { run_in "$T" "$@"; }
+apk() { run "$@" demo-uat "$VERSION+$NUMBER" "$APK"; }
+has() { [[ "$1" == *"$2"* ]]; }
+lacks() { [[ "$1" != *"$2"* ]]; }
+says() { check "says '$1'" has "$OUT" "$1"; }
+never_says() { check "never says '$1'" lacks "$OUT$REPORT" "$1"; }
+result() { # ID, PASS / FAIL / NOT RUN, [text]
+  local line
+  printf -v line '%-8s %-9s %s' "$2" "$1" "${3:-}"
+  check "$1 is $2${3:+: $3}" has "$OUT" "$line"
+  check "$1 is $2 in the report${3:+: $3}" has "$REPORT" "- $2 \`$1\`: ${3:-}"
+}
+
+asked_about() { # commit: GitHub got these two questions, and no other
+  check "asks about ${1:0:9}" test "$(cat "$CALLS")" = "https://api.github.com/repos/$ONLINE/commits/$1
+https://api.github.com/repos/$ONLINE/actions/workflows/source-checks.yml/runs?head_sha=$1&status=completed&per_page=1"
+}
+
+IDS="PACKAGE VERSION KEY SERVER FIREBASE COMMIT CONFIG SOURCE"
+only() { # the IDs that do not pass; all others pass
+  local id
+  check "exit 1" test "$CODE" -eq 1
+  for id in $IDS; do [[ " $* " == *" $id "* ]] || result "$id" PASS; done
+}
+could_not_start() { # text
+  check "exit 2" test "$CODE" -eq 2
+  says "$1"
+  check "no report" test ! -e "$APK.report.md"
+  check "asked nothing" test ! -s "$CALLS"
+}
+
+all_good() {
+  local day; day="$(date +%Y-%m-%d)"
+  start all_good; apk
+  check "exit 0" test "$CODE" -eq 0
+  result PACKAGE PASS "$PACKAGE"
+  result VERSION PASS "2.2.130 (130)"
+  result KEY PASS "the key of demo-uat"
+  result SERVER PASS "fits demo-uat"; never_says "no updates"
+  result FIREBASE PASS "fits demo-uat"
+  result COMMIT PASS "${COMMIT:0:9}, nothing uncommitted"; never_says "Your folder"
+  result CONFIG PASS "2 files, as in config commit ${PIN:0:9}"
+  result SOURCE PASS "green, https://github.com/$ONLINE/actions/runs/7"
+  says "Passed. demo-uat 2.2.130 (130): 8 of 8 checks."
+  says "Report: my app.apk.report.md"
+  check "first line of the report" test "${REPORT%%$'\n'*}" = "**Passed.** demo-uat 2.2.130 (130): 8 of 8 checks."
+  check "file and size" has "$REPORT" "\`my app.apk\`, $(wc -c <"$APK" | tr -d ' ') bytes"
+  check "SHA-256" has "$REPORT" "$(sha256sum <"$APK" | cut -d' ' -f1)"
+  check "date" grep -qE "Checked: ($day|$(date +%Y-%m-%d)) " "$APK.report.md"
+  check "what is not checked" has "$REPORT" \
+    "Not checked: other lines of .env, the Flutter version, and the config on the server. Phones use that config first."
+  asked_about "$COMMIT"
+}
+
+wrong_options() {
+  start wrong_options
+  local args
+  for args in "" "demo-uat" "demo-uat 2.2.130" "demo-uat 2.2.130+" "demo-uat +130" "demo-uat 2.2.x+130" "demo-uat 2.2.130+13a" \
+    "demo-uat 2.2.130+130 a.apk b.apk" "Demo 2.2.130+130" "a/../b 2.2.130+130" "--fast 2.2.130+130" \
+    "--save" "--save demo-uat" "--save Demo a.apk" "--save demo-uat a.apk b.apk"; do
+    run $args
+    could_not_start "Use: check_apk.sh <state> <name>+<number> [APK]"
+    says "check_apk.sh --save <state> <APK"
+  done
+}
+
+no_values() {
+  local state
+  start no_file own
+  rm "$R/tools/apk-values.env"; old_report; apk
+  could_not_start "There is no tools/apk-values.env. See 'Check your APK' in SETUP.md"
+  start no_part; old_report; run not-there "$VERSION+$NUMBER" "$APK"
+  could_not_start "No part [not-there]. Parts: other-uat, demo-uat, windows-uat, "
+  never_says "Not A Part"; says "See 'Check your APK' in SETUP.md"
+  start part_of_a_name; run demo "$VERSION+$NUMBER" "$APK"
+  could_not_start "No part [demo]."
+  start twice; old_report; run twice-uat "$VERSION+$NUMBER" "$APK"
+  could_not_start "[twice-uat] is there twice"; says "See 'Check your APK' in SETUP.md"
+  for state in space-in-front no-equals key-twice; do
+    start "$state"; old_report; run "$state" "$VERSION+$NUMBER" "$APK"
+    could_not_start "[$state] has a line that is not KEY=value, or a key twice. See 'Check your APK' in SETUP.md"
+  done
+}
+
+no_apk() {
+  start no_such_file; rm "$APK"; old_report; apk
+  could_not_start "There is no such APK. Build it first"
+  start a_folder; rm "$APK"; mkdir "$APK"; apk
+  could_not_start "There is no such APK. Build it first"
+  start no_build_yet own; run demo-uat "$VERSION+$NUMBER"
+  could_not_start "There is no such APK. Build it first"
+  start a_text; echo x >"$APK"; old_report; apk
+  could_not_start "This file is not an APK"
+  start another_zip; change_apk rm AndroidManifest.xml; apk
+  could_not_start "This file is not an APK"
+  start half_of_an_apk; head -c 700 "$ROOT/good.apk" >"$APK"; apk
+  could_not_start "This file is not an APK"
+  start wrong_version_typed; old_report; run demo-uat 2.2.130 "$APK"
+  could_not_start "Use: check_apk.sh"
+}
+
+no_tools() {
+  local tool
+  start no_publish_script own; rm "$R/tools/github_publish.sh"; apk
+  could_not_start "There is no tools/github_publish.sh"
+  start no_sdk own; old_report; apk ANDROID_HOME=
+  could_not_start "No Android build tools. Set ANDROID_HOME"
+  start wrong_sdk; apk "ANDROID_HOME=$T"
+  could_not_start "No Android build tools. Set ANDROID_HOME"
+  start half_of_the_tools; mkdir "$T/bt"; cp "$TOOLS/aapt2" "$T/bt/"; apk "BUILD_TOOLS=$T/bt"
+  could_not_start "No Android build tools. Set ANDROID_HOME"
+  start no_unzip; mkdir "$T/few"
+  for tool in bash git dirname rm mktemp tr grep awk; do
+    printf '#!%s\nexec "%s" "$@"\n' "$BASH" "$(type -P "$tool")" >"$T/few/$tool"
+  done
+  chmod +x "$T/few"/*; old_report; apk "PATH=$T/few"
+  could_not_start "There is no 'unzip' here"
+  start no_java; old_report; apk FAKE_SIGNER=no_java
+  could_not_start "apksigner does not start. It needs Java: set JAVA_HOME to your JDK folder (flutter doctor -v shows it)"
+}
+
+finds_the_sdk() {
+  start android_home; apk "ANDROID_HOME=$ROOT/sdk"
+  check "exit 0" test "$CODE" -eq 0
+  start sdk_root; apk "ANDROID_SDK_ROOT=$ROOT/sdk"
+  check "exit 0" test "$CODE" -eq 0
+  start sdk_dir own # as Flutter writes it on Windows
+  sed 's#:#\\:#g; s#/#\\\\#g; s#^#sdk.dir=#; s#$#\r#' <<<"$(cygpath -m "$ROOT/sdk" 2>/dev/null || echo "$ROOT/sdk")" \
+    >"$R/$APP/android/local.properties"
+  apk ANDROID_HOME=
+  check "exit 0" test "$CODE" -eq 0
+}
+
+finds_the_apk() {
+  start last_build own
+  mkdir -p "$R/$APP/build/app/outputs/flutter-apk"
+  mv "$APK" "$R/$APP/build/app/outputs/flutter-apk/app-release.apk"
+  APK="$R/$APP/build/app/outputs/flutter-apk/app-release.apk"
+  run demo-uat "$VERSION+$NUMBER"
+  check "exit 0" test "$CODE" -eq 0
+  check "the report is next to it" has "$REPORT" "\`app-release.apk\`"
+  start short_path; mkdir "$T/x"; mv "$APK" "$T/x/-a'\$b.apk"; APK="$T/x/-a'\$b.apk"
+  run_in "$T/x" demo-uat "$VERSION+$NUMBER" "-a'\$b.apk"
+  check "exit 0" test "$CODE" -eq 0
+  check "a name that cannot break the report" has "$REPORT" "\`-a__b.apk\`"
+  check "the APK is still there" test -s "$APK"
+}
+
+windows() { [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]]; }
+on_windows() {
+  windows || return 0
+  start windows_path; run demo-uat "$VERSION+$NUMBER" "$(cygpath -w "$APK")"
+  check "exit 0" test "$CODE" -eq 0
+  start windows_tools # the real one is a .bat file, and its lines end with \r\n
+  mkdir "$T/b t"
+  cp "$TOOLS/aapt2" "$T/b t/aapt2"
+  printf '@echo off\r\nif "%%1"=="--version" exit /b 0\r\necho %%0 1>&2\r\necho Signer #1 certificate SHA-256 digest: %s\r\n' \
+    "$CERT" >"$T/b t/apksigner.bat"
+  apk "BUILD_TOOLS=$(cygpath -w "$T/b t")"
+  check "exit 0" test "$CODE" -eq 0
+}
+
+windows_line_ends() {
+  start values_file; run windows-uat "$VERSION+$NUMBER" "$APK"
+  check "exit 0" test "$CODE" -eq 0
+  start config_and_stamp
+  change_apk sed -i.old 's/$/\r/' "$IN_APK/assets/configs/json/A.json" assets/build_stamp.txt
+  change_apk_again rm "$IN_APK/assets/configs/json/A.json.old"
+  apk
+  check "exit 0" test "$CODE" -eq 0
+}
+
+byte_order_mark() { # an editor can write one at the start of .env, and the app drops it
+  start byte_order_mark
+  { printf '\357\273\277'; tail -n +3 "$ROOT/apk/$IN_APK/.env"; } >"$T/env"
+  change_apk cp "$T/env" "$IN_APK/.env"; apk
+  check "exit 0" test "$CODE" -eq 0
+}
+
+from_a_git_hook() { # git sets GIT_DIR there, and then answers for the wrong repo
+  start from_a_git_hook; apk "GIT_DIR=$BASE/.git"
+  check "exit 0" test "$CODE" -eq 0
+}
+
+git_config_is_broken() { # each git command then says where that file is
+  start git_config_is_broken; echo '[' >"$T/broken"; apk "GIT_CONFIG_GLOBAL=$T/broken"; only CONFIG
+}
+
+temporary_folder() {
+  start relative_path; apk TMPDIR=tmp
+  check "exit 0" test "$CODE" -eq 0
+  # The command must not go on in the current folder: it writes private values.
+  start no_temporary_folder; apk "TMPDIR=$T/none"
+  could_not_start "There is no temporary folder"
+}
+
+asks_nothing() { # a question is not on the screen, and the command waits for ever
+  start asks_nothing; mkdir "$T/bin" # unzip asks for a password, if an entry of the APK is locked
+  printf '#!%s\n[[ "$1" == -Z1 || "$1" == -P ]] || exit 9\nexec "%s" "$@"\n' "$BASH" "$(type -P unzip)" >"$T/bin/unzip"
+  chmod +x "$T/bin/unzip"; apk "PATH=$T/bin:$PATH" <<<"an answer"
+  check "exit 0" test "$CODE" -eq 0
+}
+
+package() {
+  # A variable of your shell must not get into the result: the command has one called "more".
+  start another_package; apk FAKE_PACKAGE=org.example.three more=x; only PACKAGE
+  result PACKAGE FAIL "the APK has org.example.three, not the package of demo-uat"
+  says "Not passed. Failed: PACKAGE. Do not publish this APK."
+  check "first line of the report" test "${REPORT%%$'\n'*}" = "**Not passed.** Failed: PACKAGE. Do not publish this APK."
+  check "for which version" has "$REPORT" "demo-uat 2.2.130 (130)"
+  start another_state; run package-differs "$VERSION+$NUMBER" "$APK"; only PACKAGE
+  result PACKAGE FAIL "the APK has $PACKAGE, not the package of package-differs"
+  start aapt2_fails; apk FAKE_AAPT2=fails; only PACKAGE VERSION
+  result PACKAGE FAIL "the package in the APK is not readable"
+  result VERSION FAIL "the version in the APK is not readable"
+}
+
+version() {
+  start start_of_the_number; run demo-uat "$VERSION+13" "$APK"; only VERSION
+  result VERSION FAIL "the APK has 2.2.130 (130). An old file after a failed build?"
+  start another_name; apk FAKE_VERSION=2.2.13; only VERSION
+  result VERSION FAIL "the APK has 2.2.13 (130)."
+  start another_number; apk FAKE_NUMBER=13; only VERSION
+  result VERSION FAIL "the APK has 2.2.130 (13)."
+  # The publish script stops at such a name, before it looks at the key.
+  start strange_name; apk "FAKE_VERSION=2.2 $ROOT" "FAKE_PACKAGE=$ROOT"; only PACKAGE VERSION
+  result PACKAGE FAIL "the package in the APK is not readable"
+  result VERSION FAIL "the version in the APK is not readable"
+}
+
+key() {
+  start another_key; run key-differs "$VERSION+$NUMBER" "$APK"; only KEY
+  result KEY FAIL "another key"
+  start key_by_hand; run "FAKE_CERT=${CERT^^}" key-by-hand "$VERSION+$NUMBER" "$APK"
+  check "colons, spaces and capital letters are no difference" test "$CODE" -eq 0
+  start two_signers; apk FAKE_SIGNER=two; only KEY
+  result KEY FAIL "signature not valid, or not one signer"
+  start broken; apk FAKE_SIGNER=broken; only KEY
+  result KEY FAIL "signature not valid, or not one signer"
+}
+
+server() {
+  start url; run url-differs "$VERSION+$NUMBER" "$APK"; only SERVER
+  result SERVER FAIL "differs in: BASE_URL"; never_says "TENANT_ID"
+  # The other checks do not need the server, so these runs also try an answer of GitHub.
+  start tenant; run FAKE_RUN=404 tenant-differs "$VERSION+$NUMBER" "$APK"; only SERVER SOURCE
+  result SOURCE "NOT RUN" "GitHub did not answer (HTTP 404)"
+  result SERVER FAIL "differs in: TENANT_ID"
+  start environment; run FAKE_RUN=403 env-differs "$VERSION+$NUMBER" "$APK"; only SERVER SOURCE
+  result SOURCE "NOT RUN" "GitHub did not answer (HTTP 403)"
+  result SERVER FAIL "differs in: ENV_NAME" # the app reads prod and PROD as different
+  start updates; run FAKE_RUN=500 updates-differ "$VERSION+$NUMBER" "$APK"; only SERVER SOURCE
+  result SOURCE "NOT RUN" "GitHub did not answer (HTTP 500)"
+  result SERVER FAIL "differs in: UPDATE_RELEASE_REPO"
+  start nearly_the_same # the app puts address and path together, so it needs the last /
+  dotenv "${URL%/}" "${TENANT^}" "$ENVIRONMENT" "$UPDATES" >"$T/env"
+  change_apk cp "$T/env" "$IN_APK/.env"; apk; only SERVER
+  result SERVER FAIL "differs in: BASE_URL, TENANT_ID"
+  start no_env; change_apk rm "$IN_APK/.env"; apk; only SERVER
+  result SERVER FAIL "no .env in the APK"
+  start another_env_file; change_apk cp "$IN_APK/.env" "$IN_APK/.env-prod"; apk; only SERVER
+  result SERVER FAIL "the APK has other .env files too"; never_says .env-prod
+  start example_file_and_another_url; change_apk cp "$IN_APK/.env" "$IN_APK/.env.example"
+  run url-differs "$VERSION+$NUMBER" "$APK"; only SERVER
+  result SERVER FAIL "the APK has other .env files too; differs in: BASE_URL"; never_says .env.example
+  start env_of_another_state
+  dotenv "$URL_2" "$TENANT_2" "$ENVIRONMENT" "$UPDATES" >"$T/env"
+  change_apk cp "$T/env" "$IN_APK/.env"; apk; only SERVER
+  result SERVER FAIL "differs in: BASE_URL, TENANT_ID"
+}
+
+empty_in_the_file() {
+  start empty; run empty-uat "$VERSION+$NUMBER" "$APK"; only PACKAGE KEY SERVER FIREBASE
+  result PACKAGE FAIL "PACKAGE is empty in tools/apk-values.env"
+  result KEY FAIL "KEY_SHA256 is empty in tools/apk-values.env"
+  result SERVER FAIL "BASE_URL is empty, TENANT_ID is empty, ENV_NAME is empty, UPDATE_RELEASE_REPO is empty in tools/apk-values.env"
+  result FIREBASE FAIL "FIREBASE_APP_ID is empty, FIREBASE_API_KEY is empty, FIREBASE_PROJECT is empty in tools/apk-values.env"
+  says "Not passed. Failed: PACKAGE, KEY, SERVER, FIREBASE. Do not publish this APK."
+  start empty_on_both_sides; echo x >"$T/env"; change_apk cp "$T/env" "$IN_APK/.env"
+  run empty-uat "$VERSION+$NUMBER" "$APK"
+  result SERVER FAIL "BASE_URL is empty, TENANT_ID is empty, ENV_NAME is empty, UPDATE_RELEASE_REPO is empty in tools/apk-values.env"
+  run empty-lines "$VERSION+$NUMBER" "$APK"; only SERVER
+  result SERVER FAIL "BASE_URL is empty, TENANT_ID is empty, ENV_NAME is empty in tools/apk-values.env"
+}
+
+updates_off() { # the app has no updates when UPDATE_RELEASE_REPO is empty, so there empty can be right
+  start updates_off; dotenv "$URL" "$TENANT" "$ENVIRONMENT" "" >"$T/env"; change_apk cp "$T/env" "$IN_APK/.env"
+  run updates-off "$VERSION+$NUMBER" "$APK"
+  check "exit 0" test "$CODE" -eq 0
+  result SERVER PASS "fits updates-off, no updates in the app"
+  apk; only SERVER
+  result SERVER FAIL "differs in: UPDATE_RELEASE_REPO"
+  start off_only_in_the_file; run updates-off "$VERSION+$NUMBER" "$APK"; only SERVER
+  result SERVER FAIL "differs in: UPDATE_RELEASE_REPO"
+}
+
+firebase() {
+  start app_id; run app-id-differs "$VERSION+$NUMBER" "$APK"; only FIREBASE
+  result FIREBASE FAIL "differs in: app ID"
+  start api_key; run api-key-differs "$VERSION+$NUMBER" "$APK"; only FIREBASE
+  result FIREBASE FAIL "differs in: API key"
+  start project; run project-differs "$VERSION+$NUMBER" "$APK"; only FIREBASE
+  result FIREBASE FAIL "differs in: project"
+  start new_bucket; with_code "$APP_ID" "$SENDER" "$API_KEY" "$PROJECT" "$PROJECT.firebasestorage.app"; apk
+  check "exit 0" test "$CODE" -eq 0
+}
+
+firebase_of_two_projects() {
+  local long
+  start sender_of_another # as in one real APK
+  with_code "$APP_ID" "$SENDER_2" "$API_KEY_2" "$PROJECT" "$PROJECT.appspot.com"; apk; only FIREBASE
+  result FIREBASE FAIL "values of two projects"
+  start project_of_another
+  with_code "$APP_ID" "$SENDER" "$API_KEY" "$PROJECT_2" "$PROJECT.appspot.com"; apk; only FIREBASE
+  result FIREBASE FAIL "values of two projects"
+  start project_with_a_longer_name
+  with_code "$APP_ID" "$SENDER" "$API_KEY" "$PROJECT-uat" "$PROJECT.appspot.com"; apk; only FIREBASE
+  result FIREBASE FAIL "values of two projects"
+  start sender_only_in_longer_texts
+  with_code "$APP_ID" "$SENDER-x.apps.example.invalid" "$API_KEY" "$PROJECT" "$PROJECT.appspot.com"; apk; only FIREBASE
+  result FIREBASE FAIL "values of two projects"
+  start long_name; long="$(repeat p 64)" # no project has one, and its length needs two bytes
+  with_code "$APP_ID" "$SENDER" "$API_KEY" "$long" "$long.appspot.com"; apk; only FIREBASE
+  result FIREBASE FAIL "values of two projects"
+  start key_of_another
+  with_code "$APP_ID" "$SENDER" "$API_KEY_2" "$PROJECT" "$PROJECT.appspot.com"; apk; only FIREBASE
+  result FIREBASE FAIL "differs in: API key"
+}
+
+firebase_not_one_of_each() {
+  local none="not one app ID, API key and bucket"
+  start two_app_ids
+  with_code "$APP_ID $APP_ID_2" "$SENDER" "$API_KEY" "$PROJECT" "$PROJECT.appspot.com"; apk; only FIREBASE
+  result FIREBASE FAIL "$none"
+  start two_keys
+  with_code "$APP_ID" "$SENDER" "$API_KEY $API_KEY_2" "$PROJECT" "$PROJECT.appspot.com"; apk; only FIREBASE
+  result FIREBASE FAIL "$none"
+  start two_buckets
+  with_code "$APP_ID" "$SENDER" "$API_KEY" "$PROJECT" "$PROJECT.appspot.com $PROJECT_2.appspot.com"; apk; only FIREBASE
+  result FIREBASE FAIL "$none"
+  start no_values_in_the_code; with_code a b c d e; apk; only FIREBASE
+  result FIREBASE FAIL "$none"
+  start only_32_bit; change_apk mv lib/arm64-v8a lib/armeabi-v7a; apk; only FIREBASE
+  result FIREBASE FAIL "no 64-bit code"
+}
+
+commit() {
+  local good="$COMMIT 0"
+  start no_stamp; change_apk rm assets/build_stamp.txt; apk; only COMMIT CONFIG SOURCE
+  result COMMIT FAIL "built before the stamp existed, commit not known"
+  result CONFIG "NOT RUN" "no single commit in the APK"
+  result SOURCE "NOT RUN" "no single commit in the APK"
+  says "Not passed. Failed: COMMIT. Not run: CONFIG, SOURCE. Do not publish this APK."
+  check "asks nothing without a commit" test ! -s "$CALLS"
+  start no_git; stamp none none; apk; only COMMIT CONFIG SOURCE
+  result COMMIT FAIL "git did not answer during the build"
+  start git_stopped; stamp "$good" none; apk; only COMMIT CONFIG SOURCE
+  result COMMIT FAIL "git did not answer during the build"
+  start short_commit; stamp "${COMMIT:0:9} 0" "${COMMIT:0:9} 0"; apk; only COMMIT CONFIG SOURCE
+  result COMMIT FAIL "the stamp is not readable"
+  start one_line; stamp "$good" ""; apk; only COMMIT CONFIG SOURCE
+  result COMMIT FAIL "the stamp is not readable"
+  start other_commit; stamp "$good" "$OLD 0"; apk; only COMMIT CONFIG SOURCE
+  result COMMIT FAIL "changed during the build"
+  result CONFIG "NOT RUN" "no single commit in the APK"
+}
+
+uncommitted() { # the commit is known, so the other two checks still say something
+  start two_changes; stamp "$COMMIT 2" "$COMMIT 2"; apk; only COMMIT
+  result COMMIT FAIL "2 changes in no commit, hidden from git, or a pubspec_overrides.yaml"
+  start changed_during_the_build; stamp "$COMMIT 0" "$COMMIT 1"; apk; only COMMIT
+  result COMMIT FAIL "changed during the build"
+  start changed_config_too; stamp "$COMMIT 1" "$COMMIT 1"
+  echo '{}' >"$T/in/$IN_APK/assets/configs/json/B.json"; change_apk_again true
+  apk; only COMMIT CONFIG
+  result COMMIT FAIL "1 change in no commit, hidden"
+  result CONFIG FAIL "differs from ${PIN:0:9}: B.json"
+}
+
+commit_on_github() {
+  local answers number word what
+  start not_pushed; apk FAKE_COMMIT=422 FAKE_RUN=no_run; only COMMIT SOURCE
+  result COMMIT FAIL "not on GitHub, push it"
+  result SOURCE "NOT RUN" "no run, push the commit to ci-demo/<name>"
+  check "3 questions" test "$(wc -l <"$CALLS")" -eq 3
+  start no_answer; apk FAKE_COMMIT=403; only COMMIT
+  result COMMIT "NOT RUN" "GitHub did not answer (HTTP 403)"
+  says "Not passed yet. Not run: COMMIT."
+  check "first line of the report" test "${REPORT%%$'\n'*}" = "**Not passed yet.** Not run: COMMIT."
+  for answers in "404 cancelled" "500 timed_out" "000 startup_failure" "cut in_progress"; do
+    read -r number word <<<"$answers"
+    [[ "$word" == in_progress ]] && what="Wait for it" || what="Run it again on the Actions page"
+    start "commit_${number}_run_$word"; apk "FAKE_COMMIT=$number" "FAKE_RUN=$word"; only COMMIT SOURCE
+    result COMMIT "NOT RUN" "GitHub did not answer (HTTP ${number/cut/000})"
+    result SOURCE "NOT RUN" "GitHub says: $word. $what"
+    says "Not passed yet. Not run: COMMIT, SOURCE."
+  done
+}
+
+config() {
+  local json="$IN_APK/assets/configs/json" folder
+  start clone_has_newer_work own; folder="$R/$APP/assets/configs"
+  echo '{}' | tee "$folder/json/B.json" >"$folder/json/C.json"
+  git -C "$folder" add -A; git -C "$folder" commit -qm newer; echo '[]' >"$folder/json/A.json"
+  apk; check "compares with the commit that the app names" test "$CODE" -eq 0
+  start both_changed; change_apk sed -i.old 's/1/2/' "$json/A.json" "$json/B.json"
+  change_apk_again rm "$json/A.json.old" "$json/B.json.old"; apk; only CONFIG
+  result CONFIG FAIL "differs from ${PIN:0:9}: A.json, B.json"
+  start one_missing; change_apk rm "$json/A.json"; apk; only CONFIG
+  result CONFIG FAIL "differs from ${PIN:0:9}: A.json"; never_says "B.json"
+  start one_too_many; change_apk cp "$json/A.json" "$json/-n \$w.json"; apk; only CONFIG
+  result CONFIG FAIL "differs from ${PIN:0:9}: -n _w.json"; never_says "A.json"
+}
+
+config_commit_not_known() {
+  start not_in_the_app_clone own; rm -rf "${R:?}/.git"; git init -q "$R"; apk; only CONFIG
+  result CONFIG "NOT RUN" "your clone lacks the commit, run git fetch"; never_says "Your folder" # git cannot say
+  start not_in_the_config_clone own; rm -rf "${R:?}/${APP:?}/assets/configs/.git"
+  git init -q "$R/$APP/assets/configs"; apk; only CONFIG
+  result CONFIG "NOT RUN" "your config clone lacks commit ${PIN:0:9}, run git fetch there"
+  # Git then answers for the app repo around it.
+  start config_without_git own; rm -rf "${R:?}/${APP:?}/assets/configs/.git"; apk; only CONFIG
+  result CONFIG "NOT RUN" "no config clone, run tools/release/get_settings.sh"
+  start no_config_folder own; rm -rf "${R:?}/${APP:?}/assets/configs"; apk; only CONFIG
+  result CONFIG "NOT RUN" "no config clone, run tools/release/get_settings.sh"
+  start commit_names_no_config; stamp "$OLD 0" "$OLD 0"; apk; only CONFIG
+  result COMMIT PASS "${OLD:0:9}, nothing uncommitted. Your folder is at another commit"; asked_about "$OLD"
+  result CONFIG "NOT RUN" "the app commit names no config commit"
+}
+
+config_commit_without_files() { # an empty list on both sides is not the same config
+  start no_files own
+  local new folder="$R/$APP/assets/configs"
+  git -C "$folder" rm -rq json; git -C "$folder" commit -qm gone
+  sed -i.old "s/$PIN/$(git -C "$folder" rev-parse HEAD)/" "$R/tools/release/settings-pin.json"
+  git -C "$R" commit -qam pin; new="$(git -C "$R" rev-parse HEAD)"
+  stamp "$new 0" "$new 0"; change_apk_again rm -r "$IN_APK/assets/configs"
+  apk; only CONFIG
+  result CONFIG FAIL "no config files in the APK"
+}
+
+source_checks() {
+  start red; apk FAKE_RUN=failure; only SOURCE
+  result SOURCE FAIL "red, https://github.com/$ONLINE/actions/runs/7"
+  start one_long_line; apk FAKE_ONE_LINE=yes
+  check "exit 0" test "$CODE" -eq 0
+  result SOURCE PASS "green, https://github.com/$ONLINE/actions/runs/7"
+  start no_run; apk FAKE_RUN=no_run; only SOURCE
+  result SOURCE "NOT RUN" "no run, push the commit to ci-demo/<name>"
+  start no_network; apk FAKE_COMMIT=000 FAKE_RUN=000; only COMMIT SOURCE
+  result SOURCE "NOT RUN" "GitHub did not answer (HTTP 000)"
+}
+
+strange_answers() { # of GitHub, or of something that says it is GitHub
+  local text="GitHub's answer is not readable" link
+  start strange_word; apk "FAKE_RUN=<b>${PRIVATE[0]}</b>"; only SOURCE
+  result SOURCE "NOT RUN" "$text"
+  start strange_status; apk FAKE_RUN=strange_status; only SOURCE
+  result SOURCE "NOT RUN" "$text"
+  start not_json; apk FAKE_RUN=not_json; only SOURCE
+  result SOURCE "NOT RUN" "$text"
+  start run_of_another_commit; apk "FAKE_SHA=$OLD"; only SOURCE
+  result SOURCE "NOT RUN" "$text"
+  for link in "https://example.invalid/$ONLINE/actions/runs/7" "https://github.com/$ONLINE/actions/runs/7/../x" \
+    "https://github.com/some/repo/actions/runs/7"; do
+    start strange_link; apk "FAKE_LINK=$link"
+    check "exit 0" test "$CODE" -eq 0
+    result SOURCE PASS green; never_says "runs/7"
+  done
+}
+
+report() {
+  start old_report; old_report; apk
+  never_says "of an old run"
+  start report_cannot_be_written; mkdir "$APK.report.md"; apk
+  check "exit 1" test "$CODE" -eq 1
+  says "The report could not be written"
+  check "nothing in that folder" test -z "$(ls -A "$APK.report.md")"
+}
+
+stopped_by_hand() {
+  local signal pid i
+  export STARTED="$ROOT/started"
+  for signal in INT TERM; do
+    start "stopped_by_$signal"; old_report; rm -f "$STARTED"
+    set -m # an own group of processes, as in a terminal
+    FAKE_SIGNER=slow BUILD_TOOLS="$TOOLS" bash "$R/tools/release/check_apk.sh" demo-uat "$VERSION+$NUMBER" "$APK" \
+      >"$T/out" 2>&1 &
+    pid=$!
+    set +m
+    for i in $(seq 200); do [[ ! -e "$STARTED" ]] || break; sleep 0.1; done
+    # Closing the window can leave this folder behind.
+    check "has a temporary folder, with the values of this state only" \
+      test "$(grep -raohE 'org\.example\.(one|two)' "$TMPDIR" | sort -u)" = "$PACKAGE"
+    kill "-$signal" -- "-$pid"; wait "$pid"; CODE=$?
+    OUT="$(cat "$T/out")" REPORT=""
+    check "exit 130" test "$CODE" -eq 130
+    check "leaves no temporary folder" test -z "$(ls -A "$TMPDIR")"
+    check "no report" test ! -e "$APK.report.md"
+    says PACKAGE; never_says KEY
+  done
+}
+
+save() {
+  start first_time own; local file="$R/tools/apk-values.env"
+  rm "$file"; run --save new-uat "$APK"
+  check "exit 0" test "$CODE" -eq 0
+  says "Saved 9 values for [new-uat] in tools/apk-values.env, from version 2.2.130 (130)"
+  windows || check "only you can read it" test "$(ls -l "$file" | cut -c1-10)" = "-rw-------"
+  check "no report" test ! -e "$APK.report.md"
+  check "asked nothing" test ! -s "$CALLS"
+  run new-uat "$VERSION+$NUMBER" "$APK"
+  check "the APK fits its own values" test "$CODE" -eq 0
+  rm "$APK.report.md"; : >"$CALLS"; cp "$file" "$T/before"
+  run --save new-uat "$APK"; could_not_start "[new-uat] exists already. Change it by hand"
+  check "changes nothing" cmp -s "$file" "$T/before"
+}
+
+save_next_to_others() {
+  start no_line_end own; local file="$R/tools/apk-values.env"
+  printf '[old-uat]\nPACKAGE="x"' >"$file"; cp "$file" "$T/before"
+  # Without quotes, the text after a # would be lost.
+  dotenv "$URL#/one" "$TENANT" "$ENVIRONMENT" "$UPDATES" >"$T/env"; change_apk cp "$T/env" "$IN_APK/.env"
+  run --save new-uat "$APK"
+  check "exit 0" test "$CODE" -eq 0
+  check "keeps the other part" cmp -s <(head -c "$(wc -c <"$T/before")" "$file") "$T/before"
+  check "has the whole address" grep -qF "$URL#/one" "$file"
+  run new-uat "$VERSION+$NUMBER" "$APK"
+  check "the APK fits its own values" test "$CODE" -eq 0
+  start part_is_there_twice own; cp "$R/tools/apk-values.env" "$T/before"
+  run --save twice-uat "$APK"; could_not_start "[twice-uat] exists already. Change it by hand"
+  check "changes nothing" cmp -s "$R/tools/apk-values.env" "$T/before"
+}
+
+save_without_update_repo() {
+  start old_apk own; grep -v UPDATE_ "$ROOT/apk/$IN_APK/.env" >"$T/env"; change_apk cp "$T/env" "$IN_APK/.env"
+  run --save old-uat "$APK"
+  check "exit 0" test "$CODE" -eq 0
+  says "Saved 8 values"; says "Not in this APK: UPDATE_RELEASE_REPO"
+  run old-uat "$VERSION+$NUMBER" "$APK"
+  check "the APK fits its own values" test "$CODE" -eq 0
+  start no_env own; change_apk rm "$IN_APK/.env"; run --save no-env "$APK"
+  check "exit 0" test "$CODE" -eq 0
+  says "Saved 5 values"; says "Not in this APK: BASE_URL, TENANT_ID, ENV_NAME, UPDATE_RELEASE_REPO"
+  check "only that one can be empty" test "$(sed '1,/no-env/d' "$R/tools/apk-values.env" | grep '=""')" = 'UPDATE_RELEASE_REPO=""'
+}
+
+save_refused() {
+  start bad_values own; local file="$R/tools/apk-values.env"; rm "$file"
+  run FAKE_SIGNER=broken --save new-uat "$APK"; could_not_start "The signature is not valid"
+  run FAKE_SIGNER=two --save new-uat "$APK"; could_not_start "The signature is not valid"
+  run FAKE_CERT=a1 --save new-uat "$APK"; could_not_start "The signature is not valid"
+  run FAKE_AAPT2=fails --save new-uat "$APK"; could_not_start "This file is not an APK"
+  run --save new-uat "$T/none.apk"; could_not_start "There is no such APK"
+  run FAKE_SIGNER=no_java --save new-uat "$APK"; could_not_start "It needs Java"
+  with_code "$APP_ID" "$SENDER_2" "$API_KEY_2" "$PROJECT" "$PROJECT.appspot.com"
+  run --save new-uat "$APK"; could_not_start "Firebase in this APK: values of two projects"
+  with_code a b c d e; run --save new-uat "$APK"; could_not_start "Firebase in this APK: not one app ID, API key and bucket"
+  change_apk_again mv lib/arm64-v8a lib/armeabi-v7a
+  run --save new-uat "$APK"; could_not_start "Firebase in this APK: no 64-bit code"
+  check "made no file" test ! -e "$file"
+  start file_cannot_be_written own; rm "$R/tools/apk-values.env"; mkdir "$R/tools/apk-values.env"
+  run --save new-uat "$APK"; could_not_start "tools/apk-values.env could not be written"
+}
+
+kept_out_of_git() { # in this repo, not in a test repo
+  local file
+  start kept_out_of_git
+  [[ "$(git -C "$HERE/../.." rev-parse --show-prefix 2>&1)" == "" ]] ||
+    { echo "SKIPPED: $NAME: this folder is not a git repo"; return 0; }
+  for file in tools/apk-values.env tools/apk-values.env.bak "$APP/.env-prod" "$APP/x.apk.report.md"; do
+    check "git ignores $file" git -C "$HERE/../.." check-ignore -q "$file"
+  done
+}
+
+the_search_for_private_values() { # finds each of them, also in capital letters
+  local value
+  start search; CODE=0 OUT=""
+  for value in "${PRIVATE[@]}" "$T" "$BASE" "$TOOLS"; do
+    check "finds a private value" test -n "$(private_in "a line"$'\n'"with ${value^^}: x")"
+  done
+  check "finds nothing in a good text" test -z "$(private_in "PASS KEY the key of demo-uat")"
+}
+
+# Each test has its own folder, so some can run side by side.
+TESTS=(all_good wrong_options no_values no_apk no_tools finds_the_sdk finds_the_apk on_windows windows_line_ends
+  byte_order_mark from_a_git_hook git_config_is_broken temporary_folder asks_nothing
+  package version key server empty_in_the_file updates_off firebase firebase_of_two_projects
+  firebase_not_one_of_each commit uncommitted commit_on_github config config_commit_not_known
+  config_commit_without_files source_checks strange_answers report stopped_by_hand save
+  save_next_to_others save_without_update_repo save_refused kept_out_of_git the_search_for_private_values)
+T="$ROOT" && make_apk "$ROOT/apk" "$ROOT/good.apk"
+mkdir "$ROOT/results"
+for t in "${TESTS[@]}"; do
+  [[ -z "${ONLY:-}" || " $ONLY " == *" $t "* ]] || continue
+  while [[ "$(jobs -rp | wc -l)" -ge "${JOBS:-6}" ]]; do wait -n; done
+  ("$t"; echo "$PASS $FAIL" >"$ROOT/results/$t") &
+done
+wait
+passed=0 failed=0
+for t in "${TESTS[@]}"; do
+  [[ -z "${ONLY:-}" || " $ONLY " == *" $t "* ]] || continue
+  if read -r p f 2>/dev/null <"$ROOT/results/$t"; then
+    passed=$((passed + p)) failed=$((failed + f))
+  else
+    echo "FAIL: $t stopped without a result"; failed=$((failed + 1))
+  fi
+done
+echo "$passed passed, $failed failed"
+[[ "$failed" -eq 0 && "$passed" -gt 0 ]]
