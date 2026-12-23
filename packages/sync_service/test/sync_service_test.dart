@@ -28,10 +28,31 @@ class FakeOpLogEntry extends Fake implements OpLogEntry<EntityModel> {}
 
 class FakeEntityModel extends Fake implements EntityModel {}
 
+/// Counts without a database, and keeps the errors that the bloc reports.
+///
+/// Do not use `errors:` of `blocTest` for them: it also accepts an error that
+/// stops the bloc, and then it does not compare the states.
+class TestSyncBloc extends SyncBloc {
+  TestSyncBloc({required super.isar, required super.syncService});
+
+  final reported = <Object>[];
+
+  @override
+  Future<int?> pendingSyncCount(String createdBy) async =>
+      createdBy == testUserId ? recordsLeft : null;
+
+  @override
+  void onError(Object error, StackTrace stackTrace) {
+    reported.add(error);
+    super.onError(error, stackTrace);
+  }
+}
+
 // ── Test helpers ───────────────────────────────────────────────────────────
 
 const testUserId = 'test-user-123';
 const testBatchSize = 5;
+const recordsLeft = 3;
 final testBandwidthModel = BandwidthModel.fromJson({
   'userId': testUserId,
   'batchSize': testBatchSize,
@@ -41,6 +62,7 @@ void main() {
   setUpAll(() {
     registerFallbackValue(FakeOpLogEntry());
     registerFallbackValue(FakeEntityModel());
+    registerFallbackValue(testBandwidthModel);
   });
 
   group('BandwidthModel', () {
@@ -209,9 +231,18 @@ void main() {
     late MockIsar mockIsar;
     late MockSyncService mockSyncService;
 
+    // After each sync the bloc counts the records that are left.
+    const afterSync = [
+      SyncLoadingState(),
+      SyncPendingState(count: recordsLeft),
+    ];
+
     setUp(() {
       mockIsar = MockIsar();
       mockSyncService = MockSyncService();
+      // A sync starts only when there are records to send.
+      when(() => mockSyncService.getPendingSyncRecordsCount(any(), testUserId))
+          .thenAnswer((_) async => 1);
     });
 
     test('initial state is SyncPendingState', () {
@@ -229,7 +260,7 @@ void main() {
         mockRemote = MockRemoteRepository();
       });
 
-      blocTest<SyncBloc, SyncState>(
+      blocTest<TestSyncBloc, SyncState>(
         'emits [syncInProgress, completedSync, loading, pendingSync] on successful sync',
         build: () {
           when(() => mockSyncService.performSync(
@@ -237,10 +268,7 @@ void main() {
                 remoteRepositories: any(named: 'remoteRepositories'),
                 bandwidthModel: any(named: 'bandwidthModel'),
               )).thenAnswer((_) async => true);
-          // Mock the refresh event's isar query
-          when(() => mockIsar.opLogs).thenThrow(
-              Exception('skip refresh')); // Force refresh to use fallback
-          return SyncBloc(isar: mockIsar, syncService: mockSyncService);
+          return TestSyncBloc(isar: mockIsar, syncService: mockSyncService);
         },
         act: (bloc) => bloc.add(SyncSyncUpEvent(
           userId: testUserId,
@@ -250,19 +278,40 @@ void main() {
         expect: () => [
           const SyncInProgressState(),
           const SyncCompletedState(),
-          // Refresh events follow but may error — we check the first two
+          ...afterSync,
         ],
         verify: (_) {
-          verify(() => mockSyncService.performSync(
-                localRepositories: any(named: 'localRepositories'),
-                remoteRepositories: any(named: 'remoteRepositories'),
-                bandwidthModel: any(named: 'bandwidthModel'),
-              )).called(1);
+          final sent = verify(() => mockSyncService.performSync(
+                localRepositories: [mockLocal],
+                remoteRepositories: [mockRemote],
+                bandwidthModel: captureAny(named: 'bandwidthModel'),
+              )).captured.single as BandwidthModel;
+          expect(sent.userId, testUserId);
+          expect(sent.batchSize, testBatchSize);
         },
-        errors: () => [isA<Exception>()], // from the refresh after sync
       );
 
-      blocTest<SyncBloc, SyncState>(
+      blocTest<TestSyncBloc, SyncState>(
+        'emits [nothingPending] and does not sync when no record is waiting',
+        build: () {
+          when(() => mockSyncService.getPendingSyncRecordsCount(any(), any()))
+              .thenAnswer((_) async => 0);
+          return TestSyncBloc(isar: mockIsar, syncService: mockSyncService);
+        },
+        act: (bloc) => bloc.add(SyncSyncUpEvent(
+          userId: testUserId,
+          localRepositories: [mockLocal],
+          remoteRepositories: [mockRemote],
+        )),
+        expect: () => [const SyncNothingPendingState(), ...afterSync],
+        verify: (_) => verifyNever(() => mockSyncService.performSync(
+              localRepositories: any(named: 'localRepositories'),
+              remoteRepositories: any(named: 'remoteRepositories'),
+              bandwidthModel: any(named: 'bandwidthModel'),
+            )),
+      );
+
+      blocTest<TestSyncBloc, SyncState>(
         'emits [syncInProgress, pendingSync] when sync returns false (lock held)',
         build: () {
           when(() => mockSyncService.performSync(
@@ -270,9 +319,7 @@ void main() {
                 remoteRepositories: any(named: 'remoteRepositories'),
                 bandwidthModel: any(named: 'bandwidthModel'),
               )).thenAnswer((_) async => false);
-          when(() => mockIsar.opLogs)
-              .thenThrow(Exception('skip refresh'));
-          return SyncBloc(isar: mockIsar, syncService: mockSyncService);
+          return TestSyncBloc(isar: mockIsar, syncService: mockSyncService);
         },
         act: (bloc) => bloc.add(SyncSyncUpEvent(
           userId: testUserId,
@@ -282,11 +329,11 @@ void main() {
         expect: () => [
           const SyncInProgressState(),
           const SyncPendingState(),
+          ...afterSync,
         ],
-        errors: () => [isA<Exception>()],
       );
 
-      blocTest<SyncBloc, SyncState>(
+      blocTest<TestSyncBloc, SyncState>(
         'emits [syncInProgress, failedDownSync] on SyncDownError',
         build: () {
           when(() => mockSyncService.performSync(
@@ -294,9 +341,7 @@ void main() {
                 remoteRepositories: any(named: 'remoteRepositories'),
                 bandwidthModel: any(named: 'bandwidthModel'),
               )).thenThrow(const SyncDownError('server error'));
-          when(() => mockIsar.opLogs)
-              .thenThrow(Exception('skip refresh'));
-          return SyncBloc(isar: mockIsar, syncService: mockSyncService);
+          return TestSyncBloc(isar: mockIsar, syncService: mockSyncService);
         },
         act: (bloc) => bloc.add(SyncSyncUpEvent(
           userId: testUserId,
@@ -305,12 +350,13 @@ void main() {
         )),
         expect: () => [
           const SyncInProgressState(),
-          isA<DownSyncFailedState>(),
+          const DownSyncFailedState(message: 'server error'),
+          ...afterSync,
         ],
-        errors: () => [isA<SyncDownError>()],
+        verify: (bloc) => expect(bloc.reported, [isA<SyncDownError>()]),
       );
 
-      blocTest<SyncBloc, SyncState>(
+      blocTest<TestSyncBloc, SyncState>(
         'emits [syncInProgress, failedUpSync] on SyncUpError',
         build: () {
           when(() => mockSyncService.performSync(
@@ -318,9 +364,7 @@ void main() {
                 remoteRepositories: any(named: 'remoteRepositories'),
                 bandwidthModel: any(named: 'bandwidthModel'),
               )).thenThrow(const SyncUpError('upload failed'));
-          when(() => mockIsar.opLogs)
-              .thenThrow(Exception('skip refresh'));
-          return SyncBloc(isar: mockIsar, syncService: mockSyncService);
+          return TestSyncBloc(isar: mockIsar, syncService: mockSyncService);
         },
         act: (bloc) => bloc.add(SyncSyncUpEvent(
           userId: testUserId,
@@ -329,12 +373,13 @@ void main() {
         )),
         expect: () => [
           const SyncInProgressState(),
-          isA<UpSyncFailedState>(),
+          const UpSyncFailedState(message: 'upload failed'),
+          ...afterSync,
         ],
-        errors: () => [isA<SyncUpError>()],
+        verify: (bloc) => expect(bloc.reported, [isA<SyncUpError>()]),
       );
 
-      blocTest<SyncBloc, SyncState>(
+      blocTest<TestSyncBloc, SyncState>(
         'emits [syncInProgress, failedSync] on generic error',
         build: () {
           when(() => mockSyncService.performSync(
@@ -342,9 +387,7 @@ void main() {
                 remoteRepositories: any(named: 'remoteRepositories'),
                 bandwidthModel: any(named: 'bandwidthModel'),
               )).thenThrow(Exception('unexpected'));
-          when(() => mockIsar.opLogs)
-              .thenThrow(Exception('skip refresh'));
-          return SyncBloc(isar: mockIsar, syncService: mockSyncService);
+          return TestSyncBloc(isar: mockIsar, syncService: mockSyncService);
         },
         act: (bloc) => bloc.add(SyncSyncUpEvent(
           userId: testUserId,
@@ -353,9 +396,13 @@ void main() {
         )),
         expect: () => [
           const SyncInProgressState(),
-          isA<SyncFailedState>(),
+          const SyncFailedState(message: 'Exception: unexpected'),
+          ...afterSync,
         ],
-        errors: () => [isA<Exception>()],
+        verify: (bloc) => expect(bloc.reported, [
+          isA<Exception>()
+              .having((e) => e.toString(), 'text', contains('unexpected')),
+        ]),
       );
     });
 
@@ -368,7 +415,7 @@ void main() {
         mockRemote = MockRemoteRepository();
       });
 
-      blocTest<SyncBloc, SyncState>(
+      blocTest<TestSyncBloc, SyncState>(
         'extracts SocketException as no internet connection key',
         build: () {
           when(() => mockSyncService.performSync(
@@ -377,9 +424,7 @@ void main() {
                 bandwidthModel: any(named: 'bandwidthModel'),
               )).thenThrow(
               const SyncUpError(SocketException('connection refused')));
-          when(() => mockIsar.opLogs)
-              .thenThrow(Exception('skip'));
-          return SyncBloc(isar: mockIsar, syncService: mockSyncService);
+          return TestSyncBloc(isar: mockIsar, syncService: mockSyncService);
         },
         act: (bloc) => bloc.add(SyncSyncUpEvent(
           userId: testUserId,
@@ -393,11 +438,12 @@ void main() {
             'message',
             'SYNC_DIALOG_NO_INTERNET_CONNECTION',
           ),
+          ...afterSync,
         ],
-        errors: () => [isA<SyncUpError>()],
+        verify: (bloc) => expect(bloc.reported, [isA<SyncUpError>()]),
       );
 
-      blocTest<SyncBloc, SyncState>(
+      blocTest<TestSyncBloc, SyncState>(
         'extracts TimeoutException as connection timed out key',
         build: () {
           when(() => mockSyncService.performSync(
@@ -406,9 +452,7 @@ void main() {
                 bandwidthModel: any(named: 'bandwidthModel'),
               )).thenThrow(
               SyncUpError(TimeoutException('timed out')));
-          when(() => mockIsar.opLogs)
-              .thenThrow(Exception('skip'));
-          return SyncBloc(isar: mockIsar, syncService: mockSyncService);
+          return TestSyncBloc(isar: mockIsar, syncService: mockSyncService);
         },
         act: (bloc) => bloc.add(SyncSyncUpEvent(
           userId: testUserId,
@@ -422,11 +466,12 @@ void main() {
             'message',
             'SYNC_DIALOG_CONNECTION_TIMED_OUT',
           ),
+          ...afterSync,
         ],
-        errors: () => [isA<SyncUpError>()],
+        verify: (bloc) => expect(bloc.reported, [isA<SyncUpError>()]),
       );
 
-      blocTest<SyncBloc, SyncState>(
+      blocTest<TestSyncBloc, SyncState>(
         'extracts HttpException as server error key',
         build: () {
           when(() => mockSyncService.performSync(
@@ -435,9 +480,7 @@ void main() {
                 bandwidthModel: any(named: 'bandwidthModel'),
               )).thenThrow(
               const SyncUpError(HttpException('500')));
-          when(() => mockIsar.opLogs)
-              .thenThrow(Exception('skip'));
-          return SyncBloc(isar: mockIsar, syncService: mockSyncService);
+          return TestSyncBloc(isar: mockIsar, syncService: mockSyncService);
         },
         act: (bloc) => bloc.add(SyncSyncUpEvent(
           userId: testUserId,
@@ -451,8 +494,9 @@ void main() {
             'message',
             'SYNC_DIALOG_SERVER_ERROR',
           ),
+          ...afterSync,
         ],
-        errors: () => [isA<SyncUpError>()],
+        verify: (bloc) => expect(bloc.reported, [isA<SyncUpError>()]),
       );
     });
   });
@@ -531,8 +575,8 @@ void main() {
         remoteRepositories: remotes,
       );
       expect(event.userId, 'user-1');
-      expect(event.localRepositories, same(locals));
-      expect(event.remoteRepositories, same(remotes));
+      expect(event.localRepositories, equals(locals));
+      expect(event.remoteRepositories, equals(remotes));
     });
   });
 }
