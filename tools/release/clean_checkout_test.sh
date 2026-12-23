@@ -8,6 +8,7 @@
 #          and the key file of the checkout that you run this from.
 # Without a folder name it uses a temporary folder, and removes it after a pass.
 set -uo pipefail
+unset $(git rev-parse --local-env-vars) # set in a git hook: git would then change your checkout
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 APP=apps/health_campaign_field_worker_app
@@ -128,9 +129,9 @@ apk_version() {
 apk_settings() {
   local settings="$new/$APP/assets/configs" inside=assets/flutter_assets/assets/configs files f
   files="$(git -C "$settings" ls-tree -r --name-only HEAD json/ | sort)"
-  [[ -n "$files" ]] || { echo "The settings commit has no json files."; return 1; }
+  [[ -n "$files" ]] || { echo "The config commit has no json files."; return 1; }
   diff <(unzip -Z1 "$apk" | sed -n "s#^$inside/##p" | sort) <(echo "$files") ||
-    { echo "The APK has other settings files than the commit."; return 1; }
+    { echo "The APK has other config files than the commit."; return 1; }
   while read -r f; do
     # Line endings can differ: Windows checkouts change them.
     cmp <(unzip -p "$apk" "$inside/$f" | tr -d '\r') <(git -C "$settings" show "HEAD:$f" | tr -d '\r') || return 1
@@ -141,7 +142,7 @@ commit="$(git -C "$REPO" rev-parse HEAD)" || die "$REPO is not a git clone."
 echo "Commit ${commit:0:9}, clone in: $new"
 step "clone" clone
 step "Flutter version is the one in .fvmrc" flutter_version
-step "settings are at the commit in settings-pin.json" settings
+step "config is at the commit in settings-pin.json" settings
 step "strict install: pubspec.lock is right" in_app flutter pub get --enforce-lockfile
 step "git sees no changed file" nothing_changed
 if [[ "$tests" == yes ]]; then
@@ -154,7 +155,7 @@ if [[ "$build" == yes ]]; then
   apk="$new/$APP/build/app/outputs/flutter-apk/app-release.apk"
   step "signed release build" build_apk
   step "APK has the version of the build command" apk_version
-  step "APK has the settings of the commit" apk_settings
+  step "APK has the config of the commit" apk_settings
 fi
 [[ "$tests$build" == nono ]] || step "git still sees no changed file" nothing_changed
 echo "All steps passed."

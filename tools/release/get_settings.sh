@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Puts the screen settings (assets/configs) at the commit named in
+# Puts the config (assets/configs) at the commit named in
 # settings-pin.json. Stops when that could lose somebody's work.
 #   bash tools/release/get_settings.sh           clone, or move to the commit
 #   bash tools/release/get_settings.sh --check   only look; needs no network
 set -uo pipefail
+unset $(git rev-parse --local-env-vars) # set in a git hook: git would then change the app repo
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PIN="$HERE/settings-pin.json"
@@ -27,9 +28,9 @@ if [[ ! -e "$DIR/.git" ]]; then
   [[ -z "$(ls -A "$DIR" 2>/dev/null)" ]] ||
     die "$DIR is not a git clone. Move that folder away, then run this again."
   [[ "$mode" == move ]] ||
-    die "there are no settings in $DIR. Run: bash tools/release/get_settings.sh"
-  git clone -q --branch "$branch" "$repo" "$DIR" ||
-    die "Could not clone branch '$branch' of the settings repo."
+    die "there is no config in $DIR. Run: bash tools/release/get_settings.sh"
+  git clone -q --branch "$branch" -- "$repo" "$DIR" ||
+    die "Could not clone branch '$branch' of the config repo."
 fi
 
 # In a folder with a broken .git, git answers for the app repo around it, and
@@ -43,26 +44,28 @@ status="$(in_dir status --porcelain --untracked-files=all --ignored)" ||
 unsaved="$(grep -E '^(\?\?|!!) "?json/|^[^?!]' <<<"$status")"
 # Git does not report changes in these (skip-worktree, assume-unchanged).
 unsaved+="$(in_dir ls-files -v | grep '^[a-zS]')"
-[[ -z "$unsaved" ]] || die "the settings folder has unsaved changes. Commit them or move them away:
+[[ -z "$unsaved" ]] || die "the config folder has unsaved changes. Commit them or move them away:
 $unsaved"
 head="$(in_dir rev-parse HEAD)" || die "git cannot read $DIR."
 
 if [[ "$mode" == --check ]]; then
   [[ "$head" == "$commit" ]] ||
-    die "the settings are at ${head:0:9}, but settings-pin.json says ${commit:0:9}. Run: bash tools/release/get_settings.sh"
-  echo "Settings: ${commit:0:9}, no unsaved changes."
+    die "the config is at ${head:0:9}, but settings-pin.json says ${commit:0:9}. Run: bash tools/release/get_settings.sh"
+  [[ -n "$(in_dir for-each-ref --contains "$commit" "refs/remotes/*/$branch")" ]] ||
+    die "as far as this machine knows, commit ${commit:0:9} is not on branch '$branch' on GitHub. Push the config commit, or correct settings-pin.json. Already done? Run: bash tools/release/get_settings.sh"
+  echo "Config: ${commit:0:9}, no unsaved changes."
   exit 0
 fi
 
-in_dir fetch -q "$repo" "+refs/heads/$branch:refs/remotes/settings-pin/$branch" ||
-  die "Could not get branch '$branch' of the settings repo. Is there a network?"
+in_dir fetch -q -- "$repo" "+refs/heads/$branch:refs/remotes/settings-pin/$branch" ||
+  die "Could not get branch '$branch' of the config repo. Is there a network?"
 in_dir merge-base --is-ancestor "$commit" "refs/remotes/settings-pin/$branch" 2>/dev/null ||
-  die "commit ${commit:0:9} is not on branch '$branch' on GitHub. Push the settings commit, or correct settings-pin.json."
+  die "commit ${commit:0:9} is not on branch '$branch' on GitHub. Push the config commit, or correct settings-pin.json."
 
 if [[ "$head" != "$commit" ]]; then
   [[ -n "$(in_dir branch -r --contains "$head")" ]] ||
-    die "the settings folder is at ${head:0:9}, which is not on GitHub. Push it first, so that it cannot get lost."
+    die "the config folder is at ${head:0:9}, which is not on GitHub. Push it first, so that it cannot get lost."
   in_dir -c advice.detachedHead=false checkout -q --no-overwrite-ignore --detach "$commit" ||
-    die "git could not move the settings to ${commit:0:9}."
+    die "git could not move the config to ${commit:0:9}."
 fi
-echo "Settings: ${commit:0:9} from branch '$branch'."
+echo "Config: ${commit:0:9} from branch '$branch'."

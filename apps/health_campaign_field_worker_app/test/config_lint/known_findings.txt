@@ -1,5 +1,5 @@
 # Known findings of the flow config lint (flow_configs_quality_test.dart).
-# This list belongs to the settings commit in tools/release/settings-pin.json: with the config
+# This list belongs to the config commit in tools/release/settings-pin.json: with the config
 # clone at another commit, expect new and stale lines that are not regressions.
 # Format: rule | file | where | detail | reason (reason >= 20 characters).
 # A line whose finding no longer occurs fails the test: delete it when the

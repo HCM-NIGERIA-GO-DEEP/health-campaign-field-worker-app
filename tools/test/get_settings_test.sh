@@ -8,7 +8,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${GET_SETTINGS:-$HERE/../release/get_settings.sh}"
 PASS=0
 FAIL=0
-ROOT="$(mktemp -d)"
+unset $(git rev-parse --local-env-vars) # set in a git hook: these tests would then write to that repo
+ROOT="$(mktemp -d)" || exit 2
 trap 'rm -rf "${ROOT:?}"' EXIT
 
 # No setting of the person who runs this; line endings as on our Windows machines.
@@ -19,7 +20,7 @@ git config --global core.autocrlf true
 git config --global core.safecrlf false
 git config --global init.defaultBranch main
 
-# The settings repo on "GitHub": C1 and C2 on main, C3 on side.
+# The config repo on "GitHub": C1 and C2 on main, C3 on side.
 WORK="$ROOT/work"
 git init -q "$WORK"
 commit() { # name value
@@ -56,7 +57,7 @@ pin() { # commit [branch]
     "$REMOTE" "${2:-main}" "$1" >"$APP/tools/release/settings-pin.json"
 }
 
-run() { OUT="$(bash "$APP/tools/release/get_settings.sh" "$@" 2>&1)"; CODE=$?; }
+run() { OUT="$(env ${HOOK:+GIT_DIR="$APP/.git"} bash "$APP/tools/release/get_settings.sh" "$@" 2>&1)"; CODE=$?; }
 head_is() { [[ "$(git -C "$D" rev-parse HEAD)" == "$1" ]]; }
 
 check() { # what, then the condition as a command
@@ -86,6 +87,14 @@ ok; check "forward" head_is "$C2"
 pin "$C1"; run
 ok; check "back" head_is "$C1"
 
+# Git sets GIT_DIR for a hook. Every git command then works on that repo.
+start "started by a git hook of the app repo"
+pin "$C1"; APP_HEAD="$(git -C "$APP" rev-parse HEAD)"; HOOK=yes
+run; ok; check "at the pin" head_is "$C1"
+pin "$C2"; run; ok; check "moved" head_is "$C2"
+run --check; ok; HOOK=""
+check "app repo not moved" test "$(git -C "$APP" rev-parse HEAD)" = "$APP_HEAD"
+
 start "a branch that is newer than the clone, and back again"
 pin "$C1"; run
 git -C "$WORK" push -q "$REMOTE" side:later
@@ -98,6 +107,7 @@ ok; check "back on main" head_is "$C2"
 start "already at the pin: the branch stays checked out"
 pin "$C2"; git clone -q "$REMOTE" "$D"; run
 ok; check "still on main" test "$(git -C "$D" symbolic-ref --short HEAD)" = main
+run --check; ok
 
 start "git will not overwrite a new file outside json"
 pin "$C1"; run; echo mine >"$D/mdms_out/c2.txt"; pin "$C2"; run
@@ -178,6 +188,12 @@ stops_in() { # mode
     stops "settings-pin.json"; check "made nothing" test ! -e "$D"
   done
 
+  start "a repo in the pin file that git would read as an option ${mode:-move}"
+  pin "$C1"; run; good="$REMOTE"; REMOTE="--upload-pack=touch '$T/ran';"; pin "$C2"; run $mode
+  check "exit 1" test "$CODE" -eq 1; check "ran nothing" test ! -e "$T/ran"
+  mv "$D" "$T/away"; run $mode
+  check "exit 1" test "$CODE" -eq 1; check "ran nothing" test ! -e "$T/ran"
+
   start "no pin file ${mode:-move}"
   run $mode
   stops "settings-pin.json"; check "made nothing" test ! -e "$D"
@@ -194,15 +210,26 @@ start "the pin is only on this machine"
 pin "$C1"; run
 echo '{"v": 7}' >"$D/json/A.json"; git -C "$D" commit -qam mine; MINE="$(git -C "$D" rev-parse HEAD)"
 pin "$MINE"; run
-stops "Push the settings commit"
+stops "Push the config commit"
+run --check
+stops "Push the config commit"
 
 start "the pin is not known anywhere"
 pin "$C1"; run; pin 1234567890123456789012345678901234567890; run
-stops "Push the settings commit"; check "not moved" head_is "$C1"
+stops "Push the config commit"; check "not moved" head_is "$C1"
 
 start "the pin is on another branch than the file says"
 pin "$C1"; run; pin "$C3" main; run
-stops "Push the settings commit"; check "not moved" head_is "$C1"
+stops "Push the config commit"; check "not moved" head_is "$C1"
+pin "$C3" side; run; ok; run --check; ok
+pin "$C3" main; run --check
+stops "Push the config commit"
+
+start "a branch whose name only ends the same"
+git -C "$WORK" push -q "$REMOTE" side:feat/main
+pin "$C3" feat/main; run; ok; run --check; ok
+pin "$C3" main; run --check
+stops "Push the config commit"
 
 start "GitHub does not answer"
 pin "$C1"; run; pin "$C2"; mv "$REMOTE" "$REMOTE.off"; run

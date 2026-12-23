@@ -4,7 +4,7 @@
 //
 // A finding fails the test unless known_findings.txt lists it with a reason; a
 // listed finding that no longer occurs also fails, so the list only shrinks.
-// known_findings.txt belongs to the settings commit in
+// known_findings.txt belongs to the config commit in
 // tools/release/settings-pin.json: run with the config clone at that commit.
 //
 // Run from the app folder (apps/health_campaign_field_worker_app): the paths
@@ -83,7 +83,7 @@ void main() {
             'The APK cannot be built without it either.');
   });
 
-  test('settings folder is at the commit in tools/release/settings-pin.json',
+  test('config is at the commit in tools/release/settings-pin.json',
       () {
     final pin = (jsonDecode(File(_pinFile).readAsStringSync())
         as Map<String, dynamic>)['commit'];
@@ -95,7 +95,7 @@ void main() {
     expect(head, pin,
         reason: 'assets/configs is at $head, but settings-pin.json says $pin. '
             'Run tools/release/get_settings.sh, or put the new commit in '
-            'settings-pin.json. Fix this first: with other settings, the '
+            'settings-pin.json. Fix this first: with another config, the '
             'findings below are not about this app.');
   });
 

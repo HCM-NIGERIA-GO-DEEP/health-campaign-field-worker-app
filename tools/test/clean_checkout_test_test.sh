@@ -7,7 +7,8 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${CLEAN_CHECKOUT:-$HERE/../release/clean_checkout_test.sh}"
 APP=apps/health_campaign_field_worker_app
-ROOT="$(mktemp -d)"
+unset $(git rev-parse --local-env-vars) # set in a git hook: these tests would then write to that repo
+ROOT="$(mktemp -d)" || exit 2
 trap 'rm -rf "${ROOT:?}"' EXIT
 export GIT_CONFIG_GLOBAL="$ROOT/gitconfig" GIT_CONFIG_NOSYSTEM=1
 git config --global user.name t
@@ -84,6 +85,7 @@ start() { # name, [key folder]
   echo lock >"$R/$APP/pubspec.lock"
   echo gradle >"$R/$APP/android/app/build.gradle"
   printf '%s\n' .env key.properties local.properties '*.jks' build/ "$APP/assets/configs/" >"$R/.gitignore"
+  echo '*.sh text eol=lf' >"$R/.gitattributes" # as in the real repo
   git init -q "$R"
   git -C "$R" add -A
   git -C "$R" commit -qm app
@@ -145,20 +147,23 @@ key_at() { # name, key folder, storeFile
   check "the key was inside the clone" test "$(tail -n 1 "$SEEN" | tr -d '/\\')" = "$(tail -n 1 "$SEEN")"
   private_files
 }
+only_on_windows() {
+  if command -v cygpath >/dev/null; then "$@"; else echo "Left out, it needs Windows: $2"; fi
+}
 short_key_paths() {
   key_at "android/app" "" k.jks
   key_at "a path that leaves the repo" OUTSIDE ../../../../../keys/k.jks
-  key_at "a Windows path that leaves the repo" OUTSIDE ../../../../../keys/k.jks
+  only_on_windows key_at "a Windows path that leaves the repo" OUTSIDE ../../../../../keys/k.jks
 }
 full_key_paths() {
   key_at "a full path" OUTSIDE FULL
-  key_at "a full Windows path" OUTSIDE FULL
+  only_on_windows key_at "a full Windows path" OUTSIDE FULL
 }
 steps_can_fail() {
   start "other Flutter version"; FAKE_VERSION=3.22.1 run; stops_at "Flutter version"; says "3.22.1"
   start "wrong lock file"; FAKE_PUB=65 run; stops_at "strict install"
   start "wrong pin"; pin 1234567890123456789012345678901234567890
-  git -C "$R" commit -qam pin; run; stops_at "settings"; says "Push the settings commit"
+  git -C "$R" commit -qam pin; run; stops_at "config"; says "Push the config commit"
   start "analysis"; FAKE_ANALYZE=1 run --tests; stops_at "code analysis"
   start "the tests change a file"; FAKE_CHANGE=1 run --tests; stops_at "git still sees"; says "pubspec.lock"
 }
@@ -171,8 +176,8 @@ tests_can_fail() {
 build_can_fail() {
   start "build"; FAKE_BUILD=1 run --build; stops_at "signed release build"; private_files
   start "APK version"; FAKE_CODE=12 run --build; stops_at "APK has the version"; private_files
-  start "APK with other settings"; FAKE_OTHER=1 run --build; stops_at "APK has the settings"
-  start "APK with one more settings file"; FAKE_EXTRA=1 run --build; stops_at "APK has the settings"
+  start "APK with other config"; FAKE_OTHER=1 run --build; stops_at "APK has the config"
+  start "APK with one more config file"; FAKE_EXTRA=1 run --build; stops_at "APK has the config"
 }
 refusals() {
   start "no .env"; mv "$R/$APP/.env" "$T/env"; run --build; refuses ".env"
@@ -183,7 +188,15 @@ refusals() {
   start "wrong option"; run --tets; refuses "unknown option '--tets'"
 }
 
-groups="all_good short_key_paths full_key_paths steps_can_fail tests_can_fail build_can_fail refusals"
+from_a_git_hook() { # git then says which repo to use, and that is the one of the developer
+  start "started from a git hook"
+  local branch; branch="$(git -C "$R" symbolic-ref HEAD)"
+  export GIT_DIR="$R/.git"; run; unset GIT_DIR
+  passes
+  check "the developer is still on the branch" test "$(git -C "$R" symbolic-ref HEAD)" = "$branch"
+}
+
+groups="from_a_git_hook all_good short_key_paths full_key_paths steps_can_fail tests_can_fail build_can_fail refusals"
 for group in $groups; do
   ( $group; echo "$PASS $FAIL" >"$ROOT/result.$group" ) &
 done
