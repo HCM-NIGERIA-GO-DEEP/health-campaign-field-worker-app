@@ -14,6 +14,36 @@ const app_ = 'apps/health_campaign_field_worker_app';
 const executorFile = 'packages/digit_flow_builder/lib/action_handler/executors/transformer_executor.dart';
 const mappingFile = 'packages/digit_flow_builder/lib/data/transformer_config.dart';
 
+/// Code of a small app, with one place for each kind of name that the config rules look for.
+const namesFile = 'packages/names/lib/names.dart';
+const namesOfTheApp = '''
+final functionRegistry = {
+  'inTheForms': f,
+};
+final Map<String, num Function(num)> functionsWithOneNumberArg = {
+  'abs': f,
+};
+enum PropertySchemaFormat { text, date }
+class CardWidget implements FlowWidget {
+  String get format => 'card';
+}
+void all() {
+  FlowWidgetFactory.register(CardWidget());
+  register('NAVIGATION', NavigationExecutor());
+  register('FETCH_TRANSFORMER_CONFIG', TransformerExecutor());
+  if (screenType == 'FORM' || screenType == 'TEMPLATE') open(schemaKey: 'REGISTRATION');
+    switch (actionType) {
+      case 'REQUEST_PERMISSION':
+    }
+  final page = {'label': pageMap['label'], 'properties': pageMap['properties']};
+}
+  Widget _buildWidget(Map config) {
+    switch (format) {
+      case 'card':
+    }
+}
+''';
+
 /// Below "Partly there". A removal by hand and a commit that is not there yet can look the same.
 const lookFirst = 'Look before you paste: what is "not there" may have been removed on purpose';
 
@@ -93,6 +123,7 @@ Future<void> main() async {
     await appCodeTests(await TestRepo.create('${temp.path}/code of the app'));
     await newFindingsTests();
     await reportTests();
+    await moduleTests(tool);
     await runTests(await Small.create('${temp.path}/with a run'), tool);
   } finally {
     temp.deleteSync(recursive: true);
@@ -236,6 +267,7 @@ Future<void> appCodeTests(TestRepo repo) async {
     'packages/one/test/d.dart': "FunctionRegistry.register('inATestOfAPackage', f);",
     'packages/forms/lib/e.dart': "final functionRegistry = {\n  'inTheMap': f,\n};\n",
     'other/lib/f.dart': "FunctionRegistry.register('elsewhere', f);",
+    namesFile: namesOfTheApp,
     executorFile: executor,
     mappingFile: 'final jsonConfig = {"delivery": {"models": {}}};',
   };
@@ -244,10 +276,12 @@ Future<void> appCodeTests(TestRepo repo) async {
     'packages/one/lib/src/ä b.dart': '',
     'packages/one/sub/lib/c.dart': '',
     'packages/forms/lib/e.dart': '',
+    namesFile: '',
   };
   final versions = {
     'good': good,
     'functions, empty': {...good, ...noFunctions},
+    'actions, empty': {...good, namesFile: namesOfTheApp.replaceAll("  register(", '  forget(')},
     'context keys, empty': {...good, executorFile: 'final contextMap = buildMap();'},
     'context keys, no file': {...good}..remove(executorFile),
     'mappings, empty': {...good, mappingFile: 'final jsonConfig = {};'},
@@ -261,7 +295,8 @@ Future<void> appCodeTests(TestRepo repo) async {
 
   await test('app code: functions of the app and of all packages, as in the test of the config rules', () async {
     final code = await AppCode.read(Git(repo.dir), ids['good']!);
-    equal(code.functions, {'inTheApp', 'inAPackage', 'deeper', 'inTheMap'});
+    equal(code.known.flowFunctions, {'inTheApp', 'inAPackage', 'deeper'});
+    equal(code.known.formFunctions, {'inTheMap', 'inTheForms'});
     equal(code.contextKeys, {'projectId', 'tenantId'});
     equal(code.mappings, {
       'delivery': {'models': <String, Object?>{}},
@@ -286,7 +321,20 @@ Future<void> appCodeTests(TestRepo repo) async {
 
 Future<void> newFindingsTests() async {
   const code = AppCode(
-    functions: {'known'},
+    known: AppNames(
+      flowFunctions: {'known'},
+      formFunctions: {'inForms'},
+      conditionFunctions: {'abs'},
+      actions: {'NAVIGATION', 'FETCH_TRANSFORMER_CONFIG'},
+      permissionActions: {'REQUEST_PERMISSION'},
+      screenTypes: {'FORM', 'TEMPLATE'},
+      fieldFormats: {'text'},
+      widgetFormats: {'card'},
+      permissionFormats: {'card'},
+      pageKeys: {'label', 'properties'},
+      modules: {'A', 'B', 'C'},
+      modulesNotFromServer: {},
+    ),
     contextKeys: {'projectId'},
     mappings: {
       'delivery': {
@@ -324,7 +372,7 @@ Future<void> newFindingsTests() async {
           },
         ],
       };
-  Map<String, Object?> file(List<Object?> flows) => {'flows': flows};
+  Map<String, Object?> file(List<Object?> flows) => {'initialPage': 'S', 'flows': flows};
   List<String> ids(Map<String, Object?> ours, Map<String, Object?> server) =>
       [for (final f in newFindings(code, ours: ours, server: server)) f.id];
 
@@ -334,7 +382,7 @@ Future<void> newFindingsTests() async {
     equal(ids({'A.json': file([ours])}, {'A.json': file([server])}), [
       'context-key-not-supplied | A.json | S:delivery | childName',
       'data-key-not-read | A.json | S:delivery | madeUp',
-      'unknown-fn | A.json | - | onlyServer',
+      'unknown-fn | A.json | S | onlyServer x1',
     ]);
   });
 
@@ -342,7 +390,77 @@ Future<void> newFindingsTests() async {
     final config = file([screen('S', text: '{{fn:madeUp(a)}}')]);
     equal(
         ids({'A.json': config, 'B.json': file([])}, {'A.json': config, 'B.json': config}),
-        ['unknown-fn | B.json | - | madeUp']);
+        ['unknown-fn | B.json | S | madeUp x1']);
+  });
+
+  await test('new findings: more of the same is new, less is not', () {
+    Map<String, Object?> calls(int n) => {'A.json': file([screen('S', text: '{{fn:both(a)}} ' * n)])};
+    equal(ids(calls(2), calls(3)), ['unknown-fn | A.json | S | both x3']);
+    equal(ids(calls(2), calls(2)), <String>[]);
+    equal(ids(calls(2), calls(1)), <String>[]);
+  });
+
+  await test('new findings: names that the app does not know', () {
+    final server = {
+      'initialPage': 'gone',
+      'flows': [
+        {
+          'name': 'S',
+          'screenType': 'LIST',
+          'label': '{{fn:known(a)',
+          'visible': '{{fn:inForms(a)}}',
+          'body': [
+            {
+              'format': 'text',
+              'onAction': [
+                {'actionType': 'NAVIGATE'},
+                {
+                  'actionType': 'NAVIGATION',
+                  'properties': {'name': 'gone'},
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    equal(ids({'A.json': file([screen('S')])}, {'A.json': server}), [
+      'malformed-fn | A.json | S | known x1',
+      'unknown-action | A.json | S | NAVIGATE x1',
+      'unknown-fn | A.json | S | inForms x1',
+      'unknown-format | A.json | S | text x1',
+      'unknown-screen | A.json | - | initialPage gone x1',
+      'unknown-screen | A.json | S | NAVIGATION to gone x1',
+      'unknown-screen | A.json | S | screenType LIST x1',
+    ]);
+  });
+
+  await test('new findings: nothing about blocks of a form that never run, but about what the form does with a text', () {
+    Map<String, Object?> form(Map<String, Object?> page) => file([
+          {
+            'name': 'S',
+            'screenType': 'FORM',
+            'pages': [
+              {'page': 'p', ...page}
+            ],
+          },
+        ]);
+    const dead = {
+      'format': 'button',
+      'label': '{{fn:made(a)}}',
+      'onAction': [
+        {'actionType': 'NAVIGATE'}
+      ],
+    };
+    equal(ids({'A.json': form({})}, {'A.json': form({'footer': [dead, dead], 'onAction': [dead]})}), <String>[]);
+    equal(ids({'A.json': form({})}, {'A.json': form({'label': '{{fn:known(a)}}'})}),
+        ['fn-in-form-text | A.json | S | known x1']);
+  });
+
+  await test('new findings: nothing about the files of modules, the report says that itself', () {
+    // The app opens A, B and C. The server has one of them, with a name that phones do not read.
+    equal(ids({}, {'A.json': {...file([screen('S')]), 'name': 'AA'}}), <String>[]);
+    equal(ids({}, {'A.json': {...file([]), 'name': 'A'}}), <String>[]);
   });
 
   await test('new findings: actions on a page of a form are not among them', () {
@@ -403,6 +521,7 @@ final publicTexts = PublicTexts()
 ({String text, int exitCode}) report({
   int? changed,
   Map<String, String> notRun = const {},
+  Map<String, String?> unread = const {},
   bool upToDate = true,
   int records = 1,
   List<PartResult> results = const [],
@@ -414,6 +533,7 @@ final publicTexts = PublicTexts()
       pin: 'c0ffee12'.padRight(40, '0'),
       changed: changed,
       notRun: notRun,
+      unread: unread,
       upToDate: upToDate,
       records: records,
       results: results,
@@ -610,6 +730,28 @@ Nothing to look at, if the answer is complete.
 Look at: 1 module that was not compared.
 ''');
     equal(made.exitCode, 1);
+  });
+
+  await test('report: a record that no phone reads, its name only if it is public', () {
+    final made = report(
+      notRun: {'INVENTORY': 'not in this file, or cut off'},
+      unread: {'stock': null, 'delivery': 'CLOSEHOUSEHOLD', 'Zainabu Madeupson': null, 'Zainabu madeupson': null},
+    );
+    const line = '- NOT RUN: (name that is not in our repo, 17 characters), phones do not read a module with this name\n';
+    equal(made.text, '''
+# Server config check
+
+- App commit: `a1b2c3d4e`. Config commit: `c0ffee1`
+- NOT RUN: INVENTORY, not in this file, or cut off
+- NOT RUN: stock, phones do not read a module with this name
+- NOT RUN: delivery, phones do not read a module with this name. They read CLOSEHOUSEHOLD, and "name" in our file is wrong
+$line$line- 0 screens: 0 equal, 0 older than ours, 0 changed on the server, 0 as in another commit
+- Not compared: option lists (enums) that phones get from a master
+
+Look at: 5 modules that were not compared.
+''');
+    equal(made.exitCode, 1);
+    equal(report(unread: {'stock': null}).exitCode, 1);
   });
 
   await test('report: the last line has only the numbers that are not 0', () {
@@ -913,6 +1055,39 @@ ${List.filled(5, '- COMPLAINTS / create, 12 places').join('\n')}''');
 - unknown-fn, REGISTRATION: publicFunction''');
   });
 
+  await test('part 4: the rules for names, each name only if it is public', () {
+    const hidden7 = '(name that is not in our repo, 7 characters)';
+    LintFinding counted(String rule, String where, String detail, [int count = 1]) =>
+        LintFinding(rule: rule, file: 'REGISTRATION.json', where: where, detail: detail, count: count);
+    String line(LintFinding f) => part(4, [], findings: [f]);
+    equal(line(counted('unknown-fn', 'home', 'publicFunction', 3)),
+        '- unknown-fn, REGISTRATION: home, publicFunction x3');
+    equal(line(counted('unknown-fn', 'zainabu', 'zainabu')), '- unknown-fn, REGISTRATION: $hidden7, $hidden7');
+    equal(line(counted('malformed-fn', 'home', 'publicFunction')), '- malformed-fn, REGISTRATION: home, publicFunction');
+    equal(line(counted('malformed-fn', 'home', 'zainabu', 2)), '- malformed-fn, REGISTRATION: home, $hidden7 x2');
+    equal(line(counted('malformed-fn', 'home', '(no name)')), '- malformed-fn, REGISTRATION: home, (no name)');
+    equal(line(counted('fn-in-form-text', 'home', 'publicFunction')),
+        '- fn-in-form-text, REGISTRATION: home, publicFunction');
+    equal(line(counted('fn-in-form-text', 'home', 'zainabu')), '- fn-in-form-text, REGISTRATION: home, $hidden7');
+    equal(line(counted('unknown-action', 'home', 'zainabu')), '- unknown-action, REGISTRATION: home, $hidden7');
+    equal(line(counted('unknown-action', 'home', '(empty)')), '- unknown-action, REGISTRATION: home, (empty)');
+    equal(line(counted('unknown-format', 'home', 'icon')), '- unknown-format, REGISTRATION: home, icon');
+    equal(line(counted('unknown-format', 'home', 'zainabu')), '- unknown-format, REGISTRATION: home, $hidden7');
+    const words = [
+      'NAVIGATION to', 'BACK_NAVIGATION to', 'popUntilPageName', 'conditionalNavigateTo', 'initialPage', 'screenType' //
+    ];
+    for (final what in words) {
+      equal(line(counted('unknown-screen', 'home', '$what stock')), '- unknown-screen, REGISTRATION: home, $what stock');
+      equal(line(counted('unknown-screen', 'home', '$what zainabu')),
+          '- unknown-screen, REGISTRATION: home, $what $hidden7');
+      equal(line(counted('unknown-screen', '-', '$what (empty)')), '- unknown-screen, REGISTRATION: $what (empty)');
+    }
+    // What looks like a word or a count of the rule itself can be from the server.
+    equal(line(counted('unknown-action', 'home', 'initialPage zainabu')),
+        '- unknown-action, REGISTRATION: home, (name that is not in our repo, 19 characters)');
+    equal(line(counted('unknown-format', 'home', 'zain x5')), '- unknown-format, REGISTRATION: home, $hidden7');
+  });
+
   await test('part 4: sorted, no line twice, and our file of the permission page under its module', () {
     equal(
         part(4, [], findings: [
@@ -935,6 +1110,20 @@ ${List.filled(5, '- COMPLAINTS / create, 12 places').join('\n')}''');
       finding('unknown-fn', 'REGISTRATION', '-', 'Zainabu'),
     ]);
     isTrue(made.text.endsWith('\nLook at: 1 line in part 4.\n'), 'the number of lines, not of findings');
+  });
+}
+
+Future<void> moduleTests(Directory tool) async {
+  await test('modules: the check reads the same ones as the app of this clone', () {
+    final sources = [
+      for (final f in Directory.fromUri(tool.uri.resolve('../../$app_/lib')).listSync(recursive: true))
+        if (f is File && f.path.endsWith('.dart')) f.readAsStringSync(),
+    ];
+    final app = AppNames.fromSources(sources);
+    equal(app.modulesNotFromServer, notFromServer);
+    equal({...modules.keys, ...notFromServer}, app.modules);
+    equal(modules.length + notFromServer.length, app.modules.length, 'no module in both');
+    modules.forEach((module, path) => equal(path, pathOf(module)));
   });
 }
 
@@ -1006,6 +1195,8 @@ Map<String, Object?> _configAt(int step) => {
       'HFREFERRAL': {'flows': [page('referral', 'the app keeps the last one', []), page('referral', 'REFERRAL', [])]},
       'COMPLAINTS': {'flows': [page('inbox', 'INBOX', ['open']), page('view', 'VIEW', [])]},
       'CLOSEHOUSEHOLD': {
+        // As in our real file: not the name that phones read.
+        'name': 'CLOSEDHOUSEHOLD',
         'flows': [
           page('close', 'CLOSE', []),
           if (step < 3) page('reasons', 'REASONS', []),
@@ -1130,6 +1321,7 @@ class Small {
       '.gitignore': '/$app_/build/\n/$folder/\n',
       pinFile: pin(config['4']!),
       '$app_/lib/functions.dart': "FunctionRegistry.register('known', f);\n",
+      namesFile: namesOfTheApp,
       executorFile: 'final contextMap = {\n  "projectId": 1,\n};\n',
       mappingFile: '''
 final jsonConfig = {
@@ -1561,7 +1753,11 @@ Only on the server. Pasting our file undoes it
 - REGISTRATION / DELIVERY, 1 place. The rest is as in our config
   - pages[details].properties[date].label: server not there, ours "DATE"
 
-Look at: 2 screens in part 2.
+## 4. Does not fit the app
+
+- unknown-format, REGISTRATION: home, (empty)
+
+Look at: 2 screens in part 2, 1 line in part 4.
 """);
       isTrue(!result.report.contains('partly there'), 'not older');
     });
@@ -1638,8 +1834,8 @@ Partly there: some places are as in our config, some are older. $lookFirst
 ## 4. Does not fit the app
 
 - two screens with one name, INVENTORY: stock
-- unknown-fn, INVENTORY: (name that is not in our repo, 16 characters)
-- unknown-fn, REGISTRATION: newFunction
+- unknown-fn, INVENTORY: (name that is not in our repo, 17 characters), (name that is not in our repo, 16 characters)
+- unknown-fn, REGISTRATION: overview, newFunction
 
 Look at: 4 screens in part 1, 4 in part 2, 4 in part 3, 3 lines in part 4, 2 modules that were not compared.
 """);
@@ -1693,6 +1889,27 @@ ${head(app, 'without')}- NOT RUN: REGISTRATION, not in this file. New phones use
 - NOT RUN: CLOSEHOUSEHOLD, not in this file. New phones use the JSON in the APK, others keep the copy that they have
 - NOT RUN: PERMISSIONHANDLER, not in this file. New phones show an empty permission page, others keep the copy that they have
 $nothing""");
+    });
+
+    await test('run: an active record with a name that phones do not read is not silent', () async {
+      final result = await small.check(answer(configAt(4), [
+        record('CLOSEDHOUSEHOLD', configAt(4)['CLOSEHOUSEHOLD']!),
+        record('Zainabu Madeupson', {'flows': []}),
+        attendance,
+        // Phones do not get these two at all.
+        record('SWITCHEDOFF', {'flows': []}, active: false),
+        record('NOTSELECTED', {'flows': []}, selected: false),
+      ]));
+      equal(result.report, """
+${head('good')}- Last change on the server: 2026-12-01
+- NOT RUN: CLOSEDHOUSEHOLD, phones do not read a module with this name. They read CLOSEHOUSEHOLD, and "name" in our file is wrong
+- NOT RUN: (name that is not in our repo, 17 characters), phones do not read a module with this name
+- 17 screens: 17 equal, 0 older than ours, 0 changed on the server, 0 as in another commit
+- Not compared: option lists (enums) that phones get from a master
+
+Look at: 2 modules that were not compared.
+""");
+      equal(result.code, 1);
     });
 
     await test('run: a record without a screen is not compared, only a permission page that is switched off', () async {
@@ -1776,7 +1993,8 @@ Look at: 2 screens in part 2, 7 modules that were not compared.
       home['heading'] = 'HOME_NEW ${values.join(' ')}';
       for (final value in values) {
         screenIn(registration, 'search')[value] = value; // a key and a text
-        (screenIn(registration, 'overview')['body'] as List).add({'fieldName': value, 'name': value, 'key': value});
+        (screenIn(registration, 'overview')['body'] as List)
+            .add({'fieldName': value, 'name': value, 'key': value, 'format': value});
         (details['properties'] as List).add({'fieldName': value, 'schemaCode': value});
         (delivery['pages'] as List).add({'page': value, 'properties': []});
         ((action['properties'] as Map)['data'] as List).add({'key': value, 'value': value});
@@ -1784,11 +2002,17 @@ Look at: 2 screens in part 2, 7 modules that were not compared.
           'actionType': 'FETCH_TRANSFORMER_CONFIG',
           'properties': {'configName': value},
         });
+        (delivery['onAction'] as List)
+          ..add({'actionType': value})
+          ..add({
+            'actionType': 'NAVIGATION',
+            'properties': {'name': 'no $value'},
+          });
         // The same name twice: also a line in part 4.
         (registration['flows'] as List).addAll([page(value, value, [value]), page(value, value, [value])]);
       }
-      (registration['flows'] as List).add(page('more', '{{fn:zainabuMadeupson(x)}} {{fn:user4711(x)}}', []));
-      // Our config never had these two names, but the code of the app has them. So they are public, too.
+      (registration['flows'] as List).add(page('more', '{{fn:zainabuMadeupson(x)}} {{fn:user4711(x)}} {{fn:inTheForms(x)}}', []));
+      // Our config never had this one and the next two names, but the code of the app has them. So they are public, too.
       (delivery['onAction'] as List).add({
         'actionType': 'FETCH_TRANSFORMER_CONFIG',
         'properties': {'configName': 'mappingOfTheApp', 'data': []},
@@ -1807,6 +2031,9 @@ Look at: 2 screens in part 2, 7 modules that were not compared.
           '- data-key-not-read, $inPart4:delivery, $name',
           '- unknown-transformer-config, $inPart4:FETCH_TRANSFORMER_CONFIG, $name (not in transformer_config.dart)',
           '- two screens with one name, REGISTRATION: $name',
+          '- unknown-action, $inPart4, $name',
+          '- unknown-format, REGISTRATION: overview, $name',
+          '- unknown-screen, $inPart4, NAVIGATION to (name that is not in our repo, ${value.length + 3} characters)',
         ]) {
           isTrue(lines.contains(line), '$line\nis in the report:\n${result.report}');
         }
@@ -1815,6 +2042,8 @@ Look at: 2 screens in part 2, 7 modules that were not compared.
       isTrue(lines.contains(number), 'the number');
       const ofTheApp = '- context-key-not-supplied, REGISTRATION: DELIVERY:mappingOfTheApp, keyOfTheApp';
       isTrue(lines.contains(ofTheApp), 'names in the code of the app:\n${result.report}');
+      const formsOnly = '- unknown-fn, REGISTRATION: (name that is not in our repo, 4 characters), inTheForms';
+      isTrue(lines.contains(formsOnly), 'a function of the app:\n${result.report}');
       equal(result.screen.where((l) => l.startsWith('Not in the report: unknown-fn')).toList(), [
         'Not in the report: unknown-fn, REGISTRATION: user4711',
         'Not in the report: unknown-fn, REGISTRATION: zainabuMadeupson',

@@ -27,6 +27,9 @@ const modules = {
   'PERMISSIONHANDLER': 'json/PERMISSION_HANDLER.json',
 };
 
+/// The app opens it, but it never reads it from the server (flow_navigation_utils.dart).
+const notFromServer = {'ATTENDANCE'};
+
 /// `PERMISSION_HANDLER.json` for `PERMISSIONHANDLER`: the config rules know files, not modules.
 String _fileOf(String module) => modules[module]!.split('/').last;
 String _moduleOf(String file) => modules.keys.firstWhere((module) => _fileOf(module) == file);
@@ -127,6 +130,13 @@ Future<int> _check(List<String> args, String repoRoot, StringSink screen) async 
     }
   }
 
+  // A phone saves such a record, but no code asks for its name. The second name: the module that has it in our file.
+  final unread = <String, String?>{
+    for (final r in records)
+      if (r.counts && !modules.containsKey(r.module) && !notFromServer.contains(r.module))
+        r.module: ours.keys.where((module) => _nameInside(ours[module]) == r.module).firstOrNull,
+  };
+
   final results = [
     for (final module in server.keys) ...await history.compare(module, server[module]!.data),
   ];
@@ -146,6 +156,7 @@ Future<int> _check(List<String> args, String repoRoot, StringSink screen) async 
     pin: pin,
     changed: changes.isEmpty ? null : changes.reduce(max),
     notRun: notRun,
+    unread: unread,
     upToDate: upToDate,
     records: count,
     results: results,
@@ -161,14 +172,17 @@ Future<int> _check(List<String> args, String repoRoot, StringSink screen) async 
     ..writeAsStringSync(text);
 
   screen.write(text);
-  for (final f in findings) {
-    if (f.rule == LintRules.unknownFunction && !public.hasWord(f.detail)) {
-      screen.writeln('Not in the report: ${f.rule}, ${_moduleOf(f.file)}: ${f.detail}');
-    }
-  }
+  final onlyHere = {
+    for (final f in findings)
+      if (f.rule == LintRules.unknownFunction && !public.hasWord(f.detail))
+        'Not in the report: ${f.rule}, ${_moduleOf(f.file)}: ${f.detail}',
+  };
+  onlyHere.forEach(screen.writeln);
   screen.writeln('Report: $reportPath');
   return exitCode;
 }
+
+Object? _nameInside(Object? config) => config is Map ? config['name'] : null;
 
 /// If one item of `flows` is not a map, the app opens nothing of this module (`_parseFlowsInIsolate` in
 /// flow_navigation_utils.dart, `_initializeConfig` in permissions_handler.dart).
@@ -273,6 +287,7 @@ Future<bool> _isRepo(Git git) async {
   required String pin,
   required int? changed,
   required Map<String, String> notRun,
+  required Map<String, String?> unread,
   required bool upToDate,
   required int records,
   required List<PartResult> results,
@@ -287,12 +302,12 @@ Future<bool> _isRepo(Git git) async {
 
   final screens = {1: n(Group.missing), 2: n(Group.onlyServer), 3: n(Group.elsewhere)}
     ..removeWhere((_, n) => n == 0);
+  final notCompared = notRun.length + unread.length;
   final lookAt = [
     for (final MapEntry(key: part, value: n) in screens.entries)
       '${part == screens.keys.first ? _count(n, 'screen') : n} in part $part',
     if (fit.isNotEmpty) '${_count(fit.length, 'line')} in part 4',
-    if (notRun.isNotEmpty)
-      '${_count(notRun.length, 'module')} that ${notRun.length == 1 ? 'was' : 'were'} not compared',
+    if (notCompared > 0) '${_count(notCompared, 'module')} that ${notCompared == 1 ? 'was' : 'were'} not compared',
   ];
   final complete = _mayBeCutOff(records) ? ', if the answer is complete' : '';
   List<String> section(String heading, List<String> lines) => lines.isEmpty ? [] : ['', '## $heading', '', ...lines];
@@ -302,6 +317,9 @@ Future<bool> _isRepo(Git git) async {
     '- App commit: `${app.substring(0, 9)}`. Config commit: `${pin.substring(0, 7)}`',
     if (day != null) '- Last change on the server: $day',
     for (final MapEntry(key: module, value: reason) in notRun.entries) '- NOT RUN: $module, $reason',
+    for (final MapEntry(key: name, value: ours) in unread.entries)
+      '- NOT RUN: ${parts.name(name)}, phones do not read a module with this name'
+          '${ours == null ? '' : '. They read $ours, and "name" in our file is wrong'}',
     if (!upToDate) '- Other branches: not up to date, the fetch did not work',
     if (_mayBeCutOff(records)) '- This answer may be cut off: it has $records records, and $records is a usual limit',
     // Not the numbers of the parts: a screen of part 2 can be in part 1 too, with "see part 2".
@@ -390,15 +408,15 @@ class _Parts {
         for (final f in findings)
           '- ${f.rule}, ${_moduleOf(f.file)}: ${f.where == '-' ? '' : '${_where(f.where)}, '}${_detail(f)}',
         for (final MapEntry(key: module, value: names) in doubleNames.entries)
-          for (final name in names) '- two screens with one name, $module: ${_name(name)}',
+          for (final name in names) '- two screens with one name, $module: ${this.name(name)}',
       }.toList()
         ..sort();
 
   /// A name from the server. If it is not public, only its length.
-  String _name(String name) => showAddress([Step.key(name)], public);
+  String name(String name) => showAddress([Step.key(name)], public);
 
   String _screen(PartResult r) =>
-      const {initialPagePart, firstScreenPart, disabledPart}.contains(r.name) ? r.name : _name(r.name);
+      const {initialPagePart, firstScreenPart, disabledPart}.contains(r.name) ? r.name : name(r.name);
   String _heading(PartResult r) => '${r.module} / ${_screen(r)}';
 
   /// Null: both sides have this screen.
@@ -453,7 +471,19 @@ class _Parts {
   }
 
   String _detail(LintFinding f) {
-    if (f.rule == LintRules.unknownFunction && public.hasWord(f.detail)) return f.detail;
+    final count = f.count ?? 1;
+    return count == 1 ? _what(f) : '${_what(f)} x$count';
+  }
+
+  static final _screenWords = RegExp(
+      r'^((?:NAVIGATION to|BACK_NAVIGATION to|popUntilPageName|conditionalNavigateTo|initialPage|screenType) )(.*)$',
+      dotAll: true);
+
+  String _what(LintFinding f) {
+    const functions = {LintRules.unknownFunction, LintRules.malformedFunction, LintRules.functionInFormText};
+    if (functions.contains(f.rule) && public.hasWord(f.detail)) return f.detail;
+    final screen = f.rule == LintRules.unknownScreen ? _screenWords.firstMatch(f.detail) : null;
+    if (screen != null) return '${screen[1]}${_word(screen[2]!)}';
     const end = ' (not in transformer_config.dart)';
     if (!f.detail.endsWith(end)) return _word(f.detail);
     return '${_word(f.detail.substring(0, f.detail.length - end.length))}$end';
@@ -461,9 +491,10 @@ class _Parts {
 
   /// The config rules write some words themselves. All others can be from the server.
   String _word(String word) =>
-      const {'?', '(no configName)', 'data is not a list', 'entry without a String key'}.contains(word)
+      const {'?', '(no configName)', 'data is not a list', 'entry without a String key', '(empty)', '(no name)'}
+              .contains(word)
           ? word
-          : _name(word);
+          : name(word);
 }
 
 /// Each commit once.

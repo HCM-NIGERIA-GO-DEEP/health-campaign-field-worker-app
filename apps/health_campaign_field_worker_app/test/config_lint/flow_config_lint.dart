@@ -1,17 +1,21 @@
 /// Static checks for the flow config JSON files (assets/configs/json/*.json)
 /// against the transformer mappings (`jsonConfig` in digit_flow_builder's
-/// transformer_config.dart) and the `fn:` functions the app registers.
+/// transformer_config.dart) and the names the app knows: functions, actions,
+/// formats, screen types and modules.
 ///
 /// The flow engine drops a value silently when one link of the save chain is
 /// missing: NAVIGATION data -> FETCH_TRANSFORMER_CONFIG `data` -> mapping
 /// `__context:<key>`. These checks turn those silent drops, unknown functions
-/// and config blocks the engine never reads into test failures.
+/// and config blocks the engine never reads into test failures. An unknown
+/// action, screen or format is just as silent: a button that does nothing.
 ///
 /// Pure Dart (no Flutter or package imports), so the checks compile even when
 /// unrelated app code does not. The configs, the mappings and the
 /// known-findings file belong to one campaign branch: run the checks with the
 /// config clone on the branch that matches the app branch.
 library flow_config_lint;
+
+import 'dart:convert';
 
 /// One problem found in a config. [id] is stable across runs and is what the
 /// known-findings file lists.
@@ -21,6 +25,7 @@ class LintFinding {
     required this.file,
     required this.where,
     required this.detail,
+    this.count,
   });
 
   final String rule;
@@ -28,7 +33,14 @@ class LintFinding {
   final String where;
   final String detail;
 
-  String get id => '$rule | $file | $where | $detail';
+  /// How often [detail] stands in [where]. It is a part of the [id], because
+  /// a known line must not hide one more of the same. Null: the rule does not
+  /// count.
+  final int? count;
+
+  String get id => count == null ? idWithoutCount : '$idWithoutCount x$count';
+
+  String get idWithoutCount => '$rule | $file | $where | $detail';
 
   @override
   String toString() => id;
@@ -71,9 +83,41 @@ abstract final class LintRules {
   /// supplies: the field is saved as null by this action.
   static const contextKeyNotSupplied = 'context-key-not-supplied';
 
-  /// A `fn:<name>(` call to a function nothing registers: it resolves to ''
-  /// with no error.
+  /// A `fn:<name>(` call to a function that the engine at this place does not
+  /// know: it resolves to '' with no error. The flow builder and the forms
+  /// engine do not share their functions.
   static const unknownFunction = 'unknown-fn';
+
+  /// A `fn:` that is not written as the engine needs it, such as
+  /// `{{fn:name(x)`: it stays a text, or resolves to nothing.
+  static const malformedFunction = 'malformed-fn';
+
+  /// A `fn:` in a text of a form page that no engine runs: the user reads, or
+  /// saves, the text as it is.
+  static const functionInFormText = 'fn-in-form-text';
+
+  /// An `actionType` that nothing runs: the button does nothing.
+  static const unknownAction = 'unknown-action';
+
+  /// A target that is no screen of this file (in a form: no page of it), or a
+  /// `screenType` that the app does not draw.
+  static const unknownScreen = 'unknown-screen';
+
+  /// A field `format` that the forms engine does not know (it draws a plain
+  /// text field), or a widget `format` that nothing registers (the user reads
+  /// "Unknown widget format").
+  static const unknownFormat = 'unknown-format';
+
+  /// The app opens this module, but its file is not there or has no screen.
+  static const moduleMissing = 'module-missing';
+
+  /// The `name` in the file is not the one that the app reads. The app stores
+  /// a config from the server under this name, so phones would never use it.
+  static const moduleName = 'module-name';
+
+  /// A key that stands twice in one JSON object: the first one is lost with no
+  /// error.
+  static const duplicateKey = 'duplicate-key';
 
   static const hints = {
     configFileName:
@@ -95,22 +139,42 @@ abstract final class LintRules {
         'the mapping reads __context:<key> but this action does not pass it: '
             'add {"key": "<key>", "value": ...} to the action data',
     unknownFunction:
-        'no fn with this name is registered on this branch: fix the name or '
-            'register the function (needs an APK)',
+        'the engine at this place has no fn with this name (the flow builder '
+            'has FunctionRegistry, conditions and autoFillCondition of a form '
+            'field have functionRegistry of the forms engine): fix the name or '
+            'register the function there (needs an APK)',
+    malformedFunction:
+        'write {{fn:name(a, b)}}: small letters, no space after "fn:", nothing '
+            'behind the bracket, and no call inside of a call. A condition of '
+            'a form field has no "fn:", only name(a)',
+    functionInFormText:
+        'a form page runs "fn:" only in "value" of an autoFillCondition: fill '
+            'the field there, or give the value to the form in the "data" of '
+            'the NAVIGATION that opens it',
+    unknownAction:
+        'fix the actionType, or register an executor for it (needs an APK)',
+    unknownScreen:
+        'use the "name" of a screen in this file, or HOME; conditionalNavigateTo '
+            'takes a "page" of the same form; screenType is FORM or TEMPLATE',
+    unknownFormat:
+        'use a format of the forms engine for a field, and one of a registered '
+            'widget everywhere else',
+    moduleMissing: 'put the file back, with its screens in "flows"',
+    moduleName: 'write the name that the app reads into "name"',
+    duplicateKey: 'delete one of the two; the app reads only the last one',
   };
 
   static List<String> get all => hints.keys.toList();
 
   /// Rules that must be fixed, never listed as known: a wrong file ships in the
-  /// APK, invalid JSON breaks the module.
-  static const neverKnown = {configFileName, configJsonInvalid};
+  /// APK, invalid JSON breaks the module, of two equal keys one is lost.
+  static const neverKnown = {configFileName, configJsonInvalid, duplicateKey};
 }
 
 const _transformActions = {'FETCH_TRANSFORMER_CONFIG', 'REVERSE_TRANSFORM'};
 final _moduleFileName = RegExp(r'^[A-Z][A-Z0-9_]*\.json$');
 final _contextRef = RegExp(r'__context:([A-Za-z0-9_]+)');
 final _plainPathHead = RegExp(r'^([A-Za-z_][A-Za-z0-9_]*)');
-final _fnCall = RegExp(r'fn:([A-Za-z_][A-Za-z0-9_]*)\(');
 
 /// True when [fileName] is a module config file name, e.g. `REGISTRATION.json`.
 bool isModuleConfigFileName(String fileName) =>
@@ -122,16 +186,19 @@ bool isModuleConfigFileName(String fileName) =>
 /// module file names to their decoded JSON; a module file missing from
 /// [configs] is reported as invalid JSON. [transformerConfigs] is
 /// `jsonConfig`. [engineContextKeys] are the keys the transformer executor puts
-/// into the mapping context itself. [registeredFunctions] are the `fn:` names
-/// the app registers; pass null to skip the unknown-fn rule.
+/// into the mapping context itself. [names] is what the app knows; pass null to
+/// skip the rules that need it. [texts] maps file names to their raw text, for
+/// the duplicate-key rule: decoded JSON does not show it.
 List<LintFinding> lintFlowConfigs({
   required Iterable<String> files,
   required Map<String, Object?> configs,
   required Map<String, Object?> transformerConfigs,
   required Set<String> engineContextKeys,
-  Set<String>? registeredFunctions,
+  AppNames? names,
+  Map<String, String> texts = const {},
 }) {
   final findings = <LintFinding>{};
+  if (names != null) _checkModules(files.toSet(), configs, names, findings);
 
   for (final file in files.toList()..sort()) {
     if (!isModuleConfigFileName(file)) {
@@ -153,21 +220,16 @@ List<LintFinding> lintFlowConfigs({
       continue;
     }
     final config = configs[file];
-    if (registeredFunctions != null) {
-      _visit(config, (_, value) {
-        if (value is! String) return;
-        for (final m in _fnCall.allMatches(value)) {
-          final name = m.group(1)!;
-          if (!registeredFunctions.contains(name)) {
-            findings.add(LintFinding(
-              rule: LintRules.unknownFunction,
-              file: file,
-              where: '-',
-              detail: name,
-            ));
-          }
-        }
-      });
+    if (names != null) {
+      findings.addAll((_NameCheck(file, names)..checkConfig(config)).findings);
+    }
+    for (final (line, key) in duplicateKeys(texts[file] ?? '')) {
+      findings.add(LintFinding(
+        rule: LintRules.duplicateKey,
+        file: file,
+        where: 'line $line',
+        detail: key,
+      ));
     }
     final flows = config is Map ? config['flows'] : null;
     if (flows is! List) continue;
@@ -197,6 +259,368 @@ List<LintFinding> lintFlowConfigs({
   }
 
   return findings.toList()..sort((a, b) => a.id.compareTo(b.id));
+}
+
+/// The module of the permission page. Its file has another name, it runs its
+/// own few actions, and it always shows its first screen.
+const _permissionModule = 'PERMISSIONHANDLER';
+const _permissionFile = 'PERMISSION_HANDLER.json';
+
+void _checkModules(Set<String> files, Map<String, Object?> configs,
+    AppNames names, Set<LintFinding> findings) {
+  for (final module in names.modules) {
+    final file = module == _permissionModule ? _permissionFile : '$module.json';
+    void add(String rule, String detail) => findings
+        .add(LintFinding(rule: rule, file: file, where: '-', detail: detail));
+
+    // The permission page reads the server's copy or its copy in the Dart code.
+    final isPermissionPage = module == _permissionModule;
+    if (!files.contains(file) && !isPermissionPage) {
+      add(LintRules.moduleMissing, 'no file');
+    }
+    if (!configs.containsKey(file)) continue;
+    final config = configs[file];
+    final isOff =
+        isPermissionPage && config is Map && config['disabled'] == true;
+    final flows = config is Map ? config['flows'] : null;
+    if (!isOff && (flows is! List || flows.isEmpty)) {
+      add(LintRules.moduleMissing, 'no screens');
+    }
+    final name = config is Map ? config['name'] : null;
+    if (name != module && !names.modulesNotFromServer.contains(module)) {
+      add(LintRules.moduleName, '${name ?? _empty}, the app reads $module');
+    }
+  }
+}
+
+const _empty = '(empty)';
+
+/// Which code reads a text of a config.
+enum _Reader {
+  /// The flow builder: `{{fn:name(a)}}`, with the functions of FunctionRegistry.
+  flowBuilder,
+
+  /// `value` of an autoFillCondition: one call, with the functions of the forms
+  /// engine.
+  autoFill,
+
+  /// `visibilityCondition` and `submitCondition` of a form: `name(a)` without
+  /// `fn:`, with the functions of the forms engine and the built-in ones.
+  condition,
+
+  /// The other conditions of a form: only the built-in functions.
+  plainCondition,
+
+  /// All other texts of a form: nothing runs a function there.
+  formText,
+}
+
+/// Compares the names in one config file with those that the app knows.
+class _NameCheck {
+  _NameCheck(this.file, this.names);
+  final String file;
+  final AppNames names;
+
+  String _where = '-';
+  var _screens = <Object?>{};
+
+  /// The pages of the form, the formats that its place in the config can have,
+  /// and if each widget there needs one.
+  var _pages = <Object?>{};
+  var _formats = <String>{};
+  var _isTemplate = false;
+  final _counts = <LintFinding, int>{};
+
+  List<LintFinding> get findings => [
+        for (final MapEntry(key: f, value: count) in _counts.entries)
+          LintFinding(
+              rule: f.rule,
+              file: f.file,
+              where: f.where,
+              detail: f.detail,
+              count: count)
+      ];
+
+  void _add(String rule, String detail) => _counts.update(
+      LintFinding(rule: rule, file: file, where: _where, detail: detail),
+      (count) => count + 1,
+      ifAbsent: () => 1);
+
+  void checkConfig(Object? config) {
+    _formats = names.widgetFormats;
+    final flows = config is Map ? config['flows'] : null;
+    if (config is! Map || flows is! List) return _check(config);
+
+    _screens = {
+      'HOME',
+      for (final flow in flows.whereType<Map>()) flow['name']
+    };
+    _check({...config}..remove('flows'));
+    final first = config['initialPage'];
+    if (file != _permissionFile &&
+        flows.isNotEmpty &&
+        (first == 'HOME' || !_screens.contains(first ?? _empty))) {
+      _add(LintRules.unknownScreen, 'initialPage ${first ?? _empty}');
+    }
+    for (final flow in flows) {
+      if (flow is! Map) {
+        _check(flow);
+        continue;
+      }
+      _where = '${flow['name'] ?? flow['screenType'] ?? '?'}';
+      final type = flow['screenType'];
+      if (!names.screenTypes.contains(type)) {
+        _add(LintRules.unknownScreen, 'screenType ${type ?? _empty}');
+      }
+      _isTemplate = type == 'TEMPLATE';
+      final pages = type == 'FORM' ? flow['pages'] : null;
+      _pages = {
+        if (pages is List)
+          for (final page in pages.whereType<Map>())
+            if (page['type'] != 'template') page['page']
+      };
+      for (final e in flow.entries) {
+        final inForm = type == 'FORM' && e.key == 'pages';
+        _formats = inForm
+            ? names.fieldFormats
+            : file == _permissionFile && e.key == 'body'
+                ? names.permissionFormats
+                : names.widgetFormats;
+        _check(e.value, key: '${e.key}', inForm: inForm);
+      }
+      _where = '-';
+      _isTemplate = false;
+      _formats = names.widgetFormats;
+    }
+  }
+
+  /// [key] holds [node], and [parent] is the key of the object around it.
+  void _check(Object? node,
+      {String parent = '', String key = '', bool inForm = false}) {
+    if (inForm && _isDead(parent, key, node)) return;
+    if (node is String) {
+      final reader = inForm ? _readerInForm(parent, key) : _Reader.flowBuilder;
+      // A dropdown takes a call without braces, too.
+      final bare = reader == _Reader.flowBuilder &&
+          (key == 'source' || key == 'enums') &&
+          node.startsWith('fn:');
+      _checkText(bare ? '{{$node}}' : node, reader);
+    } else if (node is List) {
+      for (final item in node) {
+        _check(item, parent: parent, key: key, inForm: inForm);
+      }
+    } else if (node is Map) {
+      if (!inForm) _checkAction(node);
+      if (inForm && parent == 'pages' && key == 'conditionalNavigateTo') {
+        _checkPage(node['navigateTo']);
+      }
+      // There it is the format of a date.
+      if (parent != 'transformations') {
+        final isWidget = _isTemplate && _widgetKeys.contains(key);
+        _checkFormat(node['format'] ?? (isWidget ? '' : null));
+      }
+      for (final e in node.entries) {
+        _check(e.value, parent: key, key: '${e.key}', inForm: inForm);
+      }
+    }
+  }
+
+  /// The keys that hold widgets.
+  static const _widgetKeys = {
+    'header', 'body', 'footer', 'footerActions', 'children', 'child' //
+  };
+
+  /// What nothing reads in a form page. For the actions see form-page-action.
+  bool _isDead(String parent, String key, Object? node) =>
+      parent == 'pages' && !names.pageKeys.contains(key) ||
+      key == 'onAction' ||
+      node is Map && node['actionType'] is String ||
+      parent == 'navigateTo' && key == 'data';
+
+  static _Reader _readerInForm(String parent, String key) =>
+      switch ((parent, key)) {
+        // visibilityCondition and submitCondition
+        ('expression', 'condition') => _Reader.condition,
+        ('autoFillCondition', 'value') => _Reader.autoFill,
+        ('autoFillCondition', 'expression') ||
+        ('conditionalNavigateTo', 'condition') ||
+        // showAlertPopUp and showSecondaryAlertPopUp
+        ('conditions', 'expression') =>
+          _Reader.plainCondition,
+        _ => _Reader.formText,
+      };
+
+  void _checkText(String text, _Reader reader) {
+    if (reader == _Reader.formText) {
+      for (final name in _names(_fnMark, text)) {
+        _add(LintRules.functionInFormText, name.isEmpty ? '(no name)' : name);
+      }
+      return;
+    }
+    final inCondition =
+        reader == _Reader.condition || reader == _Reader.plainCondition;
+    final calls = inCondition
+        ? _bareCall.allMatches(_withoutQuotes(text))
+        : _fnCall.allMatches(text);
+    for (final name in calls.map((m) => m[1]!)) {
+      final known = switch (reader) {
+        _Reader.flowBuilder => names.flowFunctions.contains(name),
+        _Reader.autoFill => names.formFunctions.contains(name),
+        _Reader.condition => names.formFunctions.contains(name) ||
+            names.conditionFunctions.contains(name.toLowerCase()),
+        _ => names.conditionFunctions.contains(name.toLowerCase()),
+      };
+      if (!known) _add(LintRules.unknownFunction, name);
+    }
+    final broken = switch (reader) {
+      _Reader.flowBuilder => _brokenInFlowBuilder(text),
+      _Reader.autoFill => _brokenInAutoFill(text),
+      _ => _names(_fnMark, _withoutQuotes(text)),
+    };
+    for (final name in broken) {
+      _add(LintRules.malformedFunction, name.isEmpty ? '(no name)' : name);
+    }
+  }
+
+  void _checkAction(Map action) {
+    final type = action['actionType'];
+    if (type is! String) return;
+    final isPermissionPage = file == _permissionFile;
+    final known = isPermissionPage ? names.permissionActions : names.actions;
+    for (final name in _choices(type)) {
+      if (!known.contains(name)) {
+        _add(LintRules.unknownAction, name.isEmpty ? _empty : name);
+      }
+      if (!isPermissionPage) _checkTarget(name, action['properties']);
+    }
+  }
+
+  void _checkTarget(String actionType, Object? properties) {
+    if (actionType != 'NAVIGATION' && actionType != 'BACK_NAVIGATION') return;
+    Object? property(String key) => properties is Map ? properties[key] : null;
+    void check(String what, Object? target) {
+      // The app takes the name as it is, so only an expression has choices.
+      final isExpression = '$target'.contains('{{');
+      for (final name in [
+        if (isExpression) ..._choices('$target') else target
+      ]) {
+        if (!_screens.contains(name)) {
+          _add(LintRules.unknownScreen, '$what ${name == '' ? _empty : name}');
+        }
+      }
+    }
+
+    final name = property('name') ?? '', until = property('popUntilPageName');
+    // Without a name it goes back one screen.
+    final goesBack = actionType == 'BACK_NAVIGATION' && name == '';
+    final goesHome = actionType == 'NAVIGATION' && property('type') == 'HOME';
+    if (!goesBack && !goesHome) check('$actionType to', name);
+    if (until != null && until != '') check('popUntilPageName', until);
+  }
+
+  void _checkPage(Object? target) {
+    if (target is! Map || target['type'] != 'form') return;
+    final name = target['name'];
+    if (!_pages.contains(name)) {
+      _add(LintRules.unknownScreen, 'conditionalNavigateTo ${name ?? _empty}');
+    }
+  }
+
+  void _checkFormat(Object? format) {
+    if (format is! String || format.contains('{{')) return;
+    if (!_formats.contains(format)) {
+      _add(LintRules.unknownFormat, format.isEmpty ? _empty : format);
+    }
+  }
+}
+
+/// `A` and `B` of `condition ? A : B`, or the whole text. Without those that
+/// are an expression: only a phone knows their value.
+Iterable<String> _choices(String text) {
+  final hasChoice = text.contains('?') && text.contains(':');
+  return (hasChoice ? text.split('?')[1].split(':') : [text])
+      .map((name) => name.trim())
+      .where((name) => !name.contains('{{') && !name.contains('}}'));
+}
+
+final _fnCall = RegExp(r'fn:\s*([A-Za-z_][A-Za-z0-9_]*)\(');
+final _bareCall = RegExp(r'(\w+)\(');
+
+/// `fn:` and the name behind it, in any way that somebody can mean it.
+final _fnMark = RegExp(r'\bfn\s*:\s*(\w*)\(?', caseSensitive: false);
+
+/// The same, or a call without `fn:`.
+final _anyCall = RegExp(r'\bfn\s*:\s*(\w*)\(?|(\w+)\(', caseSensitive: false);
+
+/// As `resolveTemplate` and `resolveValueRaw` in digit_flow_builder read it.
+final _braces = RegExp(r'\{\{(.+?)\}\}');
+final _flowBuilderCall = RegExp(r'^fn:(\w+)\((.*?)\)(.*)$');
+
+/// As `_stripCurlyBraces` and `_resolveFunctionValue` in digit_forms_engine
+/// read it.
+final _bracesAround = RegExp(r'^\{\{(.+)\}\}$');
+final _autoFillCall = RegExp(r'^fn:\s*\w+\((.*)\)\s*$');
+
+String _withoutQuotes(String text) =>
+    text.replaceAll(RegExp(r''''[^']*'|"[^"]*"'''), "''");
+
+Iterable<String> _names(RegExp pattern, String text) => pattern
+    .allMatches(text)
+    .map((m) => m[1] ?? (m.groupCount > 1 ? m[2] : null) ?? '');
+
+/// The names of the calls that the flow builder does not run.
+List<String> _brokenInFlowBuilder(String text) {
+  final broken = <String>[];
+  final outside = text.replaceAllMapped(_braces, (m) {
+    final inside = m[1]!.trim();
+    final call = _flowBuilderCall.firstMatch(inside);
+    if (call == null) {
+      broken.addAll(_names(_anyCall, _withoutQuotes(inside)));
+    } else {
+      // It reads up to the first closing bracket and leaves out the rest.
+      if (call[3]!.trim().isNotEmpty) broken.add(call[1]!);
+      broken.addAll(_names(_anyCall, _withoutQuotes(call[2]!)));
+    }
+    return ' ';
+  });
+  return broken..addAll(_names(_fnMark, outside));
+}
+
+/// The names of the calls that the forms engine does not run when it fills a
+/// field.
+Iterable<String> _brokenInAutoFill(String text) {
+  final inside = _bracesAround.firstMatch(text.trim())?[1] ?? text;
+  final arguments = _autoFillCall.firstMatch(inside)?[1];
+  return _names(_anyCall, _withoutQuotes(arguments ?? inside));
+}
+
+final _jsonToken = RegExp(r'("[^"\\]*(?:\\.[^"\\]*)*")(\s*:)?|[{}\[\]]');
+
+/// The keys that stand twice in one object of the JSON [text], each with the
+/// line of the later one. `jsonDecode` keeps only the last one, without an
+/// error. [text] must be valid JSON.
+List<(int line, String key)> duplicateKeys(String text) {
+  final found = <(int, String)>[];
+  // The keys of each open object, and null for a list.
+  final open = <Set<String>?>[];
+  for (final token in _jsonToken.allMatches(text)) {
+    switch (token[0]!) {
+      case '{':
+        open.add({});
+      case '[':
+        open.add(null);
+      case '}' || ']':
+        open.removeLast();
+      default:
+        if (token[2] == null) continue; // A text, not a key.
+        final key = jsonDecode(token[1]!) as String;
+        if (!open.last!.add(key)) {
+          final before = text.substring(0, token.start);
+          found.add(('\n'.allMatches(before).length + 1, key));
+        }
+    }
+  }
+  return found;
 }
 
 void _reportFormPageActions(
@@ -388,28 +812,168 @@ EngineContext engineContextFromSource(String executorSource) {
   );
 }
 
-/// `fn:` names registered in Dart sources: `FunctionRegistry.register('name'`
-/// calls (comment lines ignored) and the top-level keys of the forms engine's
-/// `final functionRegistry = { 'name': ... }` map.
-Set<String> registeredFunctionsFromSources(Iterable<String> sources) {
-  final names = <String>{};
-  final call =
-      RegExp(r'''FunctionRegistry\.register\(\s*['"]([A-Za-z0-9_]+)['"]''');
-  final mapKey = RegExp(r'''^  ['"]([A-Za-z0-9_]+)['"]\s*:''', multiLine: true);
-  for (final source in sources) {
-    final code = source
-        .split('\n')
-        .where((l) => !l.trimLeft().startsWith('//'))
-        .join('\n');
-    names.addAll(call.allMatches(code).map((m) => m.group(1)!));
-    final start = code.indexOf('final functionRegistry = {');
-    if (start >= 0) {
-      final end = code.indexOf('\n};', start);
-      final body = code.substring(start, end < 0 ? code.length : end);
-      names.addAll(mapKey.allMatches(body).map((m) => m.group(1)!));
+/// The names that the app knows, read from its Dart sources. A list written by
+/// hand would go stale.
+class AppNames {
+  const AppNames({
+    required this.flowFunctions,
+    required this.formFunctions,
+    required this.conditionFunctions,
+    required this.actions,
+    required this.permissionActions,
+    required this.screenTypes,
+    required this.fieldFormats,
+    required this.widgetFormats,
+    required this.permissionFormats,
+    required this.pageKeys,
+    required this.modules,
+    required this.modulesNotFromServer,
+  });
+
+  /// `fn:` names of the flow builder: `FunctionRegistry.register('name'`.
+  final Set<String> flowFunctions;
+
+  /// Those of the forms engine: the keys of `final functionRegistry = {`.
+  final Set<String> formFunctions;
+
+  /// Those that each condition can use (digit_formula_parser), in small
+  /// letters: the parser does not look at the case.
+  final Set<String> conditionFunctions;
+
+  final Set<String> actions;
+
+  /// The permission page has a switch of its own.
+  final Set<String> permissionActions;
+
+  final Set<String> screenTypes;
+
+  /// `format` of a form field, and of all other widgets.
+  final Set<String> fieldFormats, widgetFormats;
+
+  /// The permission page draws its widgets itself.
+  final Set<String> permissionFormats;
+
+  /// The keys of a form page that reach the forms engine. The app drops the
+  /// others (`transformJson`).
+  final Set<String> pageKeys;
+
+  /// The modules that the app opens, and those of them that it never reads from
+  /// the server.
+  final Set<String> modules, modulesNotFromServer;
+
+  /// What could not be read. Then the code has changed, and the patterns in
+  /// [AppNames.fromSources] must follow it: without the names, a rule would
+  /// report each line of the config.
+  List<String> get missing => [
+        if (flowFunctions.isEmpty) 'functions',
+        if (formFunctions.isEmpty) 'functions of the forms engine',
+        if (conditionFunctions.isEmpty) 'functions for conditions',
+        if (actions.isEmpty) 'actions',
+        if (permissionActions.isEmpty) 'actions of the permission page',
+        if (screenTypes.isEmpty) 'screen types',
+        if (fieldFormats.isEmpty) 'field formats',
+        if (widgetFormats.isEmpty) 'widget formats',
+        if (permissionFormats.isEmpty) 'widget formats of the permission page',
+        if (pageKeys.isEmpty) 'keys of a form page',
+        if (modules.isEmpty) 'modules',
+      ];
+
+  /// Reads library code of the app and of its packages. Comment lines are
+  /// ignored.
+  factory AppNames.fromSources(Iterable<String> sources) {
+    final flowFunctions = <String>{}, formFunctions = <String>{};
+    final conditionFunctions = <String>{};
+    final actions = <String>{}, permissionActions = <String>{};
+    final screenTypes = <String>{}, fieldFormats = <String>{};
+    final permissionFormats = <String>{}, pageKeys = <String>{};
+    final modules = <String>{}, modulesNotFromServer = <String>{};
+    final formatOfClass = <String, String>{}, registeredClasses = <String>{};
+
+    for (final source in sources) {
+      final code = source
+          .split('\n')
+          .where((l) => !l.trimLeft().startsWith('//'))
+          .join('\n');
+      Iterable<String> all(RegExp pattern, [String? part]) =>
+          pattern.allMatches(part ?? code).map((m) => m[1]!);
+
+      flowFunctions.addAll(all(_registerFunction));
+      for (final map in all(_formFunctionMap)) {
+        formFunctions.addAll(all(_topLevelKey, map));
+      }
+      for (final map in all(_conditionFunctionMap)) {
+        conditionFunctions
+            .addAll(all(_topLevelKey, map).map((name) => name.toLowerCase()));
+      }
+      actions.addAll(all(_registerAction));
+      for (final cases in all(_permissionSwitch)) {
+        permissionActions.addAll(all(_case, cases));
+      }
+      for (final cases in all(_permissionWidgetSwitch)) {
+        permissionFormats.addAll(all(_case, cases));
+      }
+      pageKeys.addAll(all(_pageKey));
+      screenTypes.addAll(all(_screenType));
+      for (final values in all(_fieldFormatEnum)) {
+        fieldFormats.addAll(all(_word, values));
+      }
+      registeredClasses.addAll(all(_registerWidget));
+      var inClass = '';
+      for (final m in _classOrFormat.allMatches(code)) {
+        inClass = m[1] ?? inClass;
+        if (m[2] != null) formatOfClass[inClass] = m[2]!;
+      }
+      modules.addAll(all(_openedModule));
+      modulesNotFromServer.addAll(all(_moduleNotFromServer));
     }
+    return AppNames(
+      flowFunctions: flowFunctions,
+      formFunctions: formFunctions,
+      conditionFunctions: conditionFunctions,
+      actions: actions,
+      permissionActions: permissionActions,
+      screenTypes: screenTypes,
+      fieldFormats: fieldFormats,
+      widgetFormats:
+          registeredClasses.map((c) => formatOfClass[c]).nonNulls.toSet(),
+      permissionFormats: permissionFormats,
+      pageKeys: pageKeys,
+      modules: modules,
+      modulesNotFromServer: modulesNotFromServer,
+    );
   }
-  return names;
+
+  static final _registerFunction =
+      RegExp(r'''FunctionRegistry\.register\(\s*['"](\w+)['"]''');
+  static final _formFunctionMap =
+      RegExp(r'^final functionRegistry = \{([^]*?)\n\};', multiLine: true);
+  static final _conditionFunctionMap = RegExp(
+      r'^final Map<String, \w+ Function\([^=]*\)> \w+ = \{([^]*?)\n\};',
+      multiLine: true);
+  static final _topLevelKey =
+      RegExp(r'''^  ['"](\w+)['"]\s*:''', multiLine: true);
+  static final _registerAction = RegExp(
+      r'''(?:^\s*|\bregistry\.)register\(\s*['"](\w+)['"]''',
+      multiLine: true);
+  static final _permissionSwitch =
+      RegExp(r'switch \(actionType\) \{([^]*?)\n    \}');
+  static final _permissionWidgetSwitch =
+      RegExp(r'Widget _buildWidget\([^]*?switch \(format\) \{([^]*?)\n    \}');
+  static final _case = RegExp(r'''\bcase ['"](\w+)['"]:''');
+  static final _pageKey = RegExp(r'''\bpageMap\[['"](\w+)['"]\]''');
+  static final _screenType = RegExp(r'''\bscreenType == ['"](\w+)['"]''');
+  static final _fieldFormatEnum =
+      RegExp(r'^enum PropertySchemaFormat \{([^;}]*)', multiLine: true);
+  static final _word = RegExp(r'(\w+)');
+  static final _registerWidget =
+      RegExp(r'\bFlowWidgetFactory\.register\(\s*(?:const )?(\w+)\(');
+  static final _classOrFormat = RegExp(
+      r'''^class (\w+)|\bString get format =>\s*['"](\w+)['"]''',
+      multiLine: true);
+  static final _openedModule =
+      RegExp(r'''(?:\bschemaKey:\s*|\ballSchemas\[)['"](\w+)['"]''');
+  static final _moduleNotFromServer =
+      RegExp(r'''\bschemaKey != ['"](\w+)['"]''');
 }
 
 /// One line of the known-findings file:

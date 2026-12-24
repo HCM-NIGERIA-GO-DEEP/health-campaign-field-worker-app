@@ -1,6 +1,6 @@
 // Runs the flow config lint (flow_config_lint.dart) over the bundled configs in
 // assets/configs/json (a clone of the config repo) against the transformer
-// mappings and fn: registrations this APK ships.
+// mappings and the names (functions, actions, formats, modules) this APK ships.
 //
 // A finding fails the test unless known_findings.txt lists it with a reason; a
 // listed finding that no longer occurs also fails, so the list only shrinks.
@@ -23,7 +23,9 @@ const _pinFile = '../../tools/release/settings-pin.json';
 const _knownFile = 'test/config_lint/known_findings.txt';
 const _executorFile = '../../packages/digit_flow_builder/lib/action_handler/'
     'executors/transformer_executor.dart';
-const _fnSourceRoots = ['lib', '../../packages'];
+const _transformJsonFile =
+    '../../packages/digit_flow_builder/lib/utils/utils.dart';
+const _sourceRoots = ['lib', '../../packages'];
 
 List<String> _configFileNames() => Directory(_configDir)
     .listSync()
@@ -31,16 +33,22 @@ List<String> _configFileNames() => Directory(_configDir)
     .map((f) => f.uri.pathSegments.last)
     .toList();
 
+/// The raw text of each module config file.
+Map<String, String> _readModules(List<String> names) {
+  final out = <String, String>{};
+  for (final name in names.where(isModuleConfigFileName)) {
+    final text = utf8.decode(File('$_configDir/$name').readAsBytesSync());
+    // Some config files start with a byte-order mark (U+FEFF).
+    out[name] = text.startsWith('\uFEFF') ? text.substring(1) : text;
+  }
+  return out;
+}
+
 /// Decodes the module config files; a file that fails to decode is left out
 /// and reported by the lint as invalid JSON.
-Map<String, Object?> _decodeModules(List<String> names) {
+Map<String, Object?> _decodeModules(Map<String, String> texts) {
   final out = <String, Object?>{};
-  for (final name in names.where(isModuleConfigFileName)) {
-    var text = utf8.decode(File('$_configDir/$name').readAsBytesSync());
-    // Some config files start with a byte-order mark (U+FEFF).
-    if (text.isNotEmpty && text.codeUnitAt(0) == 0xFEFF) {
-      text = text.substring(1);
-    }
+  for (final MapEntry(key: name, value: text) in texts.entries) {
     try {
       out[name] = jsonDecode(text);
     } on FormatException {
@@ -50,19 +58,19 @@ Map<String, Object?> _decodeModules(List<String> names) {
   return out;
 }
 
-Set<String> _registeredFunctions() {
+AppNames _namesOfTheApp() {
   final sources = <String>[];
-  for (final root in _fnSourceRoots) {
+  for (final root in _sourceRoots) {
     for (final f in Directory(root).listSync(recursive: true)) {
       if (f is! File || !f.path.endsWith('.dart')) continue;
       final p = f.path.replaceAll('\\', '/');
-      // Only library code registers functions; skip tests and generated code.
+      // Only library code runs in the app; skip tests and generated code.
       if (root == '../../packages' && !p.contains('/lib/')) continue;
       if (p.endsWith('.g.dart') || p.endsWith('.freezed.dart')) continue;
       sources.add(f.readAsStringSync());
     }
   }
-  return registeredFunctionsFromSources(sources);
+  return AppNames.fromSources(sources);
 }
 
 String _configBranch() {
@@ -76,6 +84,7 @@ void main() {
       _configFileNames().any((n) => n.toLowerCase().endsWith('.json'));
   final engine =
       engineContextFromSource(File(_executorFile).readAsStringSync());
+  final app = _namesOfTheApp();
 
   test('the bundled config folder holds module configs', () {
     expect(hasConfigs, isTrue,
@@ -110,10 +119,44 @@ void main() {
             'the new spread before trusting context-key-not-supplied');
   });
 
-  test('fn: registrations can be read from the sources', () {
-    final fns = _registeredFunctions();
-    // One FunctionRegistry.register call and one forms-engine map entry.
-    expect(fns, containsAll(['getCurrentCycleIndex', 'calculateWastage']));
+  test('the names that the app knows can be read from the sources', () {
+    // If the code is restructured, update AppNames.fromSources rather than
+    // hard-coding a list that would go stale.
+    expect(app.missing, isEmpty);
+    // One name from each place in the code.
+    expect(app.flowFunctions, contains('getCurrentCycleIndex'));
+    expect(app.formFunctions, contains('calculateWastage'));
+    expect(app.conditionFunctions, containsAll(['contains', 'not', 'max']));
+    expect(app.actions, containsAll(['NAVIGATION', 'UPDATE_STOCK_BALANCE']));
+    expect(app.permissionActions, contains('REQUEST_PERMISSION'));
+    expect(app.screenTypes, {'FORM', 'TEMPLATE'});
+    expect(app.fieldFormats, containsAll(['date', 'text']));
+    expect(app.widgetFormats, containsAll(['textTemplate', 'customRow']));
+    expect(app.permissionFormats, containsAll(['card', 'infoCard']));
+    expect(app.pageKeys, containsAll(['properties', 'submitCondition']));
+    expect(app.pageKeys, isNot(contains('footer')));
+    expect(app.modules, containsAll(['REGISTRATION', 'PERMISSIONHANDLER']));
+    expect(app.modulesNotFromServer, {'ATTENDANCE'});
+    // Two engines, two lists. If this fails, look again at who reads what.
+    expect(app.flowFunctions, isNot(contains('calculateWastage')));
+  });
+
+  test('each key of a form page that the app copies can be read', () {
+    // The lint skips a page key that is not in app.pageKeys as dead. A key that
+    // is copied in another form than 'x': pageMap['x'] would be skipped too.
+    final source = File(_transformJsonFile).readAsStringSync();
+    final block =
+        RegExp(r'final transformedPage = <String, dynamic>\{([^]*?)\n      \};')
+            .firstMatch(source)
+            ?.group(1);
+    expect(block, isNotNull, reason: 'transformJson has another form now');
+    final keys = RegExp(r"^\s*'(\w+)':", multiLine: true)
+        .allMatches(block!)
+        .map((m) => m.group(1)!);
+    expect(keys, isNotEmpty);
+    expect(app.pageKeys, containsAll(keys));
+    expect(block, isNot(contains(RegExp(r'\.\.\.|\bfor \(|\bif \('))));
+    expect(source, isNot(contains(RegExp(r'transformedPage[.\[]'))));
   });
 
   test('known_findings.txt parses', () {
@@ -121,15 +164,17 @@ void main() {
         returnsNormally);
   });
 
-  test('flow configs have no new chain, dead-block or unknown-fn findings', () {
+  test('flow configs have no new findings', () {
     if (!hasConfigs) return; // reported by the first test
-    final names = _configFileNames();
+    final files = _configFileNames();
+    final texts = _readModules(files);
     final findings = lintFlowConfigs(
-      files: names,
-      configs: _decodeModules(names),
+      files: files,
+      configs: _decodeModules(texts),
       transformerConfigs: Map<String, Object?>.from(jsonConfig),
       engineContextKeys: engine.keys,
-      registeredFunctions: _registeredFunctions(),
+      names: app,
+      texts: texts,
     );
     final known = parseKnownFindings(File(_knownFile).readAsStringSync())
         .map((k) => k.id);

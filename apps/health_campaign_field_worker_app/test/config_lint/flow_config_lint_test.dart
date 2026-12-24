@@ -47,25 +47,84 @@ const _mappings = {
   },
 };
 
+/// What the small app of these tests knows.
+AppNames _names({
+  Set<String> modules = const {},
+  Set<String> modulesNotFromServer = const {},
+}) =>
+    AppNames(
+      flowFunctions: const {'known'},
+      formFunctions: const {'inForms'},
+      conditionFunctions: const {'contains'},
+      actions: const {
+        'NAVIGATION',
+        'BACK_NAVIGATION',
+        'SEARCH_EVENT',
+        'CLEAR_STATE',
+      },
+      permissionActions: const {'REQUEST_PERMISSION', 'BACK_NAVIGATION'},
+      screenTypes: const {'FORM', 'TEMPLATE'},
+      fieldFormats: const {'text', 'date'},
+      widgetFormats: const {'card', 'button'},
+      permissionFormats: const {'card', 'tag'},
+      pageKeys: const {
+        'label',
+        'properties',
+        'navigateTo',
+        'conditionalNavigateTo',
+        'showAlertPopUp',
+      },
+      modules: modules,
+      modulesNotFromServer: modulesNotFromServer,
+    );
+
 /// Runs the lint; every key of [configs] is also a file in the folder.
 List<LintFinding> _lint(
   Map<String, Object?> configs, {
   Iterable<String>? files,
   Set<String> engine = const {'projectId'},
-  Set<String>? functions,
+  AppNames? names,
+  Map<String, String> texts = const {},
 }) =>
     lintFlowConfigs(
       files: files ?? configs.keys,
       configs: configs,
       transformerConfigs: _mappings,
       engineContextKeys: engine,
-      registeredFunctions: functions,
+      names: names,
+      texts: texts,
     );
 
 List<String> _ids(List<LintFinding> f, [String? rule]) =>
     f.where((x) => rule == null || x.rule == rule).map((x) => x.id).toList();
 
 Map<String, Object?> _flows(List<Object?> flows) => {'flows': flows};
+
+/// The same, for a test that looks at all rules.
+Map<String, Object?> _opens(String first, List<Object?> flows) =>
+    {'initialPage': first, 'flows': flows};
+
+Map<String, Object?> _screen(Map<String, Object?> content,
+        {String name = 'T'}) =>
+    {'screenType': 'TEMPLATE', 'name': name, ...content};
+
+/// A file with the form F, which has one field.
+Map<String, Object?> _field(Map<String, Object?> field) => {
+      'R.json': _flows([
+        _form('F', pages: [
+          {
+            'page': 'p',
+            'properties': [
+              {'fieldName': 'x', ...field}
+            ]
+          }
+        ])
+      ])
+    };
+
+/// The findings of one rule, in the small app of these tests.
+List<String> _found(String rule, Map<String, Object?> configs) =>
+    _ids(_lint(configs, names: _names()), rule);
 
 void main() {
   group('config-file-name and config-json-invalid', () {
@@ -450,13 +509,916 @@ void main() {
       ])
     };
 
-    test('flags each unregistered fn once per file', () {
-      expect(_ids(_lint(config, functions: {'known'})),
-          ['unknown-fn | R.json | - | missing']);
+    test('flags each unregistered fn with its screen and its count', () {
+      expect(_ids(_lint(config, names: _names()), LintRules.unknownFunction),
+          ['unknown-fn | R.json | T | missing x2']);
     });
 
-    test('is skipped when no registrations are passed', () {
+    test('is skipped when no names of the app are passed', () {
       expect(_lint(config), isEmpty);
+    });
+
+    test('one line for each screen; "-" for a call outside of the screens', () {
+      expect(
+          _found(LintRules.unknownFunction, {
+            'R.json': {
+              'title': '{{fn:missing(a)}}',
+              'flows': [
+                _screen({'label': '{{fn:missing(a)}}'}, name: 'A'),
+                _screen({'label': '{{fn:missing(a)}} {{fn:missing(b)}}'},
+                    name: 'B'),
+              ],
+            }
+          }),
+          [
+            'unknown-fn | R.json | - | missing x1',
+            'unknown-fn | R.json | A | missing x1',
+            'unknown-fn | R.json | B | missing x2',
+          ]);
+    });
+
+    test('the flow builder does not know the functions of the forms engine',
+        () {
+      expect(
+          _found(LintRules.unknownFunction, {
+            'R.json': _flows([
+              _screen({'visible': '{{fn:inForms(a)}}'}, name: 'T'),
+              // Also the actions of a form: the flow builder runs them.
+              _form('F', onAction: [
+                {
+                  'actionType': 'NAVIGATION',
+                  'properties': {
+                    'data': [
+                      {'key': 'k', 'value': '{{fn:inForms(a)}}'}
+                    ]
+                  }
+                }
+              ]),
+            ])
+          }),
+          [
+            'unknown-fn | R.json | F | inForms x1',
+            'unknown-fn | R.json | T | inForms x1',
+          ]);
+    });
+
+    test('the forms engine fills a field with its own functions only', () {
+      List<String> fill(String value) => _found(
+          LintRules.unknownFunction,
+          _field({
+            'autoFillCondition': [
+              {'expression': 'DEFAULT', 'value': value}
+            ]
+          }));
+      expect(fill('{{fn:inForms(a)}}'), isEmpty);
+      expect(fill('fn: inForms(a)'), isEmpty);
+      expect(fill('{{fn:known(a)}}'), ['unknown-fn | R.json | F | known x1']);
+      expect(fill('fn: known(a)'), ['unknown-fn | R.json | F | known x1']);
+    });
+
+    test('a condition of the forms engine: its functions and the built-in ones',
+        () {
+      for (final key in ['visibilityCondition', 'submitCondition']) {
+        for (final many in [true, false]) {
+          List<String> when(String condition) {
+            final one = {'condition': condition};
+            return _found(
+                LintRules.unknownFunction,
+                _field({
+                  key: {
+                    'expression': many ? [one] : one
+                  }
+                }));
+          }
+
+          expect(when('inForms(a.b) >= 3 && contains(a.c, 1)'), isEmpty);
+          expect(when('CONTAINS(a.c, 1)'), isEmpty);
+          expect(when("a.b == 'text(1)' || a.b == \"text(2)\""), isEmpty);
+          expect(
+              when('known(a.b) >= 3'), ['unknown-fn | R.json | F | known x1']);
+        }
+      }
+    });
+
+    test('a plain condition of the forms engine: only the built-in ones', () {
+      final places = <Map<String, Object?> Function(String)>[
+        (c) => {
+              'autoFillCondition': [
+                {'expression': c, 'value': 'x'}
+              ]
+            },
+        (c) => {
+              'conditionalNavigateTo': [
+                {'condition': c}
+              ]
+            },
+        (c) => {
+              'showAlertPopUp': {
+                'conditions': [
+                  {'expression': c}
+                ]
+              }
+            },
+        (c) => {
+              'showSecondaryAlertPopUp': {
+                'conditions': [
+                  {'expression': c}
+                ]
+              }
+            },
+      ];
+      for (final place in places) {
+        expect(
+            _found(LintRules.unknownFunction,
+                _field(place('contains(a.b, 1) == true'))),
+            isEmpty);
+        expect(
+            _found(
+                LintRules.unknownFunction, _field(place('inForms(a.b) > 1'))),
+            ['unknown-fn | R.json | F | inForms x1']);
+      }
+    });
+  });
+
+  group('malformed-fn', () {
+    List<String> broken(String text) => [
+          for (final id in _found(LintRules.malformedFunction, {
+            'R.json': _flows([
+              _screen({'label': text})
+            ])
+          }))
+            id.split(' | ').last
+        ];
+
+    test('accepts each form that the flow builder runs', () {
+      for (final text in [
+        '{{fn:known(a)}}',
+        '{{ fn:known(a, 1) }} and {{fn:known()}}',
+        "{{fn:known(a)}} == 'x' && contains({{a.b}}, 1)",
+        '{{a.b}} (a text)',
+        'Dfn: a word',
+      ]) {
+        expect(broken(text), isEmpty, reason: text);
+      }
+    });
+
+    test('flags a call that stays a text, or gives nothing', () {
+      for (final text in [
+        'fn:known(a)',
+        '{fn:known(a)}',
+        '{{fn:known(a)',
+        '{{fn:known(a)}',
+        '{fn:known(a)}}',
+        '{{fn:known(a}}',
+        '{{fn:known a)}}',
+        '{{fn:known}}',
+        '{{fn: known(a)}}',
+        '{{fn :known(a)}}',
+        '{{Fn:known(a)}}',
+        '{{FN:known(a)}}',
+        '{{known(a)}}',
+        '{{f:known(a)}}',
+      ]) {
+        expect(broken(text), ['known x1'], reason: text);
+      }
+    });
+
+    test('flags what stands behind a call or in another one', () {
+      expect(broken('{{fn:known(a) == 1}}'), ['known x1']);
+      expect(broken('{{fn:known(fn:inner(a))}}'), ['inner x1', 'known x1']);
+      expect(broken('{{fn:known(a, inner(b), c)}}'), ['inner x1', 'known x1']);
+    });
+
+    test('a call without a name', () {
+      expect(broken('{{fn:(a)}}'), ['(no name) x1']);
+    });
+
+    test('a dropdown runs a source without braces', () {
+      for (final key in ['source', 'enums']) {
+        List<String> source(String text) =>
+            _found(LintRules.malformedFunction, {
+              'R.json': _flows([
+                _screen({'format': 'card', key: text})
+              ])
+            });
+        expect(source('fn:known(a)'), isEmpty);
+        expect(source('fn:known(a'), ['malformed-fn | R.json | T | known x1']);
+      }
+    });
+
+    test('the forms engine: the value that fills a field', () {
+      List<String> fill(String value) => _found(
+          LintRules.malformedFunction,
+          _field({
+            'autoFillCondition': [
+              {'expression': 'DEFAULT', 'value': value}
+            ]
+          }));
+      for (final value in [
+        '{{fn:inForms(a)}}',
+        ' {{fn:inForms(a, b)}} ',
+        'fn:inForms(a)',
+        '{{page.field}}',
+        'a text (old)',
+      ]) {
+        expect(fill(value), isEmpty, reason: value);
+      }
+      for (final value in [
+        '{{ fn:inForms(a) }}',
+        '{{fn:inForms(a)',
+        '{fn:inForms(a)}',
+        '{{fn:inForms(a) + 1}}',
+        '{{Fn:inForms(a)}}',
+        '{{inForms(a)}}',
+      ]) {
+        expect(fill(value), ['malformed-fn | R.json | F | inForms x1'],
+            reason: value);
+      }
+      expect(fill('{{fn:inForms(inner(a))}}'),
+          ['malformed-fn | R.json | F | inner x1']);
+    });
+
+    test('the forms engine: a condition has no "fn:"', () {
+      expect(
+          _found(
+              LintRules.malformedFunction,
+              _field({
+                'visibilityCondition': {
+                  'expression': [
+                    {'condition': 'fn:inForms(a.b) > 1'},
+                    {'condition': 'inForms(a.b) > 1'},
+                  ]
+                },
+                'conditionalNavigateTo': [
+                  {'condition': 'fn:contains(a.b, 1)'}
+                ],
+              })),
+          [
+            'malformed-fn | R.json | F | contains x1',
+            'malformed-fn | R.json | F | inForms x1',
+          ]);
+    });
+  });
+
+  group('fn-in-form-text', () {
+    List<String> of(Map<String, Object?> page) => _ids(_lint({
+          'R.json': _opens('F', [
+            _form('F', pages: [
+              {'page': 'p', ...page}
+            ])
+          ])
+        }, names: _names()));
+
+    test('nothing runs a function in a normal text of a form', () {
+      for (final page in <Map<String, Object?> Function(String)>[
+        (t) => {'label': t},
+        (t) => {
+              'properties': [
+                {'fieldName': 'x', 'value': t}
+              ]
+            },
+        (t) => {
+              'properties': [
+                {
+                  'fieldName': 'x',
+                  'validations': [
+                    {'type': 'min', 'value': 1, 'message': t}
+                  ]
+                }
+              ]
+            },
+        (t) => {
+              'showAlertPopUp': {
+                'title': 'a',
+                'description': t,
+                'conditions': [
+                  {'expression': 'DEFAULT', 'value': 'b'}
+                ]
+              }
+            },
+        (t) => {
+              'showAlertPopUp': {
+                'conditions': [
+                  {'expression': 'DEFAULT', 'value': t}
+                ]
+              }
+            },
+      ]) {
+        // It does not matter which engine has the function, or how it is written.
+        for (final (text, name) in [
+          ('{{fn:known(a)}}', 'known'),
+          ('Age: {{ fn:inForms(a) }} months', 'inForms'),
+          ('{{fn:made(a)}}', 'made'),
+          ('Fn: known(a', 'known'),
+        ]) {
+          expect(of(page(text)), ['fn-in-form-text | R.json | F | $name x1'],
+              reason: '${page(text)}');
+        }
+        expect(of(page('{{page.field}} (old)')), isEmpty);
+      }
+    });
+
+    test('counts them, and the actions of the form are not a text', () {
+      final form = _form('F', onAction: [
+        {
+          'actionType': 'CLEAR_STATE',
+          'properties': {'a': '{{fn:known(a)}}'}
+        }
+      ], pages: [
+        {'page': 'p', 'label': '{{fn:known(a)}} {{fn:known(b)}}'},
+      ]);
+      expect(
+          _ids(_lint({
+            'R.json': _opens('F', [form])
+          }, names: _names())),
+          ['fn-in-form-text | R.json | F | known x2']);
+    });
+
+    test('nothing reads the data of navigateTo', () {
+      const to = {
+        'type': 'form',
+        'name': 'p',
+        'data': [
+          {'key': 'k', 'value': '{{fn:known(a)}}'}
+        ]
+      };
+      expect(of({'navigateTo': to}), isEmpty);
+      expect(
+          of({
+            'conditionalNavigateTo': [
+              {'condition': 'a == 1', 'navigateTo': to}
+            ]
+          }),
+          isEmpty);
+    });
+  });
+
+  group('blocks of a form page that never run', () {
+    final dead = {
+      'format': 'button',
+      'label': '{{fn:made(a)}}',
+      'visible': '{{fn:made(a)',
+      'onAction': [
+        {
+          'actionType': 'NAVIGATE',
+          'properties': {'value': '{{fn:made(a)}}', 'format': 'made'}
+        }
+      ],
+    };
+
+    test('only form-page-action reports them', () {
+      expect(
+          _ids(_lint({
+            'R.json': _opens('F', [
+              _form('F', pages: [
+                {
+                  'page': 'p',
+                  'footer': [dead],
+                  'onAction': [dead],
+                  'properties': [
+                    {
+                      'fieldName': 'x',
+                      'onAction': [
+                        {
+                          'condition': {'expression': '{{fn:made(a)}} == 1'},
+                          'actions': dead['onAction']
+                        }
+                      ]
+                    },
+                    {'fieldName': 'y', 'other': dead['onAction']},
+                  ]
+                }
+              ])
+            ])
+          }, names: _names())),
+          [
+            'form-page-action | R.json | F/p | footer holds actions that never run',
+            'form-page-action | R.json | F/p | onAction holds actions that never run',
+            'form-page-action | R.json | F/p | properties holds actions that never run',
+          ]);
+    });
+
+    test('the app drops a key of a page that it does not know', () {
+      final f = _lint({
+        'R.json': _opens('F', [
+          _form('F', pages: [
+            {
+              'page': 'p',
+              'other': {
+                'popup': {
+                  'body': [
+                    {'format': 'made', 'label': '{{fn:made(a)}}'}
+                  ]
+                }
+              }
+            }
+          ])
+        ])
+      }, names: _names());
+      expect(f, isEmpty);
+    });
+
+    test('the same block is checked where it runs', () {
+      final ids = _ids(_lint({
+        'R.json': _opens('T', [
+          _screen({
+            'footer': [dead]
+          })
+        ])
+      }, names: _names()));
+      expect(ids, [
+        'malformed-fn | R.json | T | made x1',
+        'unknown-action | R.json | T | NAVIGATE x1',
+        'unknown-fn | R.json | T | made x3',
+        'unknown-format | R.json | T | made x1',
+      ]);
+    });
+  });
+
+  group('unknown-action', () {
+    List<String> of(List<Object?> actions, {String file = 'R.json'}) =>
+        _found(LintRules.unknownAction, {
+          file: _flows([
+            _screen({'onAction': actions})
+          ])
+        });
+
+    test('flags an action that nothing registers, also in another action', () {
+      expect(
+          of([
+            {'actionType': 'NAVIGATION'},
+            {
+              'condition': {'expression': 'DEFAULT'},
+              'actions': [
+                {'actionType': 'NAVIGATE'},
+                {'actionType': 'NAVIGATE'},
+              ]
+            },
+            {'actionType': ''},
+          ]),
+          [
+            'unknown-action | R.json | T | (empty) x1',
+            'unknown-action | R.json | T | NAVIGATE x2',
+          ]);
+    });
+
+    test('checks both names of "condition ? A : B"', () {
+      expect(
+          of([
+            {'actionType': 'field.value==true ? SEARCH_EVENT : CLEAR_STATE'}
+          ]),
+          isEmpty);
+      expect(
+          of([
+            {'actionType': 'field.value==true ? SEARCH : CLEAR'}
+          ]),
+          [
+            'unknown-action | R.json | T | CLEAR x1',
+            'unknown-action | R.json | T | SEARCH x1',
+          ]);
+    });
+
+    test('cannot check an expression', () {
+      expect(
+          of([
+            {'actionType': '{{item.action}}'}
+          ]),
+          isEmpty);
+    });
+
+    test('the permission page runs its own actions only', () {
+      final actions = [
+        {'actionType': 'REQUEST_PERMISSION'},
+        {'actionType': 'SEARCH_EVENT'},
+      ];
+      expect(of(actions, file: 'PERMISSION_HANDLER.json'), [
+        'unknown-action | PERMISSION_HANDLER.json | T | SEARCH_EVENT x1',
+      ]);
+      expect(
+          of(actions), ['unknown-action | R.json | T | REQUEST_PERMISSION x1']);
+    });
+  });
+
+  group('unknown-screen', () {
+    /// The findings for one action on the screen A. The file has A and B.
+    List<String> to(String actionType, Map<String, Object?>? properties) => [
+          for (final id in _found(LintRules.unknownScreen, {
+            'R.json': {
+              'initialPage': 'A',
+              'flows': [
+                _screen({
+                  'onAction': [
+                    {'actionType': actionType, 'properties': properties}
+                  ]
+                }, name: 'A'),
+                _screen({}, name: 'B'),
+              ]
+            }
+          }))
+            id.split(' | ').skip(2).join(' | ')
+        ];
+
+    test('NAVIGATION needs a screen of this file, or HOME', () {
+      expect(to('NAVIGATION', {'name': 'B'}), isEmpty);
+      expect(to('NAVIGATION', {'name': 'HOME'}), isEmpty);
+      expect(to('NAVIGATION', {'type': 'HOME'}), isEmpty);
+      expect(to('NAVIGATION', {'name': 'C'}), ['A | NAVIGATION to C x1']);
+      expect(to('NAVIGATION', {'name': ''}), ['A | NAVIGATION to (empty) x1']);
+      expect(to('NAVIGATION', {}), ['A | NAVIGATION to (empty) x1']);
+      expect(to('NAVIGATION', null), ['A | NAVIGATION to (empty) x1']);
+    });
+
+    test('BACK_NAVIGATION without a name goes back one screen', () {
+      expect(to('BACK_NAVIGATION', {'name': 'B'}), isEmpty);
+      expect(to('BACK_NAVIGATION', {'name': 'HOME'}), isEmpty);
+      expect(to('BACK_NAVIGATION', {'name': ''}), isEmpty);
+      expect(to('BACK_NAVIGATION', {}), isEmpty);
+      expect(to('BACK_NAVIGATION', {'name': 'C'}),
+          ['A | BACK_NAVIGATION to C x1']);
+    });
+
+    test('popUntilPageName', () {
+      expect(to('NAVIGATION', {'name': 'B', 'popUntilPageName': 'A'}), isEmpty);
+      expect(
+          to('NAVIGATION', {'name': 'B', 'popUntilPageName': 'HOME'}), isEmpty);
+      expect(to('NAVIGATION', {'name': 'B', 'popUntilPageName': 'C'}),
+          ['A | popUntilPageName C x1']);
+    });
+
+    test('of an expression it checks the names that stand in it', () {
+      expect(to('NAVIGATION', {'name': '{{navigation.next}}'}), isEmpty);
+      expect(to('NAVIGATION', {'name': '{{navigation.x}} ? B : C'}),
+          ['A | NAVIGATION to C x1']);
+      expect(to('NAVIGATION', {'name': '{{navigation.x}} ? {{y}} : C'}),
+          ['A | NAVIGATION to C x1']);
+    });
+
+    test('other actions have no target', () {
+      expect(to('SEARCH_EVENT', {'name': 'C'}), isEmpty);
+    });
+
+    test('initialPage must be a screen of this file', () {
+      List<String> start(Map<String, Object?> config,
+              {String file = 'R.json'}) =>
+          _found(LintRules.unknownScreen, {
+            file: {
+              'flows': [_screen({}, name: 'A')],
+              ...config,
+            }
+          });
+      expect(start({'initialPage': 'A'}), isEmpty);
+      expect(start({'initialPage': 'B'}),
+          ['unknown-screen | R.json | - | initialPage B x1']);
+      expect(start({'initialPage': 'HOME'}),
+          ['unknown-screen | R.json | - | initialPage HOME x1']);
+      expect(
+          start({}), ['unknown-screen | R.json | - | initialPage (empty) x1']);
+      // The permission page always shows its first screen.
+      expect(start({}, file: 'PERMISSION_HANDLER.json'), isEmpty);
+    });
+
+    test('conditionalNavigateTo opens a page of the same form', () {
+      List<String> to(Map<String, Object?> target,
+              {String key = 'conditionalNavigateTo'}) =>
+          _found(LintRules.unknownScreen, {
+            'R.json': {
+              'initialPage': 'F',
+              'flows': [
+                _form('F', pages: [
+                  {
+                    'page': 'p',
+                    key: [
+                      {'condition': 'a == 1', 'navigateTo': target}
+                    ]
+                  },
+                  {'page': 'q'},
+                  // The app does not keep it with the pages.
+                  {'page': 't', 'type': 'template'},
+                ]),
+                _form('G', pages: [
+                  {'page': 'r'}
+                ]),
+              ]
+            }
+          });
+      expect(to({'type': 'form', 'name': 'q'}), isEmpty);
+      for (final name in ['x', 'r', 'F', 't']) {
+        expect(to({'type': 'form', 'name': name}),
+            ['unknown-screen | R.json | F | conditionalNavigateTo $name x1']);
+      }
+      expect(to({'type': 'form'}),
+          ['unknown-screen | R.json | F | conditionalNavigateTo (empty) x1']);
+      // "submit" sends the form and opens no page.
+      expect(to({'type': 'submit', 'name': 'x'}), isEmpty);
+      // Nothing reads the navigateTo of a page.
+      expect(to({'type': 'form', 'name': 'x'}, key: 'other'), isEmpty);
+      expect(
+          _found(LintRules.unknownScreen, {
+            'R.json': {
+              'initialPage': 'F',
+              'flows': [
+                _form('F', pages: [
+                  {
+                    'page': 'p',
+                    'navigateTo': {'type': 'form', 'name': 'x'}
+                  }
+                ])
+              ]
+            }
+          }),
+          isEmpty);
+    });
+
+    test('screenType must be one that the app draws', () {
+      expect(
+          _found(LintRules.unknownScreen, {
+            'R.json': {
+              'initialPage': 'A',
+              'flows': [
+                {'name': 'A', 'screenType': 'TEMPLATE'},
+                {'name': 'B', 'screenType': 'FORM'},
+                {'name': 'C', 'screenType': 'LIST'},
+                {'name': 'D'},
+              ],
+            }
+          }),
+          [
+            'unknown-screen | R.json | C | screenType LIST x1',
+            'unknown-screen | R.json | D | screenType (empty) x1',
+          ]);
+    });
+  });
+
+  group('unknown-format', () {
+    test('a form field and a widget have different formats', () {
+      expect(
+          _found(LintRules.unknownFormat, {
+            'R.json': _flows([
+              _form('F', pages: [
+                {
+                  'page': 'p',
+                  'format': null,
+                  'properties': [
+                    {'fieldName': 'a', 'format': 'text'},
+                    {'fieldName': 'b', 'format': 'number'},
+                    {'fieldName': 'c', 'format': 'number'},
+                    {'fieldName': 'd', 'format': 'card'},
+                  ]
+                }
+              ])
+                ..['header'] = [
+                  {'format': 'button'},
+                  {'format': 'text'},
+                ],
+              _screen({
+                'body': [
+                  {
+                    'format': 'card',
+                    'children': [
+                      {'format': 'button'},
+                      {'format': 'date'},
+                      {'format': '{{item.format}}'},
+                    ]
+                  }
+                ]
+              }),
+            ])
+          }),
+          [
+            'unknown-format | R.json | F | card x1',
+            'unknown-format | R.json | F | number x2',
+            'unknown-format | R.json | F | text x1',
+            'unknown-format | R.json | T | date x1',
+          ]);
+    });
+
+    List<String> of(Map<String, Object?> content, {String file = 'R.json'}) =>
+        _found(LintRules.unknownFormat, {
+          file: _flows([_screen(content)])
+        });
+
+    test('a widget without a format', () {
+      const none = {'label': 'a'};
+      for (final content in <Map<String, Object?>>[
+        for (final key in ['header', 'body', 'footer'])
+          {
+            key: [none]
+          },
+        for (final key in ['children', 'footerActions'])
+          {
+            'body': [
+              {
+                'format': 'card',
+                key: [none]
+              }
+            ]
+          },
+        {
+          'body': [
+            {'format': 'card', 'child': none}
+          ]
+        },
+      ]) {
+        expect(of(content), ['unknown-format | R.json | T | (empty) x1'],
+            reason: '$content');
+      }
+      // Not a widget: a column of a table, and the actions and data of a button.
+      expect(
+          of({
+            'body': [
+              {
+                'format': 'button',
+                'columns': [
+                  {'header': 'a'}
+                ],
+                'onAction': [
+                  {
+                    'actionType': 'CLEAR_STATE',
+                    'properties': {
+                      'data': [none]
+                    }
+                  }
+                ]
+              }
+            ]
+          }),
+          isEmpty);
+    });
+
+    test('of a value that is changed it is the format of a date', () {
+      expect(
+          of({
+            'wrapperConfig': {
+              'transformations': {
+                'day': {
+                  'type': 'dateString',
+                  'source': 'a',
+                  'format': 'dd/MM/yyyy'
+                }
+              }
+            }
+          }),
+          isEmpty);
+    });
+
+    test('the permission page draws only its own widgets', () {
+      final body = {
+        // It does not draw the header.
+        'header': [
+          {'format': 'button'}
+        ],
+        'body': [
+          {
+            'format': 'card',
+            'children': [
+              {'format': 'tag'},
+              {'format': 'button'},
+              {'label': 'a'},
+            ]
+          }
+        ]
+      };
+      expect(of(body, file: 'PERMISSION_HANDLER.json'), [
+        'unknown-format | PERMISSION_HANDLER.json | T | (empty) x1',
+        'unknown-format | PERMISSION_HANDLER.json | T | button x1',
+      ]);
+      expect(of(body), [
+        'unknown-format | R.json | T | (empty) x1',
+        'unknown-format | R.json | T | tag x1',
+      ]);
+    });
+  });
+
+  group('module-missing and module-name', () {
+    AppNames opens(Set<String> modules, {Set<String> local = const {}}) =>
+        _names(modules: modules, modulesNotFromServer: local);
+    Map<String, Object?> module(String name) => {
+          'name': name,
+          'initialPage': 'T',
+          'flows': [_screen({})],
+        };
+
+    test('each module that the app opens needs a file with a screen', () {
+      expect(
+          _ids(_lint({
+            'A.json': module('A'),
+            'B.json': {'name': 'B', 'flows': []},
+            'C.json': {'name': 'C'},
+          }, names: opens({'A', 'B', 'C', 'D'}))),
+          [
+            'module-missing | B.json | - | no screens',
+            'module-missing | C.json | - | no screens',
+            'module-missing | D.json | - | no file',
+          ]);
+    });
+
+    test('the file of the permission page has another name than its module',
+        () {
+      expect(
+          _lint({'PERMISSION_HANDLER.json': module('PERMISSIONHANDLER')},
+              names: opens({'PERMISSIONHANDLER'})),
+          isEmpty);
+    });
+
+    test('the permission page can be switched off, and does not read its file',
+        () {
+      List<String> of(Map<String, Object?>? config) =>
+          _ids(_lint({if (config != null) 'PERMISSION_HANDLER.json': config},
+              names: opens({'PERMISSIONHANDLER'})));
+      const noScreens = {'name': 'PERMISSIONHANDLER', 'flows': []};
+      expect(of(noScreens), [
+        'module-missing | PERMISSION_HANDLER.json | - | no screens',
+      ]);
+      expect(of({...noScreens, 'disabled': false}), hasLength(1));
+      // The app compares with true.
+      expect(of({...noScreens, 'disabled': 'true'}), hasLength(1));
+      expect(of({...noScreens, 'disabled': true}), isEmpty);
+      expect(of({'name': 'PERMISSIONHANDLER', 'disabled': true}), isEmpty);
+      expect(of(null), isEmpty);
+      // Other modules cannot be switched off.
+      expect(
+          _ids(_lint({
+            'A.json': {'name': 'A', 'flows': [], 'disabled': true}
+          }, names: opens({'A'}))),
+          ['module-missing | A.json | - | no screens']);
+    });
+
+    test('a file that is not valid JSON is not "missing", too', () {
+      expect(_ids(_lint({}, files: ['A.json'], names: opens({'A'}))),
+          ['config-json-invalid | A.json | - | could not be decoded']);
+    });
+
+    test('the name in the file must be the one that the app reads', () {
+      final configs = {
+        'A.json': module('A'),
+        'B.json': module('BB'),
+        'C.json': {...module('C')}..remove('name'),
+        // The app does not open it.
+        'D.json': module('DD'),
+      };
+      expect(_ids(_lint(configs, names: opens({'A', 'B', 'C'}))), [
+        'module-name | B.json | - | BB, the app reads B',
+        'module-name | C.json | - | (empty), the app reads C',
+      ]);
+      // Never read from the server: then the name in the file says nothing.
+      expect(
+          _ids(
+              _lint(configs, names: opens({'A', 'B', 'C'}, local: {'B', 'C'}))),
+          isEmpty);
+    });
+  });
+
+  group('duplicate-key', () {
+    test('finds a key that stands twice in one object, and its line', () {
+      expect(duplicateKeys('''
+{
+  "a": 1,
+  "b": {"a": 2, "c": [{"a": 3}, {"a": 4}]},
+  "a" : 5,
+  "c": {
+    "d": 1,
+    "e": [],
+    "d": 2,
+    "d": 3
+  }
+}
+'''), [
+        (4, 'a'),
+        (8, 'd'),
+        (9, 'd'),
+      ]);
+    });
+
+    test('reads texts and escapes as JSON does', () {
+      // Braces, brackets and quotes in a text.
+      expect(duplicateKeys(r'{"a": "}{][ \" \\", "b": "\"a\": 1", "c": ":"}'),
+          isEmpty);
+      expect(duplicateKeys(r'{"a": "\\", "a": 1}'), [(1, 'a')]);
+      expect(duplicateKeys(r'{"a\"b": 1, "a\"b": 2}'), [(1, 'a"b')]);
+      // Two ways to write one key.
+      expect(duplicateKeys(r'{"a": 1, "\u0061": 2}'), [(1, 'a')]);
+      // The same text as a key and as a value.
+      expect(duplicateKeys('{"a": "b", "b": "a", "c": ["a", "a"]}'), isEmpty);
+      expect(duplicateKeys('{"a":\n"x",\r\n"a"\n:\n1}'), [(3, 'a')]);
+      expect(duplicateKeys('[]'), isEmpty);
+      expect(duplicateKeys('"a"'), isEmpty);
+    });
+
+    test('is a finding with the file and the line', () {
+      expect(
+          _ids(_lint({
+            'R.json': {'a': 2},
+          }, texts: {
+            'R.json': '{\n"a": 1,\n"a": 2}',
+          })),
+          ['duplicate-key | R.json | line 3 | a']);
+    });
+
+    test('can never be a known finding', () {
+      expect(
+          () => parseKnownFindings('duplicate-key | R.json | line 3 | a | '
+              'a reason that is long enough'),
+          throwsFormatException);
     });
   });
 
@@ -517,9 +1479,8 @@ void main() {
     });
   });
 
-  group('registeredFunctionsFromSources', () {
-    test('reads register calls, skips comments, reads forms-engine map keys',
-        () {
+  group('AppNames.fromSources', () {
+    test('reads the functions of each engine, and skips comments', () {
       const a = '''
   FunctionRegistry.register('alpha', (a, s) => 1);
   FunctionRegistry.register(
@@ -542,8 +1503,186 @@ final other = {
   'outside': 1,
 };
 ''';
-      expect(registeredFunctionsFromSources([a, b]),
-          {'alpha', 'beta', 'gamma', 'delta'});
+      final names = AppNames.fromSources([a, b]);
+      expect(names.flowFunctions, {'alpha', 'beta'});
+      expect(names.formFunctions, {'gamma', 'delta'});
+    });
+
+    test('reads the built-in functions of a condition', () {
+      expect(
+          AppNames.fromSources([
+            '''
+final Map<String, bool Function(dynamic, dynamic)> comparisonFunctions = {
+  'lt': (a, b) {
+    final inner = {
+      'notTopLevel': 1,
+    };
+    return true;
+  },
+  'gT': (a, b) => false,
+};
+final Map<String, String> texts = {
+  'aText': 'x',
+};
+''',
+            '''
+final Map<String, num Function(num)> functionsWithOneNumberArg = {
+  'abs': (num a) => a.abs(),
+};
+'''
+          ]).conditionFunctions,
+          {'lt', 'gt', 'abs'});
+    });
+
+    test(
+        'reads the actions of the flow builder, the app and the permission page',
+        () {
+      final names = AppNames.fromSources([
+        '''
+  void registerDefaultExecutors() {
+    register('NAVIGATION', NavigationExecutor());
+    // register('OLD', OldExecutor());
+    FunctionRegistry.register('NOT_AN_ACTION', f);
+  }
+''',
+        '''
+    ActionHandler.registry.register(
+      'UPDATE_STOCK_BALANCE',
+      StockBalanceExecutor(),
+    );
+''',
+        '''
+    switch (actionType) {
+      case 'REQUEST_PERMISSION':
+        break;
+      case 'OPEN_APP_SETTINGS':
+        openAppSettings();
+        break;
+    }
+  }
+
+  void other() {
+    switch (x) {
+      case 'OTHER':
+    }
+  }
+
+  Widget _buildWidget(
+    Map<String, dynamic> config,
+  ) {
+    final format = config['format'] as String?;
+    switch (format) {
+      case 'card':
+        return _buildCard(config);
+      case 'tag':
+        return _buildTag(config);
+      default:
+        return const SizedBox.shrink();
+    }
+  }
+''',
+        '''
+    switch (format) {
+      case 'iso':
+        return date;
+    }
+''',
+      ]);
+      expect(names.actions, {'NAVIGATION', 'UPDATE_STOCK_BALANCE'});
+      expect(
+          names.permissionActions, {'REQUEST_PERMISSION', 'OPEN_APP_SETTINGS'});
+      expect(names.permissionFormats, {'card', 'tag'});
+    });
+
+    test('reads the formats: of fields, and of the widgets that are registered',
+        () {
+      final names = AppNames.fromSources([
+        '''
+enum PropertySchemaFormat {
+  date,
+  latLng,
+  text;
+}
+''',
+        '''
+enum Other { date, elsewhere }
+class CardWidget implements FlowWidget {
+  @override
+  String get format => 'card';
+}
+class TextWidget extends ResolvedFlowWidget {
+  String get format =>
+      'textTemplate';
+}
+class ForgottenWidget extends ResolvedFlowWidget {
+  String get format => 'forgotten';
+}
+''',
+        '''
+    FlowWidgetFactory.register(CardWidget());
+    FlowWidgetFactory.register(TextWidget());
+    // FlowWidgetFactory.register(ForgottenWidget());
+''',
+      ]);
+      expect(names.fieldFormats, {'date', 'latLng', 'text'});
+      expect(names.widgetFormats, {'card', 'textTemplate'});
+    });
+
+    test('reads the screen types and the modules', () {
+      final names = AppNames.fromSources([
+        '''
+    if (screenType == 'FORM') {
+    } else if (screenType == 'TEMPLATE') {
+    }
+''',
+        '''
+      schemaKey: 'REGISTRATION',
+      schemaKey: "ATTENDANCE",
+      schemaKey: widget.pageSchema,
+      final data = allSchemas['PERMISSIONHANDLER'];
+      // allSchemas['DELIVERYFLOW']
+      if (raw != null && config.schemaKey != "ATTENDANCE") {}
+''',
+      ]);
+      expect(names.screenTypes, {'FORM', 'TEMPLATE'});
+      expect(
+          names.modules, {'REGISTRATION', 'ATTENDANCE', 'PERMISSIONHANDLER'});
+      expect(names.modulesNotFromServer, {'ATTENDANCE'});
+    });
+
+    test('reads the keys of a form page that reach the forms engine', () {
+      expect(
+          AppNames.fromSources([
+            '''
+      final transformedPage = <String, dynamic>{
+        'label': pageMap['label'],
+        // 'old': pageMap['old'],
+        'navigateTo': pageMap['navigateTo'] is Map<String, dynamic>
+            ? pageMap['navigateTo']
+            : null,
+        'other': otherMap['other'],
+      };
+'''
+          ]).pageKeys,
+          {'label', 'navigateTo'});
+    });
+
+    test('says what it could not read', () {
+      expect(AppNames.fromSources([]).missing, [
+        'functions',
+        'functions of the forms engine',
+        'functions for conditions',
+        'actions',
+        'actions of the permission page',
+        'screen types',
+        'field formats',
+        'widget formats',
+        'widget formats of the permission page',
+        'keys of a form page',
+        'modules',
+      ]);
+      expect(_names(modules: {'A'}).missing, isEmpty);
+      expect(_names().missing, ['modules']);
     });
   });
 
