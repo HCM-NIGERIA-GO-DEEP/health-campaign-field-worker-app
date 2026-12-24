@@ -205,7 +205,7 @@ all_good() {
   check "exit 0" test "$CODE" -eq 0
   for id in $IDS; do result "$id" PASS; done
   says "All checks passed."
-  says "app tests: 7 tests ("; says "config is at the pinned commit ("
+  says "app tests: 7 tests ("; says "config is at the pinned commit: Newer commits on branch 'main': 0. ("
   says "no errors: 2 smaller remarks ("
   never_says "in no commit"
   check "no lock stays behind" test ! -e "$R/$APP/build/ci.running"
@@ -282,6 +282,19 @@ config_not_pushed() {
   run
   only_fails CONFIG-PIN
   says "Push the config commit"
+}
+
+config_has_newer_commits() {
+  start config_has_newer_commits
+  git clone -q "$ROOT/config" "$T/config" # its own: other tests run at the same time
+  git -C "$T/config" commit -q --allow-empty -m newer
+  sed "s#$ROOT/config#$T/config#" "$R/tools/release/settings-pin.json" >"$T/pin"
+  mv "$T/pin" "$R/tools/release/settings-pin.json"
+  run
+  local text="Newer commits on branch 'main': 1. The app does not get them"
+  check "exit 0" test "$CODE" -eq 0
+  result CONFIG-PIN PASS
+  says "$text"; reports "$text"
 }
 
 config_missing() {
@@ -480,7 +493,7 @@ wrong_option() {
 }
 
 # Each test has its own folder, so some can run side by side.
-TESTS=(all_good what_is_run wrong_flutter install_fails config_not_pinned config_not_pushed config_missing
+TESTS=(all_good what_is_run wrong_flutter install_fails config_not_pinned config_not_pushed config_missing config_has_newer_commits
   each_check_fails_alone reasons no_false_pass_of_the_analysis no_false_pass_of_the_tests
   no_false_pass_when_git_fails no_false_failure two_problems_in_one_run skipped_tests_are_shown
   files_that_a_test_changes files_of_the_developer coverage full_log_on_github many_errors github_summary old_report_is_gone two_runs_at_once wrong_option)

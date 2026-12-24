@@ -41,7 +41,9 @@ case "$1" in
     sed 's/$/\r/' assets/configs/json/A.json >"$in/A.json"
     [[ -z "${FAKE_OTHER:-}" ]] || echo other >"$in/A.json"
     [[ -z "${FAKE_EXTRA:-}" ]] || echo x >"$in/B.json"
-    [[ -z "${FAKE_ZIP:-}" ]] || { mv "$out" build/in; "$SYSTEMROOT/System32/tar.exe" --format zip -cf "$out" -C build/in "${in#"$out/"}/A.json"; }
+    s="$(git rev-parse HEAD) 0"
+    [[ -n "${FAKE_NO_STAMP:-}" ]] || printf 'start=%s\nend=%s\n' "$s" "$s" | sed "${FAKE_STAMP:-}" >"$out/assets/build_stamp.txt"
+    [[ -z "${FAKE_ZIP:-}" ]] || { mv "$out" build/in; "$SYSTEMROOT/System32/tar.exe" --format zip -cf "$out" -C build/in "${in#"$out/"}/A.json" assets/build_stamp.txt; }
     exit 0 ;;
 esac
 EOF
@@ -134,7 +136,7 @@ all_good() {
   start "all steps pass"
   run --tests --build
   passes
-  check "every step" test "$(grep -c '^PASS' <<<"$OUT")" -eq 11
+  check "every step" test "$(grep -c '^PASS' <<<"$OUT")" -eq 12
   check "the build got the private files" test "$(head -n 3 "$SEEN" | tr '\n' ' ')" = "ENV_LINE KEY_LINE 2 "
   check "temporary folder removed" test -z "$(ls "$TMPDIR")"
   private_files
@@ -185,6 +187,15 @@ build_can_fail() {
   start "APK with other config"; FAKE_OTHER=1 run --build; stops_at "APK has the config"
   start "APK with one more config file"; FAKE_EXTRA=1 run --build; stops_at "APK has the config"
 }
+stamp_can_be_wrong() {
+  local change
+  start "APK without a stamp"; FAKE_NO_STAMP=1 run --build
+  stops_at "APK has the commit"; says "The build did not write the commit into the APK"
+  for change in '1s/=./=x/' '2s/=./=x/' '1s/ 0$/ 1/' '2s/ 0$/ 1/'; do
+    start "APK with another stamp: $change"; FAKE_STAMP="$change" run --build
+    stops_at "APK has the commit"; says "The APK has:"
+  done
+}
 refusals() {
   start "no .env"; mv "$R/$APP/.env" "$T/env"; run --build; refuses ".env"
   start "no key"; mv "$KEY" "$T/k"; run --build; refuses "key file"
@@ -211,7 +222,8 @@ from_a_git_hook() { # git then says which repo to use, and that is the one of th
   check "the developer is still on the branch" test "$(git -C "$R" symbolic-ref HEAD)" = "$branch"
 }
 
-groups="from_a_git_hook all_good short_key_paths full_key_paths steps_can_fail tests_can_fail build_can_fail refusals
+groups="from_a_git_hook all_good short_key_paths full_key_paths steps_can_fail tests_can_fail build_can_fail
+  stamp_can_be_wrong refusals
   no_unzip tar_of_windows"
 for group in $groups; do
   ( $group; echo "$PASS $FAIL" >"$ROOT/result.$group" ) &

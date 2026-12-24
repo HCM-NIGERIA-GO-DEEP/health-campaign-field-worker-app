@@ -249,7 +249,7 @@ commit="" # stays empty when the APK does not have one single commit
 check_commit() {
   local stamp changes head text line='([0-9a-f]{40}) ([0-9]+)'
   stamp="$(zip_file app.apk assets/build_stamp.txt | tr -d '\r')" ||
-    { result COMMIT FAIL "built before the stamp existed, commit not known"; return; }
+    { result COMMIT FAIL "no commit in the APK: it is an old APK, or the build did not write it"; return; }
   [[ "$stamp" != *=none* ]] || { result COMMIT FAIL "git did not answer during the build"; return; }
   [[ "$stamp" =~ ^start=$line$'\n'end=$line$ ]] || { result COMMIT FAIL "the stamp is not readable"; return; }
   changes="${BASH_REMATCH[2]}"
@@ -305,20 +305,30 @@ check_config() {
   fi
 }
 
+# Prints the result, commit and link of the newest run in the answer that nobody
+# stopped. A stopped run says nothing about the code. If all are stopped: the newest.
+newest_run() {
+  grep -oE '"(head_sha|conclusion|html_url)"[[:space:]]*:[[:space:]]*"[^"]*"' answer | awk -F'"' '
+    $2 == "head_sha" { sha = $4 }
+    $2 == "conclusion" && $4 == "cancelled" { stopped = sha }
+    $2 == "conclusion" && $4 != "cancelled" { found = 1; print $4; print sha }
+    $2 == "html_url" && found { print $4; exit }
+    END { if (!found && stopped) { print "cancelled"; print stopped } }'
+}
+
 check_source() {
-  local runs="actions/workflows/source-checks.yml/runs?head_sha=$commit" word link
+  local runs="actions/workflows/source-checks.yml/runs?head_sha=$commit" word sha link
   [[ -n "$commit" ]] || { result SOURCE "NOT RUN" "no single commit in the APK"; return; }
-  ask "$runs&status=completed&per_page=1"
-  word="$(answered conclusion)"
+  ask "$runs&status=completed&per_page=10"
+  { read -r word; read -r sha; read -r link; } < <(newest_run)
   if [[ "$http" == 200 && "$(json_number total_count answer)" == 0 ]]; then
     ask "$runs&per_page=1"
-    word="$(answered status)"
+    word="$(answered status)" sha="$(answered head_sha)"
     [[ "$http" != 200 || "$(json_number total_count answer)" != 0 ]] ||
       { result SOURCE "NOT RUN" "no run, push the commit to ci-demo/<name>"; return; }
   fi
   [[ "$http" == 200 ]] || { result SOURCE "NOT RUN" "GitHub did not answer (HTTP $http)"; return; }
-  [[ "$(answered head_sha)" == "$commit" ]] || word=""
-  link="$(answered html_url)"
+  [[ "$sha" == "$commit" ]] || word=""
   [[ "$link" =~ ^https://github\.com/$ON_GITHUB/actions/runs/[0-9]+$ ]] && link=", $link" || link=""
   case "$word" in
     success) result SOURCE PASS "green$link" ;;

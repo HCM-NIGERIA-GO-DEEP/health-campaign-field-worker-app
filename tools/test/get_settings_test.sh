@@ -9,6 +9,7 @@ SCRIPT="${GET_SETTINGS:-$HERE/../release/get_settings.sh}"
 PASS=0
 FAIL=0
 unset $(git rev-parse --local-env-vars) # set in a git hook: these tests would then write to that repo
+unset GITHUB_ACTIONS
 ROOT="$(mktemp -d)" || exit 2
 trap 'rm -rf "${ROOT:?}"' EXIT
 
@@ -247,14 +248,55 @@ stops "option"
 
 }
 
+newer() { # number, of commits on the branch that the pin does not have
+  check "exit 0" test "$CODE" -eq 0
+  check "says $1" grep -qE "^Newer commits on branch 'main': $1\\.( The app does not get them until|$)" <<<"$OUT"
+}
+newer_commits() {
+start "the branch has newer commits than the pin"
+git -C "$WORK" push -q "$REMOTE" side:main
+pin "$C1"; run; newer 2; check "at the pin" head_is "$C1"
+check "no warning for GitHub" test "$(grep -c '^::' <<<"$OUT")" -eq 0
+run --check; newer 2
+export GITHUB_ACTIONS=true
+run; newer 2; check "warning" grep -q "^::warning::Newer commits on branch 'main': 2" <<<"$OUT"
+run --check; newer 2; check "warning" grep -q "^::warning::Newer commits on branch 'main': 2" <<<"$OUT"
+pin "$C3"; run; newer 0; check "no warning" test "$(grep -c '^::' <<<"$OUT")" -eq 0
+unset GITHUB_ACTIONS
+
+start "--check asks GitHub, and changes nothing"
+pin "$C2"; run; newer 0
+git -C "$WORK" push -q "$REMOTE" side:main
+branches() { git -C "$D" show-ref | grep -v ' refs/settings-check/'; }
+BEFORE="$(branches)"
+run --check; newer 1
+check "same refs" test "$(branches)" = "$BEFORE"; check "not moved" head_is "$C2"
+
+start "another git fetch runs in the config folder"
+pin "$C2"; run
+rm -f "$D/.git/FETCH_HEAD"; mkdir "$D/.git/FETCH_HEAD" # nobody can use this file now
+run --check; newer 0
+rmdir "$D/.git/FETCH_HEAD"
+
+start "--check without a network"
+pin "$C1"; run; mv "$REMOTE" "$REMOTE.off"; run --check
+ok; check "says it" grep -q "^GitHub did not answer, so newer commits on branch 'main' are not known" <<<"$OUT"
+
+start "the pin is not on its branch any more"
+pin "$C2"; run; git -C "$REMOTE" update-ref refs/heads/main "$C1"; run --check
+ok; check "says it" grep -q "^Commit ${C2:0:9} is not on branch 'main' on GitHub any more" <<<"$OUT"
+run --check; ok # the first one did not change what the next one says
+run; stops "is not on branch 'main' on GitHub"; check "not moved" head_is "$C2"
+}
+
 # Each group in its own process: about three times faster.
 i=0
-for group in moves only_look "stops_in ''" "stops_in --check" github; do
+for group in moves only_look "stops_in ''" "stops_in --check" github newer_commits; do
   i=$((i + 1))
   ( eval "$group"; echo "$PASS $FAIL" >"$ROOT/result.$i" ) &
 done
 wait
-for n in 1 2 3 4 5; do
+for n in 1 2 3 4 5 6; do
   read -r p f 2>/dev/null <"$ROOT/result.$n" || { echo "FAIL: group $n did not finish"; p=0 f=1; }
   PASS=$((PASS + p)) FAIL=$((FAIL + f))
 done

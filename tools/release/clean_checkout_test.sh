@@ -140,6 +140,15 @@ apk_settings() {
   done <<<"$files"
 }
 
+apk_commit() { # check_apk.sh needs it. android/app/build.gradle writes it at the start and at the end of a build
+  local stamp good="start=$commit 0"$'\n'"end=$commit 0"
+  stamp="$(zip_file "$apk" assets/build_stamp.txt | tr -d '\r')" ||
+    { echo "The build did not write the commit into the APK. See android/app/build.gradle."; return 1; }
+  [[ "$stamp" != "$good" ]] || return 0
+  printf 'The APK has:\n%s\nIt must have, with 0 changes:\n%s\n' "$stamp" "$good"
+  return 1
+}
+
 commit="$(git -C "$REPO" rev-parse HEAD)" || die "$REPO is not a git clone."
 echo "Commit ${commit:0:9}, clone in: $new"
 step "clone" clone
@@ -158,6 +167,7 @@ if [[ "$build" == yes ]]; then
   step "signed release build" build_apk
   step "APK has the version of the build command" apk_version
   step "APK has the config of the commit" apk_settings
+  step "APK has the commit, with no changes" apk_commit
 fi
 [[ "$tests$build" == nono ]] || step "git still sees no changed file" nothing_changed
 echo "All steps passed."

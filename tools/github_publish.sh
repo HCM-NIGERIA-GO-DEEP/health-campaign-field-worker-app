@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Builds the release APK and publishes it, with a manifest.json, as a GitHub
-# Release that phones read for in-app updates.
+# Publishes the release APK, with a manifest.json, as a GitHub Release that
+# phones read for in-app updates. It does not build: it takes the APK of the
+# last release build, and only if tools/release/check_apk.sh passed that file.
+# See "Release" in docs/release/SETUP.md.
 #
 # The APK decides everything: the release repo (UPDATE_RELEASE_REPO), server
 # (BASE_URL) and tenant (TENANT_ID) come from its bundled .env; the package
@@ -13,12 +15,11 @@
 # see a half-published release.
 #
 # Needs: tools/secrets.env (gitignored) with GITHUB_TOKEN=..., Android SDK
-# build-tools (aapt2, apksigner), curl, unzip, sha256sum.
-#   FLUTTER=...        flutter to build with (default: fvm 3.22.2, else PATH)
+# build-tools (aapt2, apksigner), curl, unzip, sha256sum or shasum.
 #   BUILD_TOOLS=...    build-tools folder (default: newest under ANDROID_HOME)
 #   FIRST_RELEASE=yes  the repo has no release yet, or its live manifest
 #                      predates the identity fields
-#   SKIP_BUILD=yes     publish the APK already built (tests, re-runs)
+#   SKIP_BUILD=...     of older versions: it has no effect now
 #   REQUIRED=yes|no|clear  answers "is this release required for every
 #                      older build" without the prompt. yes: required below
 #                      this APK's version code. no (default): an earlier
@@ -105,6 +106,23 @@ tool_path() {
     [[ -f "$candidate" ]] && { printf '%s' "$candidate"; return; }
   done
   die "$name not found in $dir."
+}
+
+apk_sha256() { { sha256sum <"$APK_PATH" 2>/dev/null || shasum -a 256 <"$APK_PATH"; } | cut -d' ' -f1; }
+
+# Stops unless check_apk.sh passed this file. Its report is next to the APK, and
+# stays there when somebody builds again. Sets APK_SHA256 and CHECKED_AS.
+require_checked_apk() {
+  local report="$APK_PATH.report.md" first=""
+  local see="See 'Release' in docs/release/SETUP.md. Nothing was published."
+  local run="Run: bash tools/release/check_apk.sh <state> <name>+<number>. $see"
+  [[ -f "$APK_PATH" ]] || die "There is no APK at $APK_PATH. Build one and check it. $see"
+  [[ -f "$report" ]] || die "Nobody checked this APK. $run"
+  read -r first <"$report" || true
+  [[ "$first" == '**Passed.** '* ]] || die "The check of this APK did not pass. Look at the report next to it. $run"
+  CHECKED_AS="${first#'**Passed.** '}"
+  APK_SHA256=$(apk_sha256)
+  grep -qxF -- "- SHA-256: \`$APK_SHA256\`" "$report" || die "This APK is not the one that was checked. $run"
 }
 
 # Sets APK_PACKAGE, APK_VERSION, APK_VERSION_CODE, APK_CERT, APK_REPO,
@@ -357,6 +375,7 @@ confirm() {
   Package     $APK_PACKAGE
   Signing key $APK_CERT
   APK         $ASSET_NAME  ($APK_SIZE bytes, sha256 $APK_SHA256)
+  Checked     $CHECKED_AS
   Live now    $live_now
   Newest release  ${NEWEST_TAG:-none}
   Required    $required
@@ -433,6 +452,8 @@ publish() {
   RELEASE_ID="${first##*[!0-9]}"
   [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || die "No release id in GitHub's answer: $(head -c 300 "$WORK_DIR/response")"
 
+  # A build can replace the file while you answer the questions.
+  [[ "$(apk_sha256)" == "$APK_SHA256" ]] || die "The APK changed after the check. Check it again. Nothing was published."
   # The APK first: a manifest must never point at a missing file.
   upload "$APK_PATH" "$ASSET_NAME" "application/vnd.android.package-archive"
   upload "$MANIFEST_PATH" "manifest.json" "application/json"
@@ -464,12 +485,13 @@ main() {
   local script_dir
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   cd "$script_dir/../apps/health_campaign_field_worker_app"
+  require_checked_apk
 
   [[ -f "$script_dir/secrets.env" ]] || die "Missing tools/secrets.env: create it with a GITHUB_TOKEN=... line."
   GITHUB_TOKEN=$(env_value GITHUB_TOKEN "$script_dir/secrets.env")
   [[ -n "$GITHUB_TOKEN" ]] || die "GITHUB_TOKEN is not set in tools/secrets.env."
 
-  # A mistyped REQUIRED stops here, not after the build.
+  # A mistyped REQUIRED stops here, before any request.
   required_choice "${REQUIRED:-}" >/dev/null
   lock_choice "${LOCK_HOME:-}" >/dev/null
   can_read_zip || die "Nothing here can read a zip file. Install unzip."
@@ -483,21 +505,9 @@ main() {
   AAPT2=$(tool_path "$build_tools" aapt2)
   APKSIGNER=$(tool_path "$build_tools" apksigner)
 
-  if [[ "${SKIP_BUILD:-}" != yes ]]; then
-    local flutter="${FLUTTER:-}"
-    if [[ -z "$flutter" ]]; then
-      flutter="$HOME/fvm/versions/3.22.2/bin/flutter"
-      [[ -x "$flutter" ]] || flutter=flutter
-    fi
-    echo "==> Building with $flutter"
-    "$flutter" build apk --release
-  fi
-  [[ -f "$APK_PATH" ]] || die "No APK at $APK_PATH."
-
   read_apk_identity
   TAG="v$APK_VERSION"
   ASSET_NAME="app-v$APK_VERSION-release.apk"
-  APK_SHA256=$(sha256sum "$APK_PATH" | cut -d' ' -f1)
   APK_SIZE=$(wc -c <"$APK_PATH" | tr -d ' ')
 
   check_against_live

@@ -80,8 +80,8 @@ cd ../..
 bash tools/release/clean_checkout_test.sh --tests --build
 ```
 
-This clones the current commit into a new folder, and installs, tests and builds it there. Each line must start with
-`PASS`. It takes about 20 minutes, and longer the first time. It does not test changes that you did not commit.
+This clones the current commit into a new folder, and installs, tests and builds it there. It must end with
+`All steps passed.` It takes about 20 minutes, and longer the first time. It does not test changes that you did not commit.
 
 ## Check your APK
 
@@ -96,8 +96,8 @@ Give the state and the version of your build command. Without a file name it tak
 For another file, add its name at the end. Do not change files or the branch while a build runs, because the APK gets
 the commit before the build ends.
 
-It checks the package, version, signing key, server, Firebase project, app commit and config, and if GitHub shows the
-commit as green. It takes less than a minute. The report is next to the APK and has no private values, so you can send
+It checks the package, version, signing key, server, Firebase project, app commit and config, and if the source checks on
+GitHub are green. It takes less than a minute. The report is next to the APK and has no private values, so you can send
 it with the APK.
 
 | Result | What to do |
@@ -112,7 +112,7 @@ it with the APK.
 - `SERVER` fails when the app folder has more files like `.env-prod`. The build packs them all, and everybody who has the
   APK can read them. Move them out of the app folder and build again.
 - `CONFIG` needs the config commit in your config folder. Is it missing? Run `git fetch` there.
-- `SOURCE` needs a finished green run on GitHub, see "Check before you push".
+- `SOURCE` needs a finished green run on GitHub, see "Check before you push". A cancelled run does not count.
 - The command needs Java. If it does not find it, set `JAVA_HOME` to your JDK folder. `flutter doctor -v` shows that folder.
 - It does not look at the other lines of `.env`, at the Flutter version, and at the config on the server. Phones use that
   config first, see "Compare the config on the server".
@@ -128,6 +128,37 @@ This writes them to `tools/apk-values.env`. That file is private: do not send it
 one part for each state and environment, and you can change a value there by hand. Does the command say
 `Not in this APK: UPDATE_RELEASE_REPO`? Then that APK has no updates inside the app. If your new APKs have them, write the
 repo into that line.
+
+**No phone has an APK of this state yet?** Then use `--save` with the new APK. Before the first check, the person who
+makes the releases compares each value in `tools/apk-values.env` with its source: the key with the signing key, the
+server and tenant with the owner of the server, and the Firebase values with the Firebase project. Without this, the
+command compares the APK with itself, and a wrong value passes.
+
+## Release
+
+1. **Build** the APK with the command in section 4, and a new version. Before that, commit and push all changes, and wait
+   until the source checks on GitHub are green.
+2. **Check** it, see "Check your APK". The result must be `Passed.`
+3. **Publish** it. Phones of this state then offer the update:
+
+```bash
+bash tools/github_publish.sh
+```
+
+The last command does not build. It takes the APK of the last release build, and it stops if this file was not checked or
+did not pass. So after a new build, check again.
+
+It needs the file `tools/secrets.env` with the line `GITHUB_TOKEN=...`. That file is private: do not send it by chat or
+email. It also needs `ANDROID_HOME`, the folder of your Android SDK.
+
+| It asks | Your answer |
+| --- | --- |
+| `Is this release required for every older build?` | `y`: all older apps must take this update. Enter: nothing changes, and an earlier requirement stays |
+| `Lock Home on older builds until they update?` | It asks this only if an update is required. `y`: older apps cannot start work from Home before the update. Enter: no lock |
+| `Type the repo name to publish:` | First compare the version, server and tenant above the question. Then type the name after `Repo`. With another answer it publishes nothing |
+
+Is this the first release in the update repo? Then the repo needs at least one commit, for example a README. Use
+`FIRST_RELEASE=yes bash tools/github_publish.sh`. All went well when it ends with `Live: phones now get v2.2.130.`
 
 ## Check before you push
 
@@ -176,7 +207,8 @@ look at campaign branches and ITN branches.
 
 ## Change the config
 
-`get_settings.sh` puts the config at a commit, not on a branch. So go to the branch first:
+`get_settings.sh` puts the config at a commit, not on a branch. It also says how many newer commits the branch has. The app
+does not get those until you do step 3. To change the config, go to the branch first:
 
 1. In `apps/health_campaign_field_worker_app/assets/configs`: `git fetch && git checkout <branch in settings-pin.json> && git pull`.
 2. Make the change, commit it and push it.
@@ -233,7 +265,8 @@ More words in the report:
 - `(partly there)`: some places of this screen are as in our config, some are older. The report shows them below "Partly
   there". Look at them before you paste: somebody can also have removed something on the server.
 - `(see part 2)`: this screen is older, and somebody also changed it on the server.
-- `NOT RUN`: this module was not compared, for example because it is not in the saved file.
+- `NOT RUN`: this module was not compared, for example because it is not in the saved file, or because the app reads no
+  module with this name. Then phones never use it: correct the `name` at the top of the file, and paste it again.
 - `This answer may be cut off`: the file has exactly 10 or 100 records. Search again with a higher `limit`, if yours was
   not higher already.
 

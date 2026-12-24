@@ -2,7 +2,8 @@
 # Puts the config (assets/configs) at the commit named in
 # settings-pin.json. Stops when that could lose somebody's work.
 #   bash tools/release/get_settings.sh           clone, or move to the commit
-#   bash tools/release/get_settings.sh --check   only look; needs no network
+#   bash tools/release/get_settings.sh --check   only look; also works without a network
+# Both say how many newer commits the branch has. The app does not get those.
 set -uo pipefail
 unset $(git rev-parse --local-env-vars) # set in a git hook: git would then change the app repo
 
@@ -15,6 +16,26 @@ export GIT_TERMINAL_PROMPT=0
 die() { echo "get_settings: $*" >&2; exit 1; }
 field() { sed -nE "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"([^\"]*)\".*/\1/p" "$PIN" 2>/dev/null; }
 in_dir() { git -C "$DIR" "$@"; }
+not_known() { notice "GitHub did not answer, so newer commits on branch '$branch' are not known."; }
+notice() { echo "$1"; [[ -z "${GITHUB_ACTIONS:-}" ]] || echo "::warning::$1"; }
+
+# Compares the pin with the branch on GitHub. Only informs.
+tell_newer() { # the ref that git fetch just wrote. Not FETCH_HEAD: another fetch can empty that
+  local number
+  in_dir merge-base --is-ancestor "$commit" "$1" 2>/dev/null
+  if [[ $? -eq 1 ]]; then # with another number, git could not compare
+    notice "Commit ${commit:0:9} is not on branch '$branch' on GitHub any more. Correct settings-pin.json."
+    return
+  fi
+  number="$(in_dir rev-list --count "$commit..$1" 2>/dev/null)"
+  if [[ -z "$number" ]]; then
+    not_known
+  elif [[ "$number" == 0 ]]; then
+    echo "Newer commits on branch '$branch': 0."
+  else
+    notice "Newer commits on branch '$branch': $number. The app does not get them until somebody moves the pin: see 'Change the config' in docs/release/SETUP.md."
+  fi
+}
 
 [[ $# -eq 0 || ( $# -eq 1 && "$1" == --check ) ]] ||
   die "unknown option in '$*'. Use no option, or only --check."
@@ -54,6 +75,15 @@ if [[ "$mode" == --check ]]; then
   [[ -n "$(in_dir for-each-ref --contains "$commit" "refs/remotes/*/$branch")" ]] ||
     die "as far as this machine knows, commit ${commit:0:9} is not on branch '$branch' on GitHub. Push the config commit, or correct settings-pin.json. Already done? Run: bash tools/release/get_settings.sh"
   echo "Config: ${commit:0:9}, no unsaved changes."
+  # A ref of its own: a check must not change the branches that this clone knows.
+  seen="refs/settings-check/$branch"
+  limit=() # a network that hangs counts as none. A Mac has no timeout, there git gives up later
+  ! command -v timeout >/dev/null || limit=(timeout 30)
+  if "${limit[@]}" git -C "$DIR" fetch -q --no-write-fetch-head -- "$repo" "+refs/heads/$branch:$seen" 2>/dev/null; then
+    tell_newer "$seen"
+  else
+    not_known
+  fi
   exit 0
 fi
 
@@ -69,3 +99,4 @@ if [[ "$head" != "$commit" ]]; then
     die "git could not move the config to ${commit:0:9}."
 fi
 echo "Config: ${commit:0:9} from branch '$branch'."
+tell_newer "refs/remotes/settings-pin/$branch"

@@ -85,6 +85,11 @@ flutter_version() {
   return 1
 }
 
+config_pin() {
+  bash "$REPO/tools/release/get_settings.sh" --check || return 1
+  note="$(sed -n 2p "$OUT/CONFIG-PIN.log")" # how many newer commits the branch has
+}
+
 run_tests() { # ID, then the test files
   local id="$1" result; shift
   [[ $# -gt 0 ]] || { echo "There are no test files."; return 1; }
@@ -153,8 +158,7 @@ uncommitted="$(git -C "$REPO" status --porcelain --untracked-files=all | grep -c
 echo "Commit $commit, branch ${branch:-none}, pinned config commit $config. This takes some minutes."
 
 check FLUTTER "Flutter version" "Use the Flutter version in .fvmrc, see docs/release/SETUP.md" flutter_version
-check CONFIG-PIN "config is at the pinned commit" "Put the config at the pinned commit, or change the pin" \
-  bash "$REPO/tools/release/get_settings.sh" --check
+check CONFIG-PIN "config is at the pinned commit" "Put the config at the pinned commit, or change the pin" config_pin
 if [[ "${state[FLUTTER]}" == PASS ]]; then
   check INSTALL "pubspec.lock fits" "Delete an old pubspec_overrides.yaml, or run 'flutter pub get' and look at pubspec.lock. See docs/release/SETUP.md" \
     flutter pub get --enforce-lockfile

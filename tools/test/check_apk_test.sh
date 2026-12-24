@@ -74,6 +74,7 @@ echo "Signer #1 certificate SHA-256 digest: ${FAKE_CERT:-$CERT}"
 EOF
 printf '#!/usr/bin/env bash\nexit 9\n' | tee "$ROOT/sdk/build-tools/9.0.0/aapt2" >"$ROOT/sdk/build-tools/9.0.0/apksigner"
 # FAKE_COMMIT and FAKE_RUN: a HTTP number, or for a run the word that GitHub says.
+# More runs: cancelled,success - the newest first, as GitHub does it.
 cat >"$ROOT/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 echo "$PWD $NOISE" >&2
@@ -99,18 +100,25 @@ answer() { # HTTP number, body
   [[ "$1" != 000 ]] || exit 7
   exit 0
 }
-run() { # status, conclusion: as GitHub writes it, the run first and then other links
-  answer 200 "{
-  \"total_count\": 1,
-  \"workflow_runs\": [
+run() { # status, conclusion of each run: as GitHub writes it, the run first and then other links
+  local status="$1" id=7 all="" word; shift
+  local total=$#
+  for word in "${@:1:${url##*per_page=}}"; do
+    [[ "$word" == null ]] || word="\"$word\""
+    all+="${all:+,}
     {
-      \"id\": 7, \"display_title\": \"say \\\"conclusion\\\": \\\"success\\\"\",
+      \"id\": $id, \"display_title\": \"say \\\"conclusion\\\": \\\"success\\\"\",
       \"head_sha\": \"${FAKE_SHA:-$sha}\",
-      \"status\": \"$1\",
-      \"conclusion\": $2,
-      \"html_url\": \"${FAKE_LINK:-https://github.com/$ONLINE/actions/runs/7}\",
+      \"status\": \"$status\",
+      \"conclusion\": $word,
+      \"html_url\": \"${FAKE_LINK:-https://github.com/$ONLINE/actions/runs/$id}\",
       \"actor\": { \"html_url\": \"https://github.com/some-person\" }
-    }
+    }"
+    id=$((id - 1))
+  done
+  answer 200 "{
+  \"total_count\": $total,
+  \"workflow_runs\": [$all
   ]
 }"
 }
@@ -122,12 +130,12 @@ case "$url" in
   "$runs"*)
     case "${FAKE_RUN:-success} ${url#"$runs$sha"}" in
       [0-9][0-9][0-9]\ *) answer "$FAKE_RUN" "$error" ;;
-      "no_run &"* | in_progress*"&status=completed&per_page=1" | strange_status*"&status=completed&per_page=1")
+      "no_run &"* | in_progress*"&status=completed&per_page="* | strange_status*"&status=completed&per_page="*)
         answer 200 '{ "total_count": 0, "workflow_runs": [] }' ;;
       "in_progress &per_page=1") run in_progress null ;;
       "strange_status &per_page=1") run "$NOISE" null ;;
       "not_json "*) answer 200 "<html>$NOISE</html>" ;;
-      *"&status=completed&per_page=1") run completed "\"${FAKE_RUN:-success}\"" ;;
+      *"&status=completed&per_page="*) IFS=, read -ra words <<<"${FAKE_RUN:-success}"; run completed "${words[@]}" ;;
       *) answer 400 "$error" ;;
     esac ;;
   *) answer 400 "$error" ;;
@@ -295,8 +303,9 @@ result() { # ID, PASS / FAIL / NOT RUN, [text]
 
 asked_about() { # commit: GitHub got these two questions, and no other
   check "asks about ${1:0:9}" test "$(cat "$CALLS")" = "https://api.github.com/repos/$ONLINE/commits/$1
-https://api.github.com/repos/$ONLINE/actions/workflows/source-checks.yml/runs?head_sha=$1&status=completed&per_page=1"
+https://api.github.com/repos/$ONLINE/actions/workflows/source-checks.yml/runs?head_sha=$1&status=completed&per_page=10"
 }
+publish_takes_it() { (source "$HERE/../github_publish.sh"; APK_PATH="$APK"; require_checked_apk) >/dev/null 2>&1; }
 
 IDS="PACKAGE VERSION KEY SERVER FIREBASE COMMIT CONFIG SOURCE"
 only() { # the IDs that do not pass; all others pass
@@ -332,6 +341,7 @@ all_good() {
   check "what is not checked" has "$REPORT" \
     "Not checked: other lines of .env, the Flutter version, and the config on the server. Phones use that config first."
   asked_about "$COMMIT"
+  check "github_publish.sh can read this report" publish_takes_it
 }
 
 wrong_options() {
@@ -663,7 +673,7 @@ firebase_not_one_of_each() {
 commit() {
   local good="$COMMIT 0"
   start no_stamp; change_apk rm assets/build_stamp.txt; apk; only COMMIT CONFIG SOURCE
-  result COMMIT FAIL "built before the stamp existed, commit not known"
+  result COMMIT FAIL "no commit in the APK: it is an old APK, or the build did not write it"
   result CONFIG "NOT RUN" "no single commit in the APK"
   result SOURCE "NOT RUN" "no single commit in the APK"
   says "Not passed. Failed: COMMIT. Not run: CONFIG, SOURCE. Do not publish this APK."
@@ -763,6 +773,20 @@ source_checks() {
   result SOURCE PASS "green, https://github.com/$ONLINE/actions/runs/7"
   start no_run; apk FAKE_RUN=no_run; only SOURCE
   result SOURCE "NOT RUN" "no run, push the commit to ci-demo/<name>"
+  start stopped_and_green; apk FAKE_RUN=cancelled,success
+  check "exit 0" test "$CODE" -eq 0
+  result SOURCE PASS "green, https://github.com/$ONLINE/actions/runs/6"
+  start stopped_and_green_in_one_line; apk FAKE_ONE_LINE=yes FAKE_RUN=cancelled,cancelled,success
+  check "exit 0" test "$CODE" -eq 0
+  result SOURCE PASS "green, https://github.com/$ONLINE/actions/runs/5"
+  start stopped_and_red; apk FAKE_RUN=cancelled,failure,success; only SOURCE
+  result SOURCE FAIL "red, https://github.com/$ONLINE/actions/runs/6"
+  start red_after_green; apk FAKE_RUN=failure,success; only SOURCE
+  result SOURCE FAIL "red, https://github.com/$ONLINE/actions/runs/7"
+  start all_stopped; apk FAKE_RUN=cancelled,cancelled; only SOURCE
+  result SOURCE "NOT RUN" "GitHub says: cancelled. Run it again on the Actions page"
+  start too_long_after_green; apk FAKE_RUN=timed_out,success; only SOURCE
+  result SOURCE "NOT RUN" "GitHub says: timed_out. Run it again on the Actions page"
   start no_network; apk FAKE_COMMIT=000 FAKE_RUN=000; only COMMIT SOURCE
   result SOURCE "NOT RUN" "GitHub did not answer (HTTP 000)"
 }

@@ -32,6 +32,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 echo "$method $url $data" >>"$CALLS"
+[[ -z "${FAKE_BUILD_NOW:-}" || "$method" != POST ]] || printf 'another build' >"$FAKE_BUILD_NOW"
 if [[ -n "$upload" ]]; then cp "$upload" "$UPLOADED/${url##*name=}"; fi
 while IFS='|' read -r m pat code body; do
   [[ -z "$m" || "$m" == \#* ]] && continue
@@ -70,6 +71,7 @@ echo "Signer #1 certificate SHA-256 digest: $FAKE_CERT"
 [[ -n "${FAKE_SECOND_SIGNER:-}" ]] && echo "Signer #2 certificate SHA-256 digest: $OTHER"
 exit 0
 EOF
+  printf '#!/usr/bin/env bash\necho "BUILD $*" >>"$CALLS"\n' >"$T/bin/flutter"
   chmod +x "$T/bin/"* "$T/build-tools/"*
 }
 
@@ -79,8 +81,8 @@ setup_case() {
   T=$(mktemp -d)
   export CALLS="$T/calls" RULES="$T/rules" FIXTURES="$T/fixtures" UPLOADED="$T/uploaded"
   export FAKE_ENV="$T/apk.env" FAKE_PACKAGE=org.egov.app FAKE_VERSION_CODE=115 FAKE_CERT=$CERT OTHER=$OTHER_CERT
-  export BUILD_TOOLS="$T/build-tools" SKIP_BUILD=yes CONFIRM_REPO=egov/hcm-releases LIVE_POLL_SECONDS=0
-  unset FIRST_RELEASE FAKE_SECOND_SIGNER FAKE_VERSION_NAME
+  export BUILD_TOOLS="$T/build-tools" FLUTTER="$T/bin/flutter" CONFIRM_REPO=egov/hcm-releases LIVE_POLL_SECONDS=0
+  unset FIRST_RELEASE FAKE_SECOND_SIGNER FAKE_VERSION_NAME FAKE_BUILD_NOW SKIP_BUILD
   export REQUIRED=no LOCK_HOME=no
   : >"$CALLS"
   mkdir -p "$T/repo/tools/release" "$T/repo/apps/health_campaign_field_worker_app/build/app/outputs/flutter-apk" "$FIXTURES"
@@ -90,6 +92,7 @@ setup_case() {
   APK="$T/repo/apps/health_campaign_field_worker_app/build/app/outputs/flutter-apk/app-release.apk"
   printf 'fake apk bytes' >"$APK"
   APK_SHA=$(sha256sum "$APK" | cut -d' ' -f1)
+  report "**Passed.** demo-uat 2.2.114 (115): 8 of 8 checks."
   make_fakes
   # The real .env shape: CRLF, quotes, comments, a trailing '/'.
   printf '# Server\r\nBASE_URL="https://uat.example.org/"\r\n#BASE_URL="https://prod.example.org/"\r\nTENANT_ID="ng"\r\nUPDATE_RELEASE_REPO="egov/hcm-releases" \r\n' >"$FAKE_ENV"
@@ -102,6 +105,10 @@ setup_case() {
   printf '{"id": 77, "draft": true}' >"$FIXTURES/draft.json"
   printf '{"id": 77, "draft": false}' >"$FIXTURES/public.json"
   rules_happy
+}
+
+report() { # first line, [SHA-256]: as check_apk.sh writes it next to the APK
+  printf '%s\n\n' "$1" '- PASS `KEY`: the key of demo-uat' "- SHA-256: \`${2:-$APK_SHA}\`" >"$APK.report.md"
 }
 
 live_manifest() { # versionCode baseUrl tenantId package cert
@@ -196,6 +203,83 @@ test_happy_path() {
   grep -qF "\"sha256\": \"$APK_SHA\"" "$m" || ok="sha256"
   grep -q 'signingCertSha256' "$m" && ok="phones would require the manifest cert (Android 9 may not read it)"
   check "happy path: draft, APK, manifest, publish; manifest from the APK" "$ok"
+}
+
+# Only the APK that check_apk.sh passed -----------------------------------------
+
+expect_not_checked() { # name message-fragment
+  expect_stop "$1" "$2"
+  expect_stop "$1: says where to look" "See 'Release' in docs/release/SETUP.md"
+  [[ ! -s "$CALLS" ]] && check "  ... before any request and with no build" ok ||
+    check "  ... before any request and with no build" bad
+}
+
+test_never_builds() {
+  local skip
+  for skip in "" yes no; do
+    setup_case
+    export SKIP_BUILD="$skip"
+    run
+    [[ $STATUS -eq 0 ]] && called PATCH && ! called BUILD && cmp -s "$APK" "$UPLOADED/app-v2.2.114-release.apk" &&
+      check "SKIP_BUILD='$skip': publishes the APK that is there" ok ||
+      check "SKIP_BUILD='$skip': publishes the APK that is there" bad
+  done
+  grep -qxF "  Checked     demo-uat 2.2.114 (115): 8 of 8 checks." <<<"$OUTPUT" &&
+    check "the summary shows what the APK was checked as" ok || check "the summary shows what the APK was checked as" bad
+}
+
+test_no_apk() {
+  setup_case
+  rm "$APK"
+  run
+  expect_not_checked "no APK" "There is no APK"
+}
+
+test_no_report() {
+  setup_case
+  rm "$APK.report.md"
+  export SKIP_BUILD=yes # an old way to call it is no way around the check
+  run
+  expect_not_checked "an APK without a report" \
+    "Nobody checked this APK. Run: bash tools/release/check_apk.sh <state> <name>+<number>."
+}
+
+test_report_not_passed() {
+  local line
+  for line in "**Not passed.** Failed: KEY. Do not publish this APK." "**Not passed yet.** Not run: SOURCE." \
+    "Text before **Passed.** x" ""; do
+    setup_case
+    report "$line"
+    run
+    expect_not_checked "a report that starts with '$line'" "The check of this APK did not pass"
+  done
+  setup_case
+  : >"$APK.report.md"
+  run
+  expect_not_checked "an empty report" "The check of this APK did not pass"
+}
+
+test_report_of_another_apk() {
+  setup_case
+  printf 'built again after the check' >"$APK"
+  run
+  expect_not_checked "an APK that is newer than its report" "is not the one that was checked"
+  setup_case
+  report "**Passed.** demo-uat 2.2.114 (115): 8 of 8 checks." " "
+  run
+  expect_not_checked "a report without a SHA-256" "is not the one that was checked"
+}
+
+test_apk_changes_while_you_answer() {
+  setup_case
+  export FAKE_BUILD_NOW="$APK"
+  run
+  if [[ $STATUS -ne 0 ]] && grep -qF "The APK changed after the check" <<<"$OUTPUT" && ! called "name=" &&
+    ! called PATCH && called DELETE; then
+    check "the APK changes before the upload: nothing uploaded, draft deleted" ok
+  else
+    check "the APK changes before the upload: nothing uploaded, draft deleted" bad
+  fi
 }
 
 test_manifest_upload_fails_deletes_draft() {
@@ -398,10 +482,9 @@ test_apk_without_env() {
 test_nothing_can_read_a_zip_file() {
   setup_case
   # Without SYSTEMROOT, the tar.exe of Windows is not found.
-  BASH_ENV="$T/no_unzip" SYSTEMROOT= SKIP_BUILD=no FLUTTER=true run
+  BASH_ENV="$T/no_unzip" SYSTEMROOT= run
   expect_stop "nothing can read a zip file" "Nothing here can read a zip file. Install unzip."
-  [[ ! -s "$CALLS" && "$OUTPUT" != *Building* ]] && check "  ... before the build and before any request" ok ||
-    check "  ... before the build and before any request" bad
+  [[ ! -s "$CALLS" ]] && check "  ... before any request" ok || check "  ... before any request" bad
 }
 
 test_tar_of_windows_reads_the_apk() {
@@ -410,6 +493,7 @@ test_tar_of_windows_reads_the_apk() {
   setup_case
   mkdir -p "$T/in/assets/flutter_assets"; mv "$FAKE_ENV" "$T/in/assets/flutter_assets/.env"
   "$tar" --format zip -cf "$APK" -C "$T/in" assets/flutter_assets/.env
+  report "**Passed.** x" "$(sha256sum <"$APK" | cut -d' ' -f1)"
   BASH_ENV="$T/no_unzip" run
   [[ $STATUS -eq 0 ]] && called PATCH && grep -qF '"tenantId": "ng"' "$UPLOADED/manifest.json" && ok=ok
   check "without unzip, the tar.exe of Windows reads the APK" "$ok"
@@ -552,8 +636,8 @@ test_required_wrong_value_stops() {
   export REQUIRED=maybe
   run
   expect_stop "REQUIRED=maybe" "REQUIRED must be yes, no or clear"
-  [[ ! -s "$CALLS" ]] && check "  ... before the build and before any request" ok ||
-    check "  ... before the build and before any request" "a request was sent first"
+  [[ ! -s "$CALLS" ]] && check "  ... before any request" ok ||
+    check "  ... before any request" "a request was sent first"
 }
 
 test_required_no_refuses_a_live_number_it_could_not_have_written() {
@@ -811,8 +895,8 @@ test_lock_wrong_value_stops() {
   export LOCK_HOME=maybe
   run
   expect_stop "LOCK_HOME=maybe" "LOCK_HOME must be yes or no"
-  [[ ! -s "$CALLS" ]] && check "  ... before the build and before any request" ok ||
-    check "  ... before the build and before any request" "a request was sent first"
+  [[ ! -s "$CALLS" ]] && check "  ... before any request" ok ||
+    check "  ... before any request" "a request was sent first"
 }
 
 test_lock_without_a_requirement_stops() {
