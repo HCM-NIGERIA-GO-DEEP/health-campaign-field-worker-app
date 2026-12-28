@@ -54,7 +54,9 @@ Git ignores them.
 | `android/key.properties` | The name and the passwords of the signing key |
 | The key file, `.jks` | Put it where `storeFile` in `key.properties` says. A short path starts in `android/app/` |
 
-Phones accept an update only when it has the same key as the installed app. A wrong key builds without an error.
+Phones accept an update only when it has the same key as the installed app. A wrong key builds without an error. If the key
+is lost, nobody can update these phones any more. So keep a second copy of the key file and its passwords in a safe place
+outside of this repo, and let a second person know where it is.
 
 ## 4. Install and build
 
@@ -68,7 +70,9 @@ flutter build apk --release --build-name 2.2.130 --build-number 130
   message suggests: the APK would get other package versions than the tested ones. Look for an old
   `pubspec_overrides.yaml` and check your Flutter version.
 - Give the version in the command. Do not change it in `pubspec.yaml`. The number must be higher than the one of the
-  live app, or phones refuse the update.
+  live app, or phones refuse the update. The live number is `versionCode` in this file:
+  `https://github.com/<update repo>/releases/latest/download/manifest.json`. The update repo is `UPDATE_RELEASE_REPO` in
+  `.env`.
 - The APK is `build/app/outputs/flutter-apk/app-release.apk`.
 
 ## 5. Check your machine
@@ -96,9 +100,9 @@ Give the state and the version of your build command. Without a file name it tak
 For another file, add its name at the end. Do not change files or the branch while a build runs, because the APK gets
 the commit before the build ends.
 
-It checks the package, version, signing key, server, Firebase project, app commit and config, and if the source checks on
-GitHub are green. It takes less than a minute. The report is next to the APK and has no private values, so you can send
-it with the APK.
+It checks the package, version, signing key, server, Firebase project, app commit, permissions and config, and if the
+source checks on GitHub are green. It takes less than a minute. The report is next to the APK and has no private values,
+so you can send it with the APK.
 
 | Result | What to do |
 | --- | --- |
@@ -111,6 +115,10 @@ it with the APK.
   Then this can be an older APK, because a build that fails leaves the old file there.
 - `SERVER` fails when the app folder has more files like `.env-prod`. The build packs them all, and everybody who has the
   APK can read them. Move them out of the app folder and build again.
+- `CONTENTS` compares the permissions, the Android versions and the processor types with
+  [apk_contents.txt](../../tools/release/apk_contents.txt). A new plugin can add a permission, and our own code does not
+  show that. Is the change wanted? Then change the list, commit and push it, and build again. An app commit from before
+  this list cannot pass.
 - `CONFIG` needs the config commit in your config folder. Is it missing? Run `git fetch` there.
 - `SOURCE` needs a finished green run on GitHub, see "Check before you push". A cancelled run does not count.
 - The command needs Java. If it does not find it, set `JAVA_HOME` to your JDK folder. `flutter doctor -v` shows that folder.
@@ -156,10 +164,29 @@ to your JDK folder. `flutter doctor -v` shows that folder.
 | --- | --- |
 | `Is this release required for every older build?` | `y`: all older apps must take this update. Enter: nothing changes, and an earlier requirement stays |
 | `Lock Home on older builds until they update?` | It asks this only if an update is required. `y`: older apps cannot start work from Home before the update. Enter: no lock |
-| `Type the repo name to publish:` | First compare the version, server and tenant above the question. Then type the name after `Repo`. With another answer it publishes nothing |
+| `Type the repo name to publish:` | First compare the version, server and tenant above the question, and look at the size: is the APK much bigger than the live one? Then type the name after `Repo`. With another answer it publishes nothing |
 
 Is this the first release in the update repo? Then the repo needs at least one commit, for example a README. Use
 `FIRST_RELEASE=yes bash tools/github_publish.sh`. All went well when it ends with `Live: phones now get v2.2.130.`
+
+## After a bad release
+
+Phones cannot go back to an older version. So the repair is always a new release with a higher number.
+
+1. **Stop it.** Delete the bad release on the releases page of the update repo. Then open
+   `https://github.com/<update repo>/releases/latest`. It must show the last good version. If not, edit that release and
+   select "Set as the latest release". Phones that have not downloaded the bad version yet do not get it any more.
+2. **Choose the code.** Correct the fault on the branch. Or go back: the text of the last good release names its commit. Use
+   `git checkout <that commit>` and then `bash tools/release/get_settings.sh`. Phones use the config on the server first,
+   and that one does not go back by itself: see "Compare the config on the server".
+   Did the bad release change `schemaVersion` in `packages/digit_data_model/lib/data/local_store/sql_store/sql_store.dart`?
+   Then do not go back, because phones that have it already changed their database.
+3. **Build, check and publish** as above. The number must be higher than the one of the **bad** release. The publish command
+   compares it only with the release that is live now.
+4. Answer `y` to `Is this release required for every older build?` if the bad version can damage data.
+
+Does the bad version not even start? Then it cannot offer the update. Send the new APK to these phones and install it over
+the app. Do not remove the app first: that deletes the records that are not on the server yet.
 
 ## Check before you push
 
@@ -174,10 +201,16 @@ It takes 5 to 15 minutes. It goes on after a failure where it can, so that you s
 A check with tests is also red when fewer tests ran than [lowest_tests.txt](../../tools/ci/lowest_tests.txt) says, because
 a merge can lose test files. Did you add tests? Then raise the number there by as many, in the same commit.
 
-GitHub runs the same command after each push to this branch, and also the tests of our scripts. So after a change in
-`tools/`, run its test too, for example `bash tools/test/ci_check_test.sh`. The result is on the
-[Actions page](https://github.com/HCM-NIGERIA-GO-DEEP/health-campaign-field-worker-app/actions) and next to the commit:
-green is good, red shows the check that failed. GitHub does not stop a push with a problem.
+GitHub runs the same command after each push to this branch. It also runs these two, which `check.sh` does not:
+
+- `bash tools/ci/android.sh` compiles the Kotlin and Java code, looks for new permissions and runs the Kotlin tests. Run it
+  after a change in Kotlin, Gradle, a manifest or the plugins. It needs no `.env` and no key, and it makes no APK.
+- The tests of our scripts. After a change in `tools/`, run its test, for example `bash tools/test/ci_check_test.sh`.
+
+The result is on the [Actions page](https://github.com/HCM-NIGERIA-GO-DEEP/health-campaign-field-worker-app/actions) and next
+to the commit: green is good, red shows the check that failed. GitHub does not stop a push with a problem. Is it red? The person who
+pushed repairs it, or takes the push back with `git revert`. GitHub tells only that person, so look at the page also before
+you start new work.
 
 ## Fixes of other branches
 

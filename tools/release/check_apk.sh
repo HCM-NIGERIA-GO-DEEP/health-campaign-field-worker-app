@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Reads one built APK and says what is in it: package, version, signing key,
-# server, Firebase project, app commit and config, and if that commit is green
-# on GitHub. It only informs. The report is next to the APK.
+# server, Firebase project, app commit, permissions and config, and if that
+# commit is green on GitHub. It only informs. The report is next to the APK.
 #   bash tools/release/check_apk.sh <state> <name>+<number> [APK]
 #   bash tools/release/check_apk.sh --save <state> <APK that phones already run>
 # Without a file name it takes the last release build. --save fills the private
@@ -31,7 +31,7 @@ CONFIG="$REPO/$APP/assets/configs"
 IN_APK=assets/flutter_assets
 # Not from "origin": that can be a fork, or a folder.
 ON_GITHUB=HCM-NIGERIA-GO-DEEP/health-campaign-field-worker-app
-CHECKS=8
+CHECKS=9
 source "$REPO/tools/github_publish.sh" || stop "There is no tools/github_publish.sh"
 set +e # that file switches it on, but a check that fails must not end this script
 source "$REPO/tools/release/read_zip.sh" || stop "There is no tools/release/read_zip.sh"
@@ -237,6 +237,12 @@ ask() { # what, after the name of the repo. Sets http: the HTTP number, or 000
   http="$(curl -sS --max-time 15 -o answer -w '%{http_code}' -H "Accept: application/vnd.github+json" \
     "$API/repos/$ON_GITHUB/$1")" && [[ "$http" =~ ^[0-9]{3}$ ]] || http=000
 }
+no_answer() { # ID. After 60 questions in an hour from one network, for example of an office, GitHub says 403 or 429
+  case "$http" in
+    403 | 429) result "$1" "NOT RUN" "GitHub takes no more questions from this network for now. Try again in an hour (HTTP $http)" ;;
+    *) result "$1" "NOT RUN" "GitHub did not answer (HTTP $http)" ;;
+  esac
+}
 answered() { # key: its first value, because the whole answer can be one long line, with the run first
   local all; all="$(json_string "$1" answer)"
   printf '%s' "${all%%$'\n'*}"
@@ -267,8 +273,38 @@ check_commit() {
       head="$(git -C "$REPO" rev-parse HEAD)" && [[ "$head" != "$commit" ]] && text+=". Your folder is at another commit"
       result COMMIT PASS "$text" ;;
     422) result COMMIT FAIL "not on GitHub, push it" ;;
-    *) result COMMIT "NOT RUN" "GitHub did not answer (HTTP $http)" ;;
+    *) no_answer COMMIT ;;
   esac
+}
+
+# What the APK asks for and on which phones it runs, against the list in the app
+# commit. A new plugin can add a permission, and our own code does not show that.
+read_contents() { # prints lines as in apk_contents.txt
+  local p="^uses-permission(-sdk-23)?: name='([^']*)'"
+  "$AAPT2" dump badging app.apk >badging || return 1
+  { sed -nE -e "s/^(sdk|minSdk)Version:'([^']*)'.*/minSdk \2/p" -e "s/^targetSdkVersion:'([^']*)'.*/targetSdk \1/p" \
+      -e "s/$p.* maxSdkVersion='([^']*)'.*/permission \2 up to \3/p" -e "s/$p.*/permission \2/p" \
+      -e "s/^application-debuggable.*/debuggable/p" badging
+    sed -nE 's#^lib/([^/]*)/libapp\.so$#code \1#p' names
+  } | sed "s/[^A-Za-z0-9 ._-]/_/g; s/ ${package//./\\.}\./ PACKAGE./" | sort -u
+}
+check_contents() {
+  local list=tools/release/apk_contents.txt new gone text=""
+  [[ -n "$commit" ]] || { result CONTENTS "NOT RUN" "no single commit in the APK"; return; }
+  [[ -n "$package" ]] && read_contents >has || { result CONTENTS FAIL "the APK is not readable"; return; }
+  git -C "$REPO" cat-file -e "$commit^{commit}" ||
+    { result CONTENTS "NOT RUN" "your clone lacks the commit, run git fetch"; return; }
+  git -C "$REPO" show "$commit:$list" >list ||
+    { result CONTENTS "NOT RUN" "the app commit has no $list"; return; }
+  tr -d '\r' <list | grep -vE '^(#|$)' | sort -u >wanted
+  new="$(comm -23 has wanted | paste -sd , - | sed 's/,/, /g')"
+  gone="$(comm -13 has wanted | paste -sd , - | sed 's/,/, /g')"
+  if [[ -n "$new$gone" ]]; then
+    result CONTENTS FAIL "${new:+new: $new; }${gone:+gone: $gone; }see $list"
+  else
+    result CONTENTS PASS "$(grep -c ^permission has) permissions, Android $(sed -n 's/^minSdk //p' has) and newer, code for $(
+      sed -n 's/^code //p' has | paste -sd , - | sed 's/,/, /g')"
+  fi
 }
 
 # The JSON files in the APK against those of the config commit that
@@ -326,7 +362,7 @@ check_source() {
     [[ "$http" != 200 || "$(json_number total_count answer)" != 0 ]] ||
       { result SOURCE "NOT RUN" "no run, push the commit to ci-demo/<name>"; return; }
   fi
-  [[ "$http" == 200 ]] || { result SOURCE "NOT RUN" "GitHub did not answer (HTTP $http)"; return; }
+  [[ "$http" == 200 ]] || { no_answer SOURCE; return; }
   [[ "$sha" == "$commit" ]] || word=""
   [[ "$link" =~ ^https://github\.com/$ON_GITHUB/actions/runs/[0-9]+$ ]] && link=", $link" || link=""
   case "$word" in
@@ -346,6 +382,7 @@ check_key
 check_server
 check_firebase
 check_commit
+check_contents
 check_config
 check_source
 

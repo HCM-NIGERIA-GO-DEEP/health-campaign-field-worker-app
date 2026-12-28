@@ -1,0 +1,50 @@
+# What the release APK asks for, and on which phones it runs. tools/release/check_apk.sh compares each
+# APK with the list in its own app commit. A new plugin or a new Flutter version can change this without a
+# line in our code. Is the change wanted? Then change this list in the same commit.
+#   minSdk: the oldest Android version that can install the app      code: the processors of the phones
+#   permission <name> [up to <Android version>]                      PACKAGE: the package of the state
+minSdk 21
+targetSdk 34
+code arm64-v8a
+code armeabi-v7a
+code x86_64
+permission PACKAGE.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION
+permission android.permission.ACCESS_ADSERVICES_AD_ID
+permission android.permission.ACCESS_ADSERVICES_ATTRIBUTION
+permission android.permission.ACCESS_BACKGROUND_LOCATION
+permission android.permission.ACCESS_COARSE_LOCATION
+permission android.permission.ACCESS_FINE_LOCATION
+permission android.permission.ACCESS_NETWORK_STATE
+permission android.permission.ACCESS_WIFI_STATE
+permission android.permission.BLUETOOTH
+permission android.permission.BLUETOOTH_ADMIN
+permission android.permission.BLUETOOTH_ADVERTISE
+permission android.permission.BLUETOOTH_CONNECT
+permission android.permission.BLUETOOTH_SCAN
+permission android.permission.BROADCAST_STICKY
+permission android.permission.CAMERA
+permission android.permission.CHANGE_NETWORK_STATE
+permission android.permission.CHANGE_WIFI_STATE
+permission android.permission.FOREGROUND_SERVICE
+permission android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE
+permission android.permission.FOREGROUND_SERVICE_DATA_SYNC
+permission android.permission.FOREGROUND_SERVICE_LOCATION
+permission android.permission.INTERNET
+permission android.permission.MANAGE_EXTERNAL_STORAGE
+permission android.permission.NEARBY_WIFI_DEVICES
+permission android.permission.POST_NOTIFICATIONS
+permission android.permission.READ_EXTERNAL_STORAGE up to 28
+permission android.permission.READ_PHONE_STATE
+permission android.permission.RECEIVE_BOOT_COMPLETED
+permission android.permission.RECORD_AUDIO
+permission android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+permission android.permission.REQUEST_INSTALL_PACKAGES
+permission android.permission.USE_EXACT_ALARM
+permission android.permission.VIBRATE
+permission android.permission.WAKE_LOCK
+permission android.permission.WRITE_EXTERNAL_STORAGE up to 28
+permission com.android.alarm.permission.SCHEDULE_EXACT_ALARM
+permission com.google.android.c2dm.permission.RECEIVE
+permission com.google.android.finsky.permission.BIND_GET_INSTALL_REFERRER_SERVICE
+permission com.google.android.gms.permission.AD_ID
+permission oppo.permission.OPPO_COMPONENT_SAFE

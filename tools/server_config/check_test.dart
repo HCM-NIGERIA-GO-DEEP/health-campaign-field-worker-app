@@ -1481,7 +1481,7 @@ Future<void> runTests(Small small, Directory tool) async {
       equal(await small.stop('', args: ['--app', good, '$file madeupson']), 'The file is not there');
       equal(await small.stop('', args: ['--app', good, small.saved.parent.path]), 'The file is not there');
       equal(await small.stop([0x7B, 0xFF, 0x7D]), 'The file is not UTF-8 text');
-      equal(await small.stop(<int>[]), 'The file is not valid JSON, line 1');
+      equal(await small.stop(<int>[]), 'The file is empty');
       const line = '"name": "Zainabu Madeupson", 08099912345 zainabu@private.example user-4711';
       equal(await small.stop(utf8.encode('{"mdms": [\n{"data": {\n$line\n}}]}')), 'The file is not valid JSON, line 3');
       equal(await small.stop({'mdms': [{'data': {'name': 'INVENTORY', 'flows': ['@{name=Zainabu Madeupson}']}}]}),

@@ -34,7 +34,9 @@ note="" # what a check adds to its line in the report
 check() { # ID, what is right when it passes, what to do when it fails, command
   local id="$1" good="$2" todo="$3" from=$SECONDS log="$OUT/$1.log"; shift 3
   note=""
-  if "$@" >"$log" 2>&1; then
+  # No keyboard: on Windows, a .bat file asks a question after Ctrl-C. It would
+  # be in the log, so nobody can see it, and the script would wait.
+  if "$@" </dev/null >"$log" 2>&1; then
     state[$id]=PASS text[$id]="$good${note:+: $note}"
   else
     state[$id]=FAIL text[$id]="$todo"
@@ -73,7 +75,7 @@ cause() { # ID
   lines=${lines//'\\'/'/'} # the analysis writes C:\\x\\y on Windows
   lines=${lines//"$root"/} lines=${lines//"$REPO/"/}
   tr -d '\r' <<<"$lines" | cut -c 1-300 | sed 's/^/    /' |
-    sed -E 's#([^[:alnum:]_.-])([A-Za-z]:|(/mnt)?/[a-z])?[\\/]+(Users|home)[\\/]+[^\\/:]+#\1~#g'
+    sed -E 's#([^[:alnum:]_.-])([A-Za-z]:|(/mnt)?/[a-z])?[\\/]+([Uu]sers|home)[\\/]+[^\\/:]+#\1~#g'
 }
 
 flutter_version() {
@@ -117,11 +119,22 @@ run_tests() { # ID, then the test files
   return 1
 }
 
+config_rules() {
+  local known
+  run_tests CONFIG-RULES "${rule_tests[@]}" || return 1
+  # A new line there also makes a red rule green. So people must see that the list gets longer.
+  known="$(grep -c '^[^#]*|' test/config_lint/known_findings.txt)"
+  [[ -n "$known" ]] || return 1 # no such file. With 0 lines, grep also ends with an error
+  note+=", $known known findings"
+}
+
 analysis() {
-  local log="$OUT/ANALYSIS.log"
+  local log="$OUT/ANALYSIS.log" warnings
   dart analyze --packages=.dart_tool/package_config.json --format=machine --no-fatal-warnings \
     . "${package_code[@]}" || return 1
-  note="$(grep -cE '^(INFO|WARNING)\|' "$log") smaller remarks"
+  warnings="$(grep -c '^WARNING|' "$log")"
+  [[ "$warnings" == 1 ]] && note="1 warning" || note="$warnings warnings"
+  note+=", $(grep -c '^INFO|' "$log") other remarks"
   # After an error of its own it can still end with 0.
   ! grep -qE '^(ERROR\||Error from the analysis server)' "$log"
 }
@@ -179,7 +192,7 @@ if [[ "${state[FLUTTER]}" == PASS ]]; then
     flutter pub get --enforce-lockfile
 fi
 if [[ "${state[INSTALL]:-}" == PASS ]]; then
-  check CONFIG-RULES "config rules" "The config and the app do not fit together. Correct one of them" run_tests CONFIG-RULES "${rule_tests[@]}"
+  check CONFIG-RULES "config rules" "The config and the app do not fit together. Correct one of them" config_rules
   check ANALYSIS "code analysis, no errors" "Correct the errors" analysis
   check TESTS-APP "app tests" "Correct the code or the test" run_tests TESTS-APP "${app_tests[@]}"
   # From the app folder, so that the packages use the versions of the app.

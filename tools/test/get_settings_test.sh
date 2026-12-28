@@ -58,7 +58,7 @@ pin() { # commit [branch]
     "$REMOTE" "${2:-main}" "$1" >"$APP/tools/release/settings-pin.json"
 }
 
-run() { OUT="$(env ${HOOK:+GIT_DIR="$APP/.git"} bash "$APP/tools/release/get_settings.sh" "$@" 2>&1)"; CODE=$?; }
+run() { OUT="$(env ${HOOK:+GIT_DIR="$APP/.git"} ${FAKES:+PATH="$FAKES:$PATH"} bash "$APP/tools/release/get_settings.sh" "$@" 2>&1)"; CODE=$?; }
 head_is() { [[ "$(git -C "$D" rev-parse HEAD)" == "$1" ]]; }
 
 check() { # what, then the condition as a command
@@ -157,6 +157,22 @@ stops_in() { # mode
   start "new file in json that git ignores ${mode:-move}"
   pin "$C1"; run; echo '*.bak' >"$D/.git/info/exclude"; echo x >"$D/json/A.bak"; run $mode
   stops "A.bak"; check "file kept" test -f "$D/json/A.bak"
+
+  # On Windows both names are the same file, so git says nothing. But the APK gets the new name.
+  start "a file name that changed only in upper and lower case ${mode:-move}"
+  pin "$C1"; run; mv "$D/json/A.json" "$D/json/x"; mv "$D/json/x" "$D/json/a.json"
+  [[ -n "$mode" ]] || pin "$C2"
+  run $mode
+  stops "json/a.json"; check "name kept" test "$(ls "$D/json")" = a.json
+  check "not moved" head_is "$C1"
+
+  start "the same for the folder ${mode:-move}"
+  pin "$C1"; run; mv "$D/json" "$D/x"; mv "$D/x" "$D/JSON"; run $mode
+  stops "JSON/A.json"
+
+  start "git cannot read the list of files ${mode:-move}"
+  pin "$C1"; run; echo x >"$D/.git/index"; run $mode
+  stops "git cannot read"; check "not moved" head_is "$C1"
 
   start "new file outside json does not reach the APK: no stop ${mode:-move}"
   pin "$C1"; run; echo x >"$D/mdms_out/new.json"; run $mode
@@ -281,6 +297,28 @@ rmdir "$D/.git/FETCH_HEAD"
 start "--check without a network"
 pin "$C1"; run; mv "$REMOTE" "$REMOTE.off"; run --check
 ok; check "says it" grep -q "^GitHub did not answer, so newer commits on branch 'main' are not known" <<<"$OUT"
+
+start "a network that never answers"
+FAKES="$T/fakes"; mkdir "$FAKES"
+printf '#!/usr/bin/env bash\necho "$*" >>"%s/timeout"\nexit 124\n' "$T" >"$FAKES/timeout" # as when the time is over
+printf '#!/usr/bin/env bash\necho "$*" >>"%s/git"\nexec "%s" "$@"\n' "$T" "$(type -P git)" >"$FAKES/git"
+chmod +x "$FAKES"/*
+pin "$C1"; run; ok
+rm "$T/git"; run --check; ok
+check "says it" grep -q "^GitHub did not answer, so newer commits on branch 'main' are not known" <<<"$OUT"
+check "30 seconds" grep -qE '^30 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=120 .* fetch ' "$T/timeout"
+rm -r "$D" "$T/git"; run; ok; pin "$C2"; run; ok; FAKES=""
+# A Mac has no timeout, and the first download can take longer than 30 seconds. So git stops by itself.
+check "clone and fetch end by themselves" test \
+  "$(grep -cE 'http.lowSpeedLimit=1000 -c http.lowSpeedTime=120 .*(clone|fetch) ' "$T/git")" -eq 3
+check "no other clone or fetch" test "$(grep -cE ' (clone|fetch) |^(clone|fetch) ' "$T/git")" -eq 3
+
+start "a rename to another case between two commits"
+git -C "$WORK" checkout -q -b names; git -C "$WORK" mv json/A.json json/x; git -C "$WORK" mv json/x json/a.json
+git -C "$WORK" commit -qm names; NAMES="$(git -C "$WORK" rev-parse HEAD)"; git -C "$WORK" checkout -q main
+git -C "$WORK" push -q "$REMOTE" names
+pin "$C2" ; run; ok; pin "$NAMES" names; run; ok; check "new name" test "$(ls "$D/json")" = a.json; run --check; ok
+pin "$C2"; run; ok; check "old name" test "$(ls "$D/json")" = A.json; run --check; ok
 
 start "the pin is not on its branch any more"
 pin "$C2"; run; git -C "$REMOTE" update-ref refs/heads/main "$C1"; run --check

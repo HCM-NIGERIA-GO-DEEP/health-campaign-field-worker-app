@@ -1,6 +1,7 @@
 # Checks the source code after each push to the CI branch or to a demo branch.
 # On your machine, the first job is: bash tools/ci/check.sh
-# The second job runs the tests of our scripts, in tools/test.
+# The second one is: bash tools/ci/android.sh
+# The third one runs the tests of our scripts, in tools/test.
 # The logs are public. This workflow has no secrets and builds no APK.
 name: Source checks
 
@@ -35,6 +36,30 @@ jobs:
         run: bash tools/release/get_settings.sh
       - name: Check
         run: bash tools/ci/check.sh
+
+  android:
+    name: Android code and Kotlin tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17' # Gradle 7.4 cannot run on a newer one
+          cache: gradle # what Gradle downloads. The plugins, so pubspec.lock, decide most of it
+          cache-dependency-path: |
+            apps/health_campaign_field_worker_app/pubspec.lock
+            apps/health_campaign_field_worker_app/android/**/*.gradle
+            apps/health_campaign_field_worker_app/android/gradle/wrapper/gradle-wrapper.properties
+            packages/*/android/*.gradle.kts
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          flutter-version-file: .fvmrc
+      - name: Check # needs no config, no .env and no key
+        run: bash tools/ci/android.sh
 
   scripts:
     name: Tests of our scripts

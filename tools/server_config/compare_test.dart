@@ -132,8 +132,18 @@ Future<void> main() async {
       [0xFF, 0xFE],
       [0xFE, 0xFF],
     ]) {
-      equal((await throwsA<Stop>(() => readJson(bytes, 'The file'))).message, 'The file is not valid JSON, line 1');
+      equal((await throwsA<Stop>(() => readJson(bytes, 'The file'))).message, 'The file is empty');
     }
+  });
+
+  await test('readJson: a web page, for example of a login or of a wrong address', () async {
+    for (final page in ['<!DOCTYPE html>\n<html>Planted Person</html>', '\n <html>', '<?xml version="1.0"?>']) {
+      for (final bytes in [utf8.encode(page), utf16(page, littleEnd: true)]) {
+        equal((await throwsA<Stop>(() => readJson(bytes, 'The file'))).message, 'The file is a web page, not JSON');
+      }
+    }
+    equal((await throwsA<Stop>(() => readJson(utf8.encode('{"a": <b>}'), 'The file'))).message,
+        'The file is not valid JSON, line 1');
   });
 
   // ---- partsOf
@@ -360,6 +370,22 @@ Future<void> main() async {
         'The file has no config records. Save the whole answer of the search for HCM-ADMIN-CONSOLE.FormConfig',
       );
     }
+  });
+
+  await test('readRecords: the server answered with an error', () async {
+    const fault = {'code': 'InvalidAccessTokenException', 'message': 'Planted Person', 'params': null};
+    for (final answer in [
+      {'ResponseInfo': null, 'Errors': [fault]},
+      {'Errors': [fault], 'mdms': []},
+    ]) {
+      equal((await throwsA<Stop>(() => readRecords(answer))).message,
+          'The server answered with an error, not with records. Is the token still valid?');
+    }
+    for (final answer in [{'Errors': []}, {'Errors': null, 'mdms': []}]) {
+      equal((await throwsA<Stop>(() => readRecords(answer))).message,
+          'The file has no config records. Save the whole answer of the search for HCM-ADMIN-CONSOLE.FormConfig');
+    }
+    equal(readRecords({'Errors': [], 'mdms': [record()]}).length, 1);
   });
 
   await test('readRecords: an answer that PowerShell cut', () async {

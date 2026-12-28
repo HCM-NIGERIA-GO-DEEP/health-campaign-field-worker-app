@@ -52,8 +52,19 @@ cat >"$TOOLS/aapt2" <<'EOF'
 #!/usr/bin/env bash
 echo "$0 $PWD $NOISE" >&2
 [[ "$*" == "dump badging app.apk" && -f app.apk ]] || exit 9
-[[ "${FAKE_AAPT2:-}" != fails ]] || { echo "app.apk: error in $PWD"; exit 1; }
+[[ "${FAKE_AAPT2:-}" != fails && ! ("${FAKE_AAPT2:-}" == fails_later && -f badging) ]] || { echo "app.apk: error in $PWD"; exit 1; }
 echo "package: name='${FAKE_PACKAGE:-$PACKAGE}' versionCode='${FAKE_NUMBER:-$NUMBER}' versionName='${FAKE_VERSION:-$VERSION}' platformBuildVersionName='14'"
+p="uses-permission: name='android.permission"
+grep -vF -- "${FAKE_WITHOUT:-no line has this}" <<END
+${FAKE_SDK_NAME:-sdkVersion}:'${FAKE_SDK:-21}'
+targetSdkVersion:'34'
+$p.INTERNET'
+$p.CAMERA'
+$p.STORAGE' maxSdkVersion='28'
+uses-permission: name='${FAKE_PACKAGE:-$PACKAGE}.OWN_PERMISSION'
+uses-implied-permission: name='android.permission.IMPLIED' reason='$NOISE'
+END
+[[ -z "${FAKE_MORE:-}" ]] || printf '%b\n' "$FAKE_MORE"
 echo "a file: $PWD/app.apk $NOISE"
 EOF
 cat >"$TOOLS/apksigner" <<'EOF'
@@ -170,6 +181,21 @@ cp "$SCRIPT" "$BASE/tools/release/check_apk.sh"
 cp "$HERE/../release/read_zip.sh" "$BASE/tools/release/"
 printf '%s\n' "$APP/assets/configs/" tools/apk-values.env build/ local.properties >"$BASE/.gitignore"
 git -C "$BASE" add -A
+git -C "$BASE" commit -qm "no list of the contents yet"
+OLDEST="$(git -C "$BASE" rev-parse HEAD)"
+cat >"$BASE/tools/release/apk_contents.txt" <<'EOF'
+# A line for people.
+
+targetSdk 34
+minSdk 21
+code arm64-v8a
+code armeabi-v7a
+permission PACKAGE.OWN_PERMISSION
+permission android.permission.CAMERA
+permission android.permission.INTERNET
+permission android.permission.STORAGE up to 28
+EOF
+git -C "$BASE" add -A
 git -C "$BASE" commit -qm "no config commit yet"
 OLD="$(git -C "$BASE" rev-parse HEAD)"
 printf '{\n  "repo": "x",\n  "commit": "%s"\n}\n' "$PIN" >"$BASE/tools/release/settings-pin.json"
@@ -214,7 +240,7 @@ part() { # name of the part, [line that is different]
 
 # The files in a good APK. A test changes a copy of them.
 IN_APK=assets/flutter_assets
-mkdir -p "$ROOT/apk/$IN_APK/assets/configs" "$ROOT/apk/lib/arm64-v8a"
+mkdir -p "$ROOT/apk/$IN_APK/assets/configs" "$ROOT/apk/lib/arm64-v8a" "$ROOT/apk/lib/armeabi-v7a"
 echo x >"$ROOT/apk/AndroidManifest.xml"
 cp -r "$ROOT/config/json" "$ROOT/apk/$IN_APK/assets/configs/"
 printf 'start=%s 0\nend=%s 0\n' "$COMMIT" "$COMMIT" >"$ROOT/apk/assets/build_stamp.txt"
@@ -235,6 +261,7 @@ code() { # app ID, sender ID, API key, project, bucket: the texts in compiled co
   done
 }
 code "$APP_ID" "$SENDER" "$API_KEY" "$PROJECT" "$PROJECT.appspot.com" >"$ROOT/apk/lib/arm64-v8a/libapp.so"
+echo x | tee "$ROOT/apk/lib/armeabi-v7a/libapp.so" >"$ROOT/apk/lib/armeabi-v7a/libother.so"
 
 make_apk() { # folder with the files, name of the APK: a real zip file
   local git=(git --git-dir="$T/zip" --work-tree="$1" -c core.autocrlf=false)
@@ -305,9 +332,10 @@ asked_about() { # commit: GitHub got these two questions, and no other
   check "asks about ${1:0:9}" test "$(cat "$CALLS")" = "https://api.github.com/repos/$ONLINE/commits/$1
 https://api.github.com/repos/$ONLINE/actions/workflows/source-checks.yml/runs?head_sha=$1&status=completed&per_page=10"
 }
+TOO_MANY="GitHub takes no more questions from this network for now. Try again in an hour"
 publish_takes_it() { (source "$HERE/../github_publish.sh"; APK_PATH="$APK"; require_checked_apk) >/dev/null 2>&1; }
 
-IDS="PACKAGE VERSION KEY SERVER FIREBASE COMMIT CONFIG SOURCE"
+IDS="PACKAGE VERSION KEY SERVER FIREBASE COMMIT CONTENTS CONFIG SOURCE"
 only() { # the IDs that do not pass; all others pass
   local id
   check "exit 1" test "$CODE" -eq 1
@@ -330,11 +358,12 @@ all_good() {
   result SERVER PASS "fits demo-uat"; never_says "no updates"
   result FIREBASE PASS "fits demo-uat"
   result COMMIT PASS "${COMMIT:0:9}, nothing uncommitted"; never_says "Your folder"
+  result CONTENTS PASS "4 permissions, Android 21 and newer, code for arm64-v8a, armeabi-v7a"
   result CONFIG PASS "2 files, as in config commit ${PIN:0:9}"
   result SOURCE PASS "green, https://github.com/$ONLINE/actions/runs/7"
-  says "Passed. demo-uat 2.2.130 (130): 8 of 8 checks."
+  says "Passed. demo-uat 2.2.130 (130): 9 of 9 checks."
   says "Report: my app.apk.report.md"
-  check "first line of the report" test "${REPORT%%$'\n'*}" = "**Passed.** demo-uat 2.2.130 (130): 8 of 8 checks."
+  check "first line of the report" test "${REPORT%%$'\n'*}" = "**Passed.** demo-uat 2.2.130 (130): 9 of 9 checks."
   check "file and size" has "$REPORT" "\`my app.apk\`, $(wc -c <"$APK" | tr -d ' ') bytes"
   check "SHA-256" has "$REPORT" "$(sha256sum <"$APK" | cut -d' ' -f1)"
   check "date" grep -qE "Checked: ($day|$(date +%Y-%m-%d)) " "$APK.report.md"
@@ -472,7 +501,7 @@ from_a_git_hook() { # git sets GIT_DIR there, and then answers for the wrong rep
 }
 
 git_config_is_broken() { # each git command then says where that file is
-  start git_config_is_broken; echo '[' >"$T/broken"; apk "GIT_CONFIG_GLOBAL=$T/broken"; only CONFIG
+  start git_config_is_broken; echo '[' >"$T/broken"; apk "GIT_CONFIG_GLOBAL=$T/broken"; only CONTENTS CONFIG
 }
 
 temporary_folder() {
@@ -507,7 +536,7 @@ without_unzip() { # the tar.exe of Windows reads the APK then, and the results m
   windows || return 0
   start without_unzip; apk "$NO_UNZIP"
   check "exit 0" test "$CODE" -eq 0
-  says "Passed. demo-uat 2.2.130 (130): 8 of 8 checks."
+  says "Passed. demo-uat 2.2.130 (130): 9 of 9 checks."
   # The grep and sed of Git Bash would hide a Windows line end.
   check "no Windows line ends" lacks "$(PATH="$ROOT/few" zip_names "$APK" | od -c)" '\r'
   start faults_without_unzip
@@ -536,9 +565,11 @@ package() {
   check "for which version" has "$REPORT" "demo-uat 2.2.130 (130)"
   start another_state; run package-differs "$VERSION+$NUMBER" "$APK"; only PACKAGE
   result PACKAGE FAIL "the APK has $PACKAGE, not the package of package-differs"
-  start aapt2_fails; apk FAKE_AAPT2=fails; only PACKAGE VERSION
+  start aapt2_fails; apk FAKE_AAPT2=fails; only PACKAGE VERSION CONTENTS
   result PACKAGE FAIL "the package in the APK is not readable"
   result VERSION FAIL "the version in the APK is not readable"
+  start aapt2_fails_later; apk FAKE_AAPT2=fails_later; only CONTENTS
+  result CONTENTS FAIL "the APK is not readable"
 }
 
 version() {
@@ -549,7 +580,7 @@ version() {
   start another_number; apk FAKE_NUMBER=13; only VERSION
   result VERSION FAIL "the APK has 2.2.130 (13)."
   # The publish script stops at such a name, before it looks at the key.
-  start strange_name; apk "FAKE_VERSION=2.2 $ROOT" "FAKE_PACKAGE=$ROOT"; only PACKAGE VERSION
+  start strange_name; apk "FAKE_VERSION=2.2 $ROOT" "FAKE_PACKAGE=$ROOT"; only PACKAGE VERSION CONTENTS
   result PACKAGE FAIL "the package in the APK is not readable"
   result VERSION FAIL "the version in the APK is not readable"
 }
@@ -573,7 +604,7 @@ server() {
   result SOURCE "NOT RUN" "GitHub did not answer (HTTP 404)"
   result SERVER FAIL "differs in: TENANT_ID"
   start environment; run FAKE_RUN=403 env-differs "$VERSION+$NUMBER" "$APK"; only SERVER SOURCE
-  result SOURCE "NOT RUN" "GitHub did not answer (HTTP 403)"
+  result SOURCE "NOT RUN" "$TOO_MANY (HTTP 403)"
   result SERVER FAIL "differs in: ENV_NAME" # the app reads prod and PROD as different
   start updates; run FAKE_RUN=500 updates-differ "$VERSION+$NUMBER" "$APK"; only SERVER SOURCE
   result SOURCE "NOT RUN" "GitHub did not answer (HTTP 500)"
@@ -666,29 +697,81 @@ firebase_not_one_of_each() {
   result FIREBASE FAIL "$none"
   start no_values_in_the_code; with_code a b c d e; apk; only FIREBASE
   result FIREBASE FAIL "$none"
-  start only_32_bit; change_apk mv lib/arm64-v8a lib/armeabi-v7a; apk; only FIREBASE
+  start only_32_bit; change_apk rm -r lib/arm64-v8a; apk; only FIREBASE CONTENTS
   result FIREBASE FAIL "no 64-bit code"
 }
 
 commit() {
   local good="$COMMIT 0"
-  start no_stamp; change_apk rm assets/build_stamp.txt; apk; only COMMIT CONFIG SOURCE
+  start no_stamp; change_apk rm assets/build_stamp.txt; apk; only COMMIT CONTENTS CONFIG SOURCE
   result COMMIT FAIL "no commit in the APK: it is an old APK, or the build did not write it"
+  result CONTENTS "NOT RUN" "no single commit in the APK"
   result CONFIG "NOT RUN" "no single commit in the APK"
   result SOURCE "NOT RUN" "no single commit in the APK"
-  says "Not passed. Failed: COMMIT. Not run: CONFIG, SOURCE. Do not publish this APK."
+  says "Not passed. Failed: COMMIT. Not run: CONTENTS, CONFIG, SOURCE. Do not publish this APK."
   check "asks nothing without a commit" test ! -s "$CALLS"
-  start no_git; stamp none none; apk; only COMMIT CONFIG SOURCE
+  start no_git; stamp none none; apk; only COMMIT CONTENTS CONFIG SOURCE
   result COMMIT FAIL "git did not answer during the build"
-  start git_stopped; stamp "$good" none; apk; only COMMIT CONFIG SOURCE
+  start git_stopped; stamp "$good" none; apk; only COMMIT CONTENTS CONFIG SOURCE
   result COMMIT FAIL "git did not answer during the build"
-  start short_commit; stamp "${COMMIT:0:9} 0" "${COMMIT:0:9} 0"; apk; only COMMIT CONFIG SOURCE
+  start short_commit; stamp "${COMMIT:0:9} 0" "${COMMIT:0:9} 0"; apk; only COMMIT CONTENTS CONFIG SOURCE
   result COMMIT FAIL "the stamp is not readable"
-  start one_line; stamp "$good" ""; apk; only COMMIT CONFIG SOURCE
+  start one_line; stamp "$good" ""; apk; only COMMIT CONTENTS CONFIG SOURCE
   result COMMIT FAIL "the stamp is not readable"
-  start other_commit; stamp "$good" "$OLD 0"; apk; only COMMIT CONFIG SOURCE
+  start other_commit; stamp "$good" "$OLD 0"; apk; only COMMIT CONTENTS CONFIG SOURCE
   result COMMIT FAIL "changed during the build"
   result CONFIG "NOT RUN" "no single commit in the APK"
+}
+
+contents() { # what the APK asks for, and on which phones it runs, against the list in the app commit
+  local list="see tools/release/apk_contents.txt" p="uses-permission: name="
+  start new_permission; apk "FAKE_MORE=$p'android.permission.READ_SMS'"; only CONTENTS
+  result CONTENTS FAIL "new: permission android.permission.READ_SMS; $list"
+  says "Not passed. Failed: CONTENTS. Do not publish this APK."
+  start the_same_twice; apk "FAKE_MORE=$p'android.permission.CAMERA'"
+  check "exit 0" test "$CODE" -eq 0
+  start only_for_newer_phones; apk "FAKE_MORE=uses-permission-sdk-23: name='android.permission.READ_SMS'"; only CONTENTS
+  result CONTENTS FAIL "new: permission android.permission.READ_SMS; $list"
+  start on_more_phones; apk "FAKE_WITHOUT=STORAGE" "FAKE_MORE=$p'android.permission.STORAGE'"; only CONTENTS
+  result CONTENTS FAIL \
+    "new: permission android.permission.STORAGE; gone: permission android.permission.STORAGE up to 28; $list"
+  start one_less; apk FAKE_WITHOUT=CAMERA; only CONTENTS
+  result CONTENTS FAIL "gone: permission android.permission.CAMERA; $list"
+  start of_another_app; apk "FAKE_MORE=$p'org.example.three.OWN_PERMISSION'"; only CONTENTS
+  result CONTENTS FAIL "new: permission org.example.three.OWN_PERMISSION; $list"
+  start almost_our_own; apk "FAKE_MORE=$p'${PACKAGE//./x}.OWN_PERMISSION'"; only CONTENTS
+  result CONTENTS FAIL "new: permission ${PACKAGE//./x}.OWN_PERMISSION; $list"
+  start build_tools_35; apk FAKE_SDK_NAME=minSdkVersion # its aapt2 has another word for it
+  check "exit 0" test "$CODE" -eq 0
+  start newer_android; apk FAKE_SDK=24; only CONTENTS
+  result CONTENTS FAIL "new: minSdk 24; gone: minSdk 21; $list"
+  start debug_build; apk FAKE_MORE=application-debuggable; only CONTENTS
+  result CONTENTS FAIL "new: debuggable; $list"
+  start one_processor_less; change_apk rm lib/armeabi-v7a/libapp.so; apk; only CONTENTS
+  result CONTENTS FAIL "gone: code armeabi-v7a; $list"
+  start one_processor_more; change_apk cp -r lib/arm64-v8a lib/x86_64; apk; only CONTENTS
+  result CONTENTS FAIL "new: code x86_64; $list"
+  start strange_text; apk "FAKE_MORE=$p'a\`b\$(c)<d>'"; only CONTENTS
+  result CONTENTS FAIL "new: permission a_b__c__d_; $list"
+  start no_list_yet; stamp "$OLDEST 0" "$OLDEST 0"; apk; only CONTENTS CONFIG
+  result CONTENTS "NOT RUN" "the app commit has no tools/release/apk_contents.txt"
+  start windows_line_ends_in_the_list own; local list_file="$R/tools/release/apk_contents.txt" new
+  sed -i.old 's/$/\r/' "$list_file"; rm "$list_file.old"
+  git -C "$R" -c core.autocrlf=false commit -qam crlf; new="$(git -C "$R" rev-parse HEAD)"
+  check "the list has them" has "$(git -C "$R" show "$new:tools/release/apk_contents.txt" | od -c)" '\r'
+  stamp "$new 0" "$new 0"; apk
+  check "exit 0" test "$CODE" -eq 0
+}
+
+the_list_of_this_repo() { # each line has a form that the check can write. If not, no APK can pass
+  local file="$HERE/../release/apk_contents.txt" bad
+  start the_list_of_this_repo; CODE=0
+  bad="$(tr -d '\r' <"$file" | grep -vE \
+    '^(#.*|(minSdk|targetSdk) [0-9]+|code [a-z0-9_-]+|permission [A-Za-z0-9_.]+( up to [0-9]+)?|)$')"
+  check "no other lines: $bad" test -z "$bad"
+  check "both Android versions" test "$(grep -cE '^(minSdk|targetSdk) ' "$file")" -eq 2
+  check "64-bit phones" grep -q '^code arm64-v8a' "$file"
+  check "permissions" test "$(grep -c '^permission ' "$file")" -gt 10
 }
 
 uncommitted() { # the commit is known, so the other two checks still say something
@@ -709,8 +792,11 @@ commit_on_github() {
   result COMMIT FAIL "not on GitHub, push it"
   result SOURCE "NOT RUN" "no run, push the commit to ci-demo/<name>"
   check "3 questions" test "$(wc -l <"$CALLS")" -eq 3
+  start too_many_questions; apk FAKE_COMMIT=429 FAKE_RUN=429; only COMMIT SOURCE
+  result COMMIT "NOT RUN" "$TOO_MANY (HTTP 429)"
+  result SOURCE "NOT RUN" "$TOO_MANY (HTTP 429)"
   start no_answer; apk FAKE_COMMIT=403; only COMMIT
-  result COMMIT "NOT RUN" "GitHub did not answer (HTTP 403)"
+  result COMMIT "NOT RUN" "$TOO_MANY (HTTP 403)"
   says "Not passed yet. Not run: COMMIT."
   check "first line of the report" test "${REPORT%%$'\n'*}" = "**Not passed yet.** Not run: COMMIT."
   for answers in "404 cancelled" "500 timed_out" "000 startup_failure" "cut in_progress"; do
@@ -739,7 +825,8 @@ config() {
 }
 
 config_commit_not_known() {
-  start not_in_the_app_clone own; rm -rf "${R:?}/.git"; git init -q "$R"; apk; only CONFIG
+  start not_in_the_app_clone own; rm -rf "${R:?}/.git"; git init -q "$R"; apk; only CONTENTS CONFIG
+  result CONTENTS "NOT RUN" "your clone lacks the commit, run git fetch"
   result CONFIG "NOT RUN" "your clone lacks the commit, run git fetch"; never_says "Your folder" # git cannot say
   start not_in_the_config_clone own; rm -rf "${R:?}/${APP:?}/assets/configs/.git"
   git init -q "$R/$APP/assets/configs"; apk; only CONFIG
@@ -897,7 +984,7 @@ save_refused() {
   with_code "$APP_ID" "$SENDER_2" "$API_KEY_2" "$PROJECT" "$PROJECT.appspot.com"
   run --save new-uat "$APK"; could_not_start "Firebase in this APK: values of two projects"
   with_code a b c d e; run --save new-uat "$APK"; could_not_start "Firebase in this APK: not one app ID, API key and bucket"
-  change_apk_again mv lib/arm64-v8a lib/armeabi-v7a
+  change_apk_again rm -r lib/arm64-v8a
   run --save new-uat "$APK"; could_not_start "Firebase in this APK: no 64-bit code"
   check "made no file" test ! -e "$file"
   start file_cannot_be_written own; rm "$R/tools/apk-values.env"; mkdir "$R/tools/apk-values.env"
@@ -927,7 +1014,7 @@ the_search_for_private_values() { # finds each of them, also in capital letters
 TESTS=(all_good wrong_options no_values no_apk no_tools finds_the_sdk finds_the_apk on_windows windows_line_ends
   byte_order_mark from_a_git_hook git_config_is_broken temporary_folder asks_nothing without_unzip
   package version key server empty_in_the_file updates_off firebase firebase_of_two_projects
-  firebase_not_one_of_each commit uncommitted commit_on_github config config_commit_not_known
+  firebase_not_one_of_each commit contents the_list_of_this_repo uncommitted commit_on_github config config_commit_not_known
   config_commit_without_files source_checks strange_answers report stopped_by_hand save
   save_next_to_others save_without_update_repo save_refused kept_out_of_git the_search_for_private_values)
 T="$ROOT" && make_apk "$ROOT/apk" "$ROOT/good.apk"

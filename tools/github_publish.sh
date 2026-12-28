@@ -120,7 +120,7 @@ require_checked_apk() {
   [[ -f "$report" ]] || die "Nobody checked this APK. $run"
   read -r first <"$report" || true
   [[ "$first" == '**Passed.** '* ]] || die "The check of this APK did not pass. Look at the report next to it. $run"
-  CHECKED_AS="${first#'**Passed.** '}"
+  CHECKED_AS="${first#'**Passed.** '}, $(sed -nE 's/^- Checked: ([0-9: -]+),.*/\1/p' "$report")"
   APK_SHA256=$(apk_sha256)
   grep -qxF -- "- SHA-256: \`$APK_SHA256\`" "$report" || die "This APK is not the one that was checked. $run"
 }
@@ -169,12 +169,13 @@ github() { # METHOD URL [curl args...] -> body in $WORK_DIR/response, prints HTT
   local method="$1" url="$2"
   shift 2
   local code
-  # On a failed connection curl still prints its own "000".
+  # On a failed connection curl still prints its own "000". The token is no
+  # argument, because other programs can read the arguments of a program.
   code=$(curl "${LIMITS[@]}" -sS -o "$WORK_DIR/response" -w '%{http_code}' -X "$method" \
-    -H "Authorization: Bearer $GITHUB_TOKEN" \
+    -H @- \
     -H "Accept: application/vnd.github+json" \
     -H "X-GitHub-Api-Version: 2022-11-28" \
-    "$@" "$url") || true
+    "$@" "$url" <<<"Authorization: Bearer $GITHUB_TOKEN") || true
   printf '%s' "${code:-000}"
 }
 
@@ -200,6 +201,7 @@ check_against_live() {
   LIVE_LOCK_HOME=$(json_raw lockHome "$live")
   LIVE_VERSION=$(json_string version "$live")
   LIVE_VERSION_CODE=$(json_number versionCode "$live")
+  LIVE_SIZE=$(json_number size "$live")
 
   local live_code
   live_code=$(json_number versionCode "$live")
@@ -222,16 +224,26 @@ check_against_live() {
   [[ "$(normalized "$live_tenant")" == "$(normalized "$APK_TENANT_ID")" ]] || die "TENANT_ID '$APK_TENANT_ID' is not the live '$live_tenant'."
 }
 
+# Prints the tag of GitHub's latest release. Nothing: the repo has none yet.
+newest_tag() {
+  local code tag
+  code=$(github GET "$API/repos/$APK_REPO/releases/latest")
+  case "$code" in
+    200)
+      tag=$(json_string tag_name "$WORK_DIR/response")
+      [[ -n "$tag" ]] || die "GitHub's latest release has no readable tag. Nothing was published."
+      echo "$tag" ;;
+    404) ;;
+    *) die "Could not read GitHub's latest release (HTTP $code). Nothing was published." ;;
+  esac
+}
+
 # GitHub can serve the old /latest manifest for a while after a publish. A
 # release published in that time would read the older manifest and drop a
 # requirement, so stop unless the live manifest is GitHub's latest release.
 check_live_is_newest() {
-  [[ -n "$LIVE_VERSION" ]] || return 0
-  local code
-  code=$(github GET "$API/repos/$APK_REPO/releases/latest")
-  [[ "$code" == 200 ]] || die "Could not read GitHub's latest release (HTTP $code). Nothing was published."
-  NEWEST_TAG=$(json_string tag_name "$WORK_DIR/response")
-  [[ "$NEWEST_TAG" == "v$LIVE_VERSION" ]] ||
+  NEWEST_TAG=$(newest_tag)
+  [[ -z "$LIVE_VERSION" || "$NEWEST_TAG" == "v$LIVE_VERSION" ]] ||
     die "The download address serves v$LIVE_VERSION but GitHub's latest release is ${NEWEST_TAG:-unknown}. Wait a minute and run again."
 }
 
@@ -363,6 +375,17 @@ write_manifest() {
 EOF
 }
 
+size_change() { # a new library or picture can make the download much bigger
+  local percent
+  [[ "$LIVE_SIZE" =~ ^[1-9][0-9]{0,11}$ ]] || return 0
+  percent=$(((APK_SIZE - LIVE_SIZE) * 100 / LIVE_SIZE))
+  if ((percent > 0)); then
+    printf ', %s%% bigger than the live one' "$percent"
+  elif ((percent < 0)); then
+    printf ', %s%% smaller than the live one' "${percent#-}"
+  fi
+}
+
 confirm() {
   local live_now=none required=no lock=no
   if [[ "$LOCK_HOME_CHOICE" == yes ]]; then
@@ -384,7 +407,7 @@ confirm() {
   Tenant      $APK_TENANT_ID
   Package     $APK_PACKAGE
   Signing key $APK_CERT
-  APK         $ASSET_NAME  ($APK_SIZE bytes, sha256 $APK_SHA256)
+  APK         $ASSET_NAME  ($APK_SIZE bytes$(size_change), sha256 $APK_SHA256)
   Checked     $CHECKED_AS
   Live now    $live_now
   Newest release  ${NEWEST_TAG:-none}
@@ -408,6 +431,7 @@ RELEASE_ID=""
 LIVE_REQUIRED_BELOW=""
 LIVE_VERSION=""
 LIVE_VERSION_CODE=""
+LIVE_SIZE=""
 NEWEST_TAG=""
 REQUIRED_BELOW=""
 # The live manifest's lockHome as written, and this release's yes or no.
@@ -415,13 +439,18 @@ LIVE_LOCK_HOME=""
 LOCK_HOME_CHOICE=""
 PUBLISHED=no
 PUBLISH_SENT=no
+# yes: GitHub can have a draft, but its answer with the id is not here.
+DRAFT_UNKNOWN=no
 
 # On any exit before the release is public, delete the draft, but only
 # while GitHub still shows it as a draft and the publish request was never
 # sent (it may still land after this check).
 cleanup() {
-  [[ -n "$RELEASE_ID" && "$PUBLISHED" != yes ]] || return 0
   local release="https://github.com/$APK_REPO/releases"
+  if [[ "$DRAFT_UNKNOWN" == yes ]]; then
+    echo "==> GitHub may have a draft of $TAG. Look at $release and delete it. Phones do not see a draft." >&2
+  fi
+  [[ -n "$RELEASE_ID" && "$PUBLISHED" != yes ]] || return 0
   if [[ "$PUBLISH_SENT" == yes ]]; then
     echo "==> The publish answer was lost: open $release and delete release $TAG if it is a draft, or check it if it is public." >&2
     return 0
@@ -435,8 +464,10 @@ cleanup() {
     else
       echo "==> Could not delete draft $TAG (HTTP $code): delete it at $release." >&2
     fi
+  elif [[ "$code" == 200 ]]; then
+    echo "==> Release $TAG is not a draft: check it at $release." >&2
   else
-    echo "==> Release $TAG is not a draft (HTTP $code): check it at $release." >&2
+    echo "==> Could not ask GitHub about the draft $TAG (HTTP $code): delete it at $release. Phones do not see a draft." >&2
   fi
 }
 
@@ -448,11 +479,25 @@ upload() {
   [[ "$code" == 201 ]] || die "Upload of $name failed (HTTP $code): $(head -c 300 "$WORK_DIR/response")"
 }
 
+# The text of the release: the version, and what the APK was made from. As a
+# JSON text, so without the signs that would end it.
+release_text() {
+  local line
+  printf '%s\\n' "$APK_VERSION (versionCode $APK_VERSION_CODE)"
+  while IFS= read -r line; do
+    line="${line//[\"\\[:cntrl:]]/}" line="${line%. Your folder is at another commit}"
+    printf '%s\\n' "- ${line#- PASS }"
+  done < <(grep -E '^- PASS `(COMMIT|CONFIG|SOURCE)`: ' "$APK_PATH.report.md")
+}
+
 publish() {
-  local code
+  local code text
   echo "==> Creating draft release $TAG"
+  text=$(release_text)
+  DRAFT_UNKNOWN=yes
   code=$(github POST "$API/repos/$APK_REPO/releases" \
-    -d "{\"tag_name\":\"$TAG\",\"name\":\"$TAG\",\"body\":\"$APK_VERSION (versionCode $APK_VERSION_CODE)\",\"draft\":true,\"prerelease\":false}")
+    -d "{\"tag_name\":\"$TAG\",\"name\":\"$TAG\",\"body\":\"$text\",\"draft\":true,\"prerelease\":false}")
+  [[ "$code" != 4?? ]] || DRAFT_UNKNOWN=no # GitHub refused it
   [[ "$code" == 201 ]] || die "Could not create the draft (HTTP $code): $(head -c 300 "$WORK_DIR/response")"
   # The release's own "id" comes before the author's; compact JSON can put
   # every id on one line, so take the first match only.
@@ -461,12 +506,20 @@ publish() {
   first="${ids%%$'\n'*}"
   RELEASE_ID="${first##*[!0-9]}"
   [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || die "No release id in GitHub's answer: $(head -c 300 "$WORK_DIR/response")"
+  DRAFT_UNKNOWN=no
 
   # A build can replace the file while you answer the questions.
   [[ "$(apk_sha256)" == "$APK_SHA256" ]] || die "The APK changed after the check. Check it again. Nothing was published."
   # The APK first: a manifest must never point at a missing file.
   upload "$APK_PATH" "$ASSET_NAME" "application/vnd.android.package-archive"
   upload "$MANIFEST_PATH" "manifest.json" "application/json"
+
+  # Somebody else can publish while you answer the questions. Their release can
+  # be newer than this one, or required, and this one would replace it.
+  local newest
+  newest=$(newest_tag)
+  [[ "$newest" == "$NEWEST_TAG" ]] ||
+    die "${newest:-Another release} was published in the meantime. Nothing was published here. Look at it, and run this again."
 
   echo "==> Publishing $TAG"
   # From here a lost answer may hide a release that did go public: cleanup

@@ -18,7 +18,10 @@ make_fakes() {
   mkdir -p "$T/bin" "$T/build-tools" "$T/uploaded"
   cat >"$T/bin/curl" <<'EOF'
 #!/usr/bin/env bash
+echo "$*" >>"$ARGUMENTS"
 out="" method=GET url="" wfmt="" upload="" data=""
+[[ "$*" != *api.github.com* && "$*" != *uploads.github.com* ]] || grep -qxF "Authorization: Bearer github_pat_test" ||
+  echo "NO TOKEN $*" >>"$CALLS"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
@@ -33,6 +36,14 @@ while [[ $# -gt 0 ]]; do
 done
 echo "$method $url $data" >>"$CALLS"
 [[ -z "${FAKE_BUILD_NOW:-}" || "$method" != POST ]] || printf 'another build' >"$FAKE_BUILD_NOW"
+if [[ -n "${FAKE_OTHER_RELEASE:-}" && "$url" == *name=manifest.json ]]; then # somebody else was faster
+  printf '{"tag_name":"%s"}' "$FAKE_OTHER_RELEASE" >"$FIXTURES/other.json"
+  { echo "GET|api.github.com/repos/egov/hcm-releases/releases/latest|${FAKE_OTHER_CODE:-200}|other.json"; cat "$RULES"; } >"$RULES.2"
+  mv "$RULES.2" "$RULES"
+fi
+if [[ -n "${FAKE_STOP_AT:-}" && "$method $url" == *"$FAKE_STOP_AT" ]]; then # as when the window is closed
+  kill -TERM "$(<"$T/pid")"; sleep 1; exit 0
+fi
 if [[ -n "$upload" ]]; then cp "$upload" "$UPLOADED/${url##*name=}"; fi
 while IFS='|' read -r m pat code body; do
   [[ -z "$m" || "$m" == \#* ]] && continue
@@ -82,10 +93,11 @@ EOF
 
 setup_case() {
   T=$(mktemp -d)
-  export CALLS="$T/calls" RULES="$T/rules" FIXTURES="$T/fixtures" UPLOADED="$T/uploaded"
+  export T ARGUMENTS="$T/arguments" CALLS="$T/calls" RULES="$T/rules" FIXTURES="$T/fixtures" UPLOADED="$T/uploaded"
   export FAKE_ENV="$T/apk.env" FAKE_PACKAGE=org.egov.app FAKE_VERSION_CODE=115 FAKE_CERT=$CERT OTHER=$OTHER_CERT
   export BUILD_TOOLS="$T/build-tools" FLUTTER="$T/bin/flutter" CONFIRM_REPO=egov/hcm-releases LIVE_POLL_SECONDS=0
   unset FIRST_RELEASE FAKE_SIGNER FAKE_SECOND_SIGNER FAKE_VERSION_NAME FAKE_BUILD_NOW SKIP_BUILD
+  unset FAKE_OTHER_RELEASE FAKE_OTHER_CODE FAKE_STOP_AT
   export REQUIRED=no LOCK_HOME=no
   : >"$CALLS"
   mkdir -p "$T/repo/tools/release" "$T/repo/apps/health_campaign_field_worker_app/build/app/outputs/flutter-apk" "$FIXTURES"
@@ -111,7 +123,10 @@ setup_case() {
 }
 
 report() { # first line, [SHA-256]: as check_apk.sh writes it next to the APK
-  printf '%s\n\n' "$1" '- PASS `KEY`: the key of demo-uat' "- SHA-256: \`${2:-$APK_SHA}\`" >"$APK.report.md"
+  printf '%s\n\n' "$1" '- PASS `KEY`: the key of demo-uat' \
+    '- PASS `COMMIT`: 0123456ab, nothing uncommitted' '- PASS `CONFIG`: 8 files, as in config commit 89abcdef0' \
+    '- PASS `SOURCE`: green, https://github.com/egov/app/actions/runs/123' \
+    "- SHA-256: \`${2:-$APK_SHA}\`" '- Checked: 2026-12-27 18:05, as demo-uat 2.2.114 (115)' >"$APK.report.md"
 }
 
 live_manifest() { # versionCode baseUrl tenantId package cert
@@ -149,7 +164,7 @@ rule_first() {
 }
 
 run() {
-  OUTPUT=$(PATH="$T/bin:$PATH" bash "$T/repo/tools/github_publish.sh" 2>&1)
+  OUTPUT=$(PATH="$T/bin:$PATH" bash -c 'echo $$ >"$T/pid"; exec bash "$T/repo/tools/github_publish.sh"' 2>&1)
   STATUS=$?
 }
 
@@ -227,8 +242,23 @@ test_never_builds() {
       check "SKIP_BUILD='$skip': publishes the APK that is there" ok ||
       check "SKIP_BUILD='$skip': publishes the APK that is there" bad
   done
-  grep -qxF "  Checked     demo-uat 2.2.114 (115): 8 of 8 checks." <<<"$OUTPUT" &&
-    check "the summary shows what the APK was checked as" ok || check "the summary shows what the APK was checked as" bad
+  check "says nothing about a draft that may be there" "$(grep -q "may have a draft" <<<"$OUTPUT" && echo bad || echo ok)"
+  grep -qxF "  Checked     demo-uat 2.2.114 (115): 8 of 8 checks., 2026-12-27 18:05" <<<"$OUTPUT" &&
+    check "the summary shows what the APK was checked as, and when" ok ||
+    check "the summary shows what the APK was checked as, and when" bad
+}
+
+test_size_against_the_live_apk() { # a new library or picture can make the download much bigger, and nobody sees it
+  local live want line ok=ok # the APK of these tests has 14 bytes
+  for line in "14000|, 99% smaller than the live one" "28|, 50% smaller than the live one" "14|" \
+    "12|, 16% bigger than the live one" "7|, 100% bigger than the live one" "0|" '"many"|' "|"; do
+    live="${line%%|*}" want="${line#*|}"
+    setup_case
+    [[ -z "$live" ]] || sed -i.old "s/\"sha256\": \"old\"/\"size\": $live, &/" "$FIXTURES/live.json"
+    run
+    [[ $STATUS -eq 0 ]] && grep -qF "(14 bytes$want, sha256 " <<<"$OUTPUT" && ! grep -q "sh: line " <<<"$OUTPUT" || ok="live size '$live': $(grep -F bytes <<<"$OUTPUT")"
+  done
+  check "the summary compares the size with the live APK" "$ok"
 }
 
 test_no_apk() {
@@ -728,18 +758,18 @@ test_latest_release_unreadable_stops() {
   expect_stop "GitHub's latest release cannot be read" "Could not read GitHub's latest release (HTTP 500). Nothing was published."
 }
 
-test_first_release_asks_for_no_latest_release() {
+test_first_release_of_a_repo() {
   setup_case
   rule_first "GET|releases/latest/download/manifest.json|404|-"
+  rule_first "GET|$LATEST_API|404|-"
   export FIRST_RELEASE=yes REQUIRED=yes
   run
   local ok=ok
   [[ $STATUS -eq 0 ]] && called PATCH || ok="did not publish"
-  called "$LATEST_API" && ok="asked for the latest release with no live manifest"
   grep -qxF "  Live now    none" <<<"$OUTPUT" || ok="Live now is not none"
   grep -qxF "  Newest release  none" <<<"$OUTPUT" || ok="Newest release is not none"
   grep -qxF '  "requiredBelowVersionCode": 115,' "$UPLOADED/manifest.json" || ok="a first release cannot be marked required"
-  check "first release: no latest-release request, summary says none, can be required" "$ok"
+  check "first release: the summary says none, and it can be required" "$ok"
 }
 
 test_stale_check_compares_the_whole_tag() {
@@ -989,6 +1019,122 @@ test_no_java() {
   expect_stop "a bad signature" "apksigner: the APK signature is not valid."
 }
 
+# Two people publish at the same time -------------------------------------------
+
+test_somebody_else_published_meanwhile() {
+  local first
+  for first in no yes; do
+    setup_case
+    export FAKE_OTHER_RELEASE=v2.2.120
+    if [[ "$first" == yes ]]; then
+      export FIRST_RELEASE=yes
+      rule_first "GET|releases/latest/download/manifest.json|404|-"
+      rule_first "GET|api.github.com/repos/egov/hcm-releases/releases/latest|404|-"
+    fi
+    run
+    local ok=ok
+    [[ $STATUS -ne 0 ]] || ok="exit 0"
+    ! called PATCH || ok="published over the newer release"
+    called "DELETE https://api.github.com/repos/egov/hcm-releases/releases/77" || ok="the draft stays"
+    grep -qF "v2.2.120 was published in the meantime" <<<"$OUTPUT" || ok="does not say what happened"
+    check "somebody else published meanwhile (first release: $first)" "$ok"
+  done
+}
+
+test_newest_release_is_not_known() { # the last look before it goes public
+  setup_case
+  export FAKE_OTHER_RELEASE=x FAKE_OTHER_CODE=502
+  run
+  [[ $STATUS -ne 0 ]] && ! called PATCH && called DELETE && grep -qF "GitHub's latest release (HTTP 502)" <<<"$OUTPUT" &&
+    check "no answer to the last look: not published" ok || check "no answer to the last look: not published" bad
+  # Without a tag, two looks would both say "none yet".
+  setup_case
+  export FIRST_RELEASE=yes
+  printf '{"message":"odd"}' >"$FIXTURES/odd.json"
+  rule_first "GET|releases/latest/download/manifest.json|404|-"
+  rule_first "GET|api.github.com/repos/egov/hcm-releases/releases/latest|200|odd.json"
+  run
+  [[ $STATUS -ne 0 ]] && ! called POST && ! called PATCH && grep -qF "GitHub's latest release has no readable tag" <<<"$OUTPUT" &&
+    check "an answer without a tag: not published" ok || check "an answer without a tag: not published" bad
+}
+
+# The token --------------------------------------------------------------------
+
+test_token_is_no_argument() { # other programs can read the arguments of a program
+  setup_case
+  run
+  local ok=ok
+  [[ $STATUS -eq 0 ]] || ok="exit $STATUS"
+  ! grep -qF github_pat "$ARGUMENTS" || ok="the token is an argument of curl"
+  ! called "NO TOKEN" || ok="a request without the token"
+  [[ $(grep -c . "$ARGUMENTS") -ge 9 ]] || ok="not all requests were seen"
+  ! grep -qF github_pat <<<"$OUTPUT" || ok="the token is on the screen"
+  check "the token is no argument of curl" "$ok"
+}
+
+# A draft that nobody knows of ----------------------------------------------------
+
+test_draft_may_be_there() {
+  local how
+  for how in 000 502 no_id stopped; do
+    setup_case
+    case "$how" in
+      no_id) printf '{"message":"odd"}' >"$FIXTURES/created.json" ;;
+      stopped) export FAKE_STOP_AT="POST https://api.github.com/repos/egov/hcm-releases/releases" ;;
+      *) rule_first "POST|api.github.com/repos/egov/hcm-releases/releases|$how|-" ;;
+    esac
+    run
+    [[ $STATUS -ne 0 ]] && ! called PATCH &&
+      grep -qF "GitHub may have a draft of v2.2.114. Look at https://github.com/egov/hcm-releases/releases and delete it" <<<"$OUTPUT" &&
+      check "create request, $how: says that a draft may be there" ok ||
+      check "create request, $how: says that a draft may be there" bad
+  done
+  setup_case
+  rule_first "POST|api.github.com/repos/egov/hcm-releases/releases|422|-"
+  run
+  [[ $STATUS -ne 0 ]] && ! grep -qF "may have a draft" <<<"$OUTPUT" && check "GitHub refused the draft: there is none" ok ||
+    check "GitHub refused the draft: there is none" bad
+}
+
+test_no_network_at_cleanup() {
+  local code
+  for code in 000 403; do
+    setup_case
+    rule_first "POST|name=app-v2.2.114-release.apk|000|-"
+    rule_first "GET|releases/77|$code|-"
+    run
+    local ok=ok
+    grep -qF "Could not ask GitHub about the draft v2.2.114 (HTTP $code)" <<<"$OUTPUT" || ok="does not say what is wrong"
+    grep -qF "Phones do not see a draft" <<<"$OUTPUT" || ok="does not say that phones are safe"
+    ! grep -qF "is not a draft" <<<"$OUTPUT" || ok="says something that it does not know"
+    ! called DELETE || ok="deleted without knowing"
+    check "cleanup without an answer ($code)" "$ok"
+  done
+}
+
+# What was released ----------------------------------------------------------------
+
+test_release_page_says_what_it_is() {
+  setup_case
+  sed -i.old '/^- PASS `COMMIT`/s/$/. Your folder is at another commit/' "$APK.report.md"
+  run
+  local ok=ok body
+  body="$(grep -F '"draft":true' "$CALLS")"
+  for text in "2.2.114 (versionCode 115)" "0123456ab" "config commit 89abcdef0" "https://github.com/egov/app/actions/runs/123"; do
+    grep -qF -- "$text" <<<"$body" || ok="no '$text'"
+  done
+  [[ $(grep -c . <<<"$body") -eq 1 ]] || ok="not one line"
+  ! grep -qF "the key of" <<<"$body" || ok="more than the three lines"
+  ! grep -qF "Your folder" <<<"$body" || ok="tells about the folder of the developer"
+  check "the release page names the commit, the config and the run" "$ok"
+  setup_case # a report line can never break out of the JSON text
+  sed -i.old 's/^\(- PASS `COMMIT`: \).*/\1a"b\\c	d/' "$APK.report.md"
+  run
+  body="$(grep -F '"draft":true' "$CALLS")"
+  [[ $STATUS -eq 0 ]] && grep -qE '"body":"([^"\\[:cntrl:]]|\\n)*","draft":true' <<<"$body" &&
+    check "the text of the release is valid JSON" ok || check "the text of the release is valid JSON" bad
+}
+
 # A server that takes the connection and never answers. The real curl talks to it.
 test_silent_server() {
   local where port server real ok
@@ -1024,12 +1170,14 @@ EOF
 releases/latest/download/manifest.json|Nothing was published
 api.github.com/repos/egov/hcm-releases/releases/latest|HTTP 000
 git/ref/tags/|HTTP 000
+"tag_name"|GitHub may have a draft of v2.2.114
 name=app-v2.2.114-release.apk|Deleted draft release v2.2.114
 "make_latest"|The publish answer was lost
 EOF
 }
 
-for t in $(declare -F | awk '{print $3}' | grep '^test_'); do
+for t in $(declare -F | awk '{print $3}' | grep '^test_'); do # ONLY="test_no_apk test_no_report" runs these two
+  [[ -z "${ONLY:-}" || " $ONLY " == *" $t "* ]] || continue
   "$t"
 done
 echo "$PASS passed, $FAIL failed"

@@ -136,6 +136,16 @@ class GitCli {
         // Newer versions of git also set origin/HEAD during a fetch.
         '-c',
         'remote.origin.followRemoteHEAD=never',
+        // A network that hangs: git gives up after 2 minutes without data.
+        '-c',
+        'http.lowSpeedLimit=1000',
+        '-c',
+        'http.lowSpeedTime=120',
+        if (_usesNormalSsh) ...[
+          '-c',
+          'core.sshCommand=ssh -o ConnectTimeout=30 '
+              '-o ServerAliveInterval=30 -o ServerAliveCountMax=4',
+        ],
         'fetch',
         '--refmap=',
         '--no-tags',
@@ -144,6 +154,10 @@ class GitCli {
         'origin',
         '+refs/heads/$branch:${fetchedRef(branch)}',
       ]);
+
+  /// False: the developer has set another program, or another key for it.
+  late final bool _usesNormalSsh = !_environment.containsKey('GIT_SSH') &&
+      _run(['config', 'core.sshCommand']).exitCode == 1;
 
   static String fetchedRef(String branch) => 'refs/fix-ledger/$branch';
 

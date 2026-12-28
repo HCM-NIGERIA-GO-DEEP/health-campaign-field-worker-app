@@ -26,6 +26,8 @@ echo "flutter $*" >>"$CALLS"
 mkdir "$CALLS.busy" 2>/dev/null || echo "two at once" >>"$CALLS"
 trap 'rmdir "$CALLS.busy" 2>/dev/null' EXIT
 sleep "${FAKE_SLOW:-0}"
+# On Windows, flutter and dart are .bat files: after Ctrl-C they ask a question, and wait for an answer.
+if [[ -n "${FAKE_ASKS:-}" ]] && read -r -t 5; then echo "has a keyboard" >>"$CALLS"; fi
 case "$1" in
   --version) echo "{ \"frameworkVersion\": \"${FAKE_FLUTTER-3.22.2}\", \"channel\": \"x\" }" ;;
   pub)
@@ -54,7 +56,8 @@ case "$1" in
         { echo "00:01 +1 -1: $(cygpath -m "$root" 2>/dev/null || echo "$root")/some/$id.dart: the one that breaks [E]"
         printf '%s\n' '  Expected: false' '    Actual: <true>' '  this is the reason' '  ```' \
           '  C:\Users\Some Body\a.txt /c/Users/somebody/b.txt' \
-          '  /mnt/c/Users/somebody/c.txt /home/somebody:/home/somebody/d.txt' '  ' \
+          '  /mnt/c/Users/somebody/c.txt /home/somebody:/home/somebody/d.txt' \
+          '  c:\users\somebody\e.txt /c/users/somebody/f.txt' '  ' \
           '  package:matcher                 expect' '  test\deep\b_test.dart 287:7     main.<fn>' '  '
         for i in $(seq 60); do echo "00:02 +$i -1: b_test.dart: a good one"; done
         echo "00:03 +60 -2: b_test.dart: a long message [E]"
@@ -110,9 +113,12 @@ echo "dart $*" >>"$CALLS"
 mkdir "$CALLS.busy" 2>/dev/null || echo "two at once" >>"$CALLS"
 trap 'rmdir "$CALLS.busy" 2>/dev/null' EXIT
 sleep "${FAKE_SLOW:-0}"
+# On Windows, flutter and dart are .bat files: after Ctrl-C they ask a question, and wait for an answer.
+if [[ -n "${FAKE_ASKS:-}" ]] && read -r -t 5; then echo "has a keyboard" >>"$CALLS"; fi
 [[ "${FAKE_ANALYSIS:-}" != none ]] || exit 0
 echo 'INFO|LINT|PREFER_CONST|C:\\r\\lib\\a.dart|1|2|3|Prefer const.'
 echo 'WARNING|STATIC_WARNING|UNUSED_IMPORT|C:\\r\\lib\\a.dart|4|8|59|Unused import.'
+echo 'INFO|LINT|PREFER_CONST|C:\\r\\lib\\a.dart|2|2|3|A text with |WARNING| in it.'
 case "${FAKE_ANALYSIS:-}" in
   error) echo 'ERROR|COMPILE_TIME_ERROR|INVALID|C:\\r\\packages\\p\\lib\\b.dart|31|14|6|A text is not a number.'
     echo 'ERROR|COMPILE_TIME_ERROR|INVALID|C:\\r\\lib\\home\\card.dart|5|14|6|A folder with the name home.'; exit 3 ;;
@@ -155,6 +161,7 @@ start() { # name
   file "$APP/test/deep/b_test.dart"
   file "$APP/test/helper.dart"
   file "$APP/test/config_lint/rules_test.dart"
+  printf '%s\r\n' '# Format: rule | file' '' 'a | A.json' 'b | A.json' >"$R/$APP/test/config_lint/known_findings.txt"
   file packages/p/lib/b.dart
   file packages/p/test/p_test.dart
   file packages/p/example/test/widget_test.dart
@@ -207,7 +214,8 @@ all_good() {
   for id in $IDS; do result "$id" PASS; done
   says "All checks passed."
   says "app tests: 7 tests ("; says "config is at the pinned commit: Newer commits on branch 'main': 0. ("
-  says "no errors: 2 smaller remarks ("
+  says "no errors: 1 warning, 2 other remarks ("
+  says "config rules: 7 tests, 2 known findings ("; reports "7 tests, 2 known findings"
   never_says "in no commit"
   check "no lock stays behind" test ! -e "$R/$APP/build/ci.running"
   reports "**All checks passed.**"
@@ -215,6 +223,9 @@ all_good() {
   reports "branch \`$(git -C "$R" branch --show-current)\`"
   reports "Pinned config commit: \`${PIN:0:9}\`"
   reports "Changes that are in no commit: none"
+  start nothing_is_known; echo '# Format: rule | file' >"$R/$APP/test/config_lint/known_findings.txt"; run
+  check "exit 0" test "$CODE" -eq 0; says "config rules: 7 tests, 0 known findings ("
+  start no_list_of_known; rm "$R/$APP/test/config_lint/known_findings.txt"; run; only_fails CONFIG-RULES
 }
 
 what_is_run() {
@@ -323,6 +334,7 @@ each_check_fails_alone() {
   check "the message stays in its block" test -z "$(sed '1,/^### TESTS-APP/d' <<<"$REPORT" | grep -v '^    ' | grep .)"
   says "~\\a.txt ~/b.txt"; reports "~\\a.txt ~/b.txt"
   says "~/c.txt ~:~/d.txt"
+  says "~\\e.txt ~/f.txt"; reports "~\\e.txt ~/f.txt"
   start packages_fail; run FAKE_PACKAGES=fail; only_fails TESTS-PACKAGES
 }
 
@@ -368,7 +380,7 @@ no_false_failure() {
   says "app tests: 7 tests ("
   start no_remarks; run FAKE_ANALYSIS=none
   check "exit 0" test "$CODE" -eq 0
-  says "0 smaller remarks"
+  says "0 warnings, 0 other remarks"
   # Git sets this for a hook. The config folder is another repo.
   start from_a_git_hook; run GIT_DIR="$R/.git"
   check "exit 0" test "$CODE" -eq 0
@@ -514,6 +526,13 @@ old_report_is_gone() {
   says "Lines that the tests run: not known"
 }
 
+no_keyboard() { # nobody sees a question of a program, because its text goes into the log
+  start no_keyboard
+  run FAKE_ASKS=yes < <(yes)
+  check "exit 0" test "$CODE" -eq 0
+  never_called "has a keyboard"
+}
+
 two_runs_at_once() { # code analysis next to tests in the same folder can stop early
   start two_runs_at_once; run; local first="$REPORT"
   mkdir "$R/$APP/build/ci.running"
@@ -536,7 +555,7 @@ TESTS=(all_good what_is_run wrong_flutter install_fails config_not_pinned config
   each_check_fails_alone reasons no_false_pass_of_the_analysis no_false_pass_of_the_tests
   no_false_pass_when_git_fails no_false_failure two_problems_in_one_run skipped_tests_are_shown
   fewer_tests_than_before no_lowest_number
-  files_that_a_test_changes files_of_the_developer coverage full_log_on_github many_errors github_summary old_report_is_gone two_runs_at_once wrong_option)
+  files_that_a_test_changes files_of_the_developer coverage full_log_on_github many_errors github_summary old_report_is_gone no_keyboard two_runs_at_once wrong_option)
 mkdir "$ROOT/results"
 for t in "${TESTS[@]}"; do
   [[ -z "${ONLY:-}" || "$ONLY" == "$t" ]] || continue

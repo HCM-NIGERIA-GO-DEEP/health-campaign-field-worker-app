@@ -1,0 +1,5 @@
+// Only for tools/ci/android.sh. Gives this build a folder of its own, so that the
+// APK of your last release build and its mapping.txt stay as they are.
+gradle.beforeProject { p ->
+    if (p.parent != null) p.buildDir = "${p.rootDir}/../build/ci-android/${p.name}"
+}

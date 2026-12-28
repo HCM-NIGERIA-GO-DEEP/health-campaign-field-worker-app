@@ -12,6 +12,8 @@ PIN="$HERE/settings-pin.json"
 APP="$(cd "$HERE/../../apps/health_campaign_field_worker_app" && pwd)" || exit 1
 DIR="$APP/assets/configs"
 export GIT_TERMINAL_PROMPT=0
+# A network that hangs: git gives up after 2 minutes with almost no data.
+GIVE_UP=(-c http.lowSpeedLimit=1000 -c http.lowSpeedTime=120)
 
 die() { echo "get_settings: $*" >&2; exit 1; }
 field() { sed -nE "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"([^\"]*)\".*/\1/p" "$PIN" 2>/dev/null; }
@@ -50,7 +52,7 @@ if [[ ! -e "$DIR/.git" ]]; then
     die "$DIR is not a git clone. Move that folder away, then run this again."
   [[ "$mode" == move ]] ||
     die "there is no config in $DIR. Run: bash tools/release/get_settings.sh"
-  git clone -q --branch "$branch" -- "$repo" "$DIR" ||
+  git "${GIVE_UP[@]}" clone -q --branch "$branch" -- "$repo" "$DIR" ||
     die "Could not clone branch '$branch' of the config repo."
 fi
 
@@ -60,9 +62,10 @@ prefix="$(in_dir rev-parse --show-prefix 2>/dev/null)" && [[ -z "$prefix" ]] ||
   die "$DIR is not a git clone that works. Move that folder away, then run this again."
 
 # New and ignored files count only in json/: Flutter packs all files of that folder.
-status="$(in_dir status --porcelain --untracked-files=all --ignored)" ||
+# On Windows, git says nothing about a.json that was A.json, but the APK gets the new name.
+status="$(in_dir -c core.ignorecase=false status --porcelain --untracked-files=all --ignored)" ||
   die "git cannot read $DIR."
-unsaved="$(grep -E '^(\?\?|!!) "?json/|^[^?!]' <<<"$status")"
+unsaved="$(grep -iE '^(\?\?|!!) "?json/|^[^?!]' <<<"$status")"
 # Git does not report changes in these (skip-worktree, assume-unchanged).
 unsaved+="$(in_dir ls-files -v | grep '^[a-zS]')"
 [[ -z "$unsaved" ]] || die "the config folder has unsaved changes. Commit them or move them away:
@@ -77,9 +80,9 @@ if [[ "$mode" == --check ]]; then
   echo "Config: ${commit:0:9}, no unsaved changes."
   # A ref of its own: a check must not change the branches that this clone knows.
   seen="refs/settings-check/$branch"
-  limit=() # a network that hangs counts as none. A Mac has no timeout, there git gives up later
+  limit=() # a Mac has no timeout
   ! command -v timeout >/dev/null || limit=(timeout 30)
-  if "${limit[@]}" git -C "$DIR" fetch -q --no-write-fetch-head -- "$repo" "+refs/heads/$branch:$seen" 2>/dev/null; then
+  if "${limit[@]}" git "${GIVE_UP[@]}" -C "$DIR" fetch -q --no-write-fetch-head -- "$repo" "+refs/heads/$branch:$seen" 2>/dev/null; then
     tell_newer "$seen"
   else
     not_known
@@ -87,7 +90,7 @@ if [[ "$mode" == --check ]]; then
   exit 0
 fi
 
-in_dir fetch -q -- "$repo" "+refs/heads/$branch:refs/remotes/settings-pin/$branch" ||
+in_dir "${GIVE_UP[@]}" fetch -q -- "$repo" "+refs/heads/$branch:refs/remotes/settings-pin/$branch" ||
   die "Could not get branch '$branch' of the config repo. Is there a network?"
 in_dir merge-base --is-ancestor "$commit" "refs/remotes/settings-pin/$branch" 2>/dev/null ||
   die "commit ${commit:0:9} is not on branch '$branch' on GitHub. Push the config commit, or correct settings-pin.json."

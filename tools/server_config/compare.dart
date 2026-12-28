@@ -28,6 +28,9 @@ class _NotThere {
 Object? readJson(List<int> bytes, String what) {
   final text = _decode(bytes);
   if (text == null) throw Stop('$what is not UTF-8 text');
+  final start = text.trimLeft();
+  if (start.isEmpty) throw Stop('$what is empty');
+  if (start.startsWith('<')) throw Stop('$what is a web page, not JSON');
   try {
     return jsonDecode(text);
   } on FormatException catch (error) {
@@ -219,6 +222,10 @@ List<ServerRecord> readRecords(Object? answer) {
       changed: changed is int ? changed : null,
       data: data,
     ));
+  }
+  if (records.isEmpty && answer is Map && answer['Errors'] is List && (answer['Errors'] as List).isNotEmpty) {
+    // Not the text of the error: it can hold private values.
+    throw const Stop('The server answered with an error, not with records. Is the token still valid?');
   }
   if (records.isEmpty) {
     throw const Stop('The file has no config records. Save the whole answer of the search for $_schema');

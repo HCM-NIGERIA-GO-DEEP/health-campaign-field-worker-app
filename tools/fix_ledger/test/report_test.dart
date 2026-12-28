@@ -960,6 +960,44 @@ Wrong lines in decisions.md.
     expect(File('${a.path}/seen').readAsStringSync().trim(), 'given, prompt=0');
   });
 
+  parallelTest('a network that hangs: each fetch gives up, also with SSH',
+      () async {
+    final c = await config;
+    final a = await smallApp('slow', c);
+    // Git writes one file for each of its programs into this folder.
+    final trace = Directory('${temp.path}/slow trace')..createSync();
+    await run(a.path, c.path,
+        environment: {'GIT_TRACE2_EVENT': trace.path.replaceAll(r'\', '/')});
+    final fetches = [
+      for (final file in trace.listSync().cast<File>())
+        for (final line in file.readAsLinesSync())
+          if (jsonDecode(line)
+              case {'event': 'start', 'argv': final List<Object?> argv}
+              when argv.contains('fetch') && argv.contains('origin'))
+            argv,
+    ];
+    expect(fetches, isNotEmpty);
+    for (final argv in fetches) {
+      expect(argv, contains('http.lowSpeedLimit=1000'));
+      expect(argv, contains('http.lowSpeedTime=120'));
+      expect(argv, contains(startsWith('core.sshCommand=ssh -o Conn')));
+    }
+  });
+
+  parallelTest('the SSH program of the developer stays', () async {
+    final a = await smallApp('own ssh', await config);
+    final own = File('${temp.path}/own ssh was here');
+    // Git gives it to its shell.
+    await git(a.path, [
+      'config',
+      'core.sshCommand',
+      "echo x >>'${own.path.replaceAll(r'\', '/')}'; false"
+    ]);
+    await git(a.path, ['remote', 'set-url', 'origin', 'git@a.invalid:b.git']);
+    await run(a.path, (await config).path);
+    expect(own.existsSync(), isTrue);
+  });
+
   parallelTest(
       'takes the new state of origin, also of a rewritten branch, and changes '
       'nothing of the developer', () async {
