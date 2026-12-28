@@ -135,6 +135,17 @@ void main() {
     expect(app.permissionFormats, containsAll(['card', 'infoCard']));
     expect(app.pageKeys, containsAll(['properties', 'submitCondition']));
     expect(app.pageKeys, isNot(contains('footer')));
+    expect(
+        app.validationTypes,
+        containsAll([
+          'regex',
+          'relativeMin',
+          'facilityHierarchy',
+          'endDate',
+          'maxAge',
+          'maxAgeHead',
+        ]));
+    expect(app.entityTypes, containsAll(['HouseholdModel', 'HFReferralModel']));
     expect(app.modules, containsAll(['REGISTRATION', 'PERMISSIONHANDLER']));
     expect(app.modulesNotFromServer, {'ATTENDANCE'});
     // Two engines, two lists. If this fails, look again at who reads what.

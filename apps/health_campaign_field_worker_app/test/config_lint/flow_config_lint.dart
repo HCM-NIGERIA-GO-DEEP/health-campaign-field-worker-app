@@ -108,6 +108,20 @@ abstract final class LintRules {
   /// "Unknown widget format").
   static const unknownFormat = 'unknown-format';
 
+  /// A condition of a form names a `page.field` that the form does not have. The
+  /// engine puts the values of the form into the condition before it reads it. A
+  /// name that it does not find makes the whole condition false, or gives a wrong
+  /// number inside a function, with no error.
+  static const conditionFieldMissing = 'condition-field-missing';
+
+  /// A validation of a form field that the app leaves out with no error: it does
+  /// not know the `type`, or it needs a number and gets something else.
+  static const validationNotRead = 'validation-not-read';
+
+  /// A name in `entity` of CREATE_EVENT or UPDATE_EVENT that is no type of a
+  /// record: the app does not save the record that is meant, with no error.
+  static const unknownEntity = 'unknown-entity';
+
   /// The app opens this module, but its file is not there or has no screen.
   static const moduleMissing = 'module-missing';
 
@@ -159,6 +173,17 @@ abstract final class LintRules {
     unknownFormat:
         'use a format of the forms engine for a field, and one of a registered '
             'widget everywhere else',
+    conditionFieldMissing:
+        'write page.field with a "page" and a "fieldName" of this form; with '
+            'another name the condition does not work, and there is no error',
+    validationNotRead:
+        'use a type that the forms engine reads. min, max, minLength and '
+            'maxLength need a number (min and max also take navigation.<key>), '
+            'startDate and endDate a date in milliseconds, required true or '
+            'false, without quotes',
+    unknownEntity:
+        'write the name of the class, such as HouseholdModel; more than one '
+            'with a comma between them',
     moduleMissing: 'put the file back, with its screens in "flows"',
     moduleName: 'write the name that the app reads into "name"',
     duplicateKey: 'delete one of the two; the app reads only the last one',
@@ -327,6 +352,9 @@ class _NameCheck {
   /// The pages of the form, the formats that its place in the config can have,
   /// and if each widget there needs one.
   var _pages = <Object?>{};
+
+  /// `page.field` of each field of the form. Null: the screen is no form.
+  Set<String>? _fields;
   var _formats = <String>{};
   var _isTemplate = false;
   final _counts = <LintFinding, int>{};
@@ -374,11 +402,20 @@ class _NameCheck {
       }
       _isTemplate = type == 'TEMPLATE';
       final pages = type == 'FORM' ? flow['pages'] : null;
-      _pages = {
+      final kept = [
         if (pages is List)
           for (final page in pages.whereType<Map>())
-            if (page['type'] != 'template') page['page']
-      };
+            if (page['type'] != 'template') page
+      ];
+      _pages = {for (final page in kept) page['page']};
+      _fields = type != 'FORM'
+          ? null
+          : {
+              for (final page in kept)
+                if (page['properties'] case final List properties)
+                  for (final field in properties.whereType<Map>())
+                    '${page['page']}.${field['fieldName']}'
+            };
       for (final e in flow.entries) {
         final inForm = type == 'FORM' && e.key == 'pages';
         _formats = inForm
@@ -405,6 +442,14 @@ class _NameCheck {
           (key == 'source' || key == 'enums') &&
           node.startsWith('fn:');
       _checkText(bare ? '{{$node}}' : node, reader);
+      if (reader == _Reader.condition || reader == _Reader.plainCondition) {
+        // Only there the forms engine puts the number of the tab into a name.
+        final filled = parent == 'autoFillCondition';
+        _checkFields(filled ? node.replaceAll(_tabNumber, '_item_0') : node);
+      } else if (key == 'expression') {
+        // Of an action of the form. The flow builder fills in the braces first.
+        _checkFields(node.replaceAll(_braces, ' '));
+      }
     } else if (node is List) {
       for (final item in node) {
         _check(item, parent: parent, key: key, inForm: inForm);
@@ -414,6 +459,7 @@ class _NameCheck {
       if (inForm && parent == 'pages' && key == 'conditionalNavigateTo') {
         _checkPage(node['navigateTo']);
       }
+      if (inForm && key == 'validations') _checkValidation(node);
       // There it is the format of a date.
       if (parent != 'transformations') {
         final isWidget = _isTemplate && _widgetKeys.contains(key);
@@ -482,6 +528,34 @@ class _NameCheck {
     }
   }
 
+  /// Looks for each `page.field` of a [condition] in the form. As
+  /// `buildVisibilityEvaluationContext` and `FormulaParser` do it: they give
+  /// `navigation.<key>`, `<field>_item_<number>` for a page with tabs, and do
+  /// not look at the case.
+  void _checkFields(String condition) {
+    final fields = _fields;
+    if (fields == null) return;
+    void check(String text, {bool anyCase = true}) {
+      String same(String name) => anyCase ? name.toLowerCase() : name;
+      final known = fields.map(same).toSet();
+      for (final name in _dottedName.allMatches(text).map((m) => m[0]!)) {
+        if (same(name).startsWith('navigation.')) continue;
+        final ofOneTab = name.replaceFirst(_tabOfField, '');
+        if (!known.contains(same(name)) && !known.contains(same(ofOneTab))) {
+          _add(LintRules.conditionFieldMissing, name);
+        }
+      }
+    }
+
+    // `_preprocessExpression` runs the functions of the forms engine, and it
+    // needs the name letter by letter.
+    check(_withoutQuotes(condition).replaceAllMapped(_callWithName, (m) {
+      if (!names.formFunctions.contains(m[1])) return m[0]!;
+      check(m[2]!, anyCase: false);
+      return ' ';
+    }));
+  }
+
   void _checkAction(Map action) {
     final type = action['actionType'];
     if (type is! String) return;
@@ -492,6 +566,22 @@ class _NameCheck {
         _add(LintRules.unknownAction, name.isEmpty ? _empty : name);
       }
       if (!isPermissionPage) _checkTarget(name, action['properties']);
+      _checkEntity(name, action['properties']);
+    }
+  }
+
+  /// As `CreateEventExecutor` and `UpdateEventExecutor` read `entity`: without
+  /// it they save each record, else only those with one of these names.
+  void _checkEntity(String actionType, Object? properties) {
+    if (actionType != 'CREATE_EVENT' && actionType != 'UPDATE_EVENT') return;
+    final entity = properties is Map ? properties['entity'] : null;
+    if (entity == null || entity == '') return;
+    final types =
+        '$entity'.split(',').map((e) => e.trim()).where((e) => e.isNotEmpty);
+    for (final type in types.isEmpty ? [_empty] : types) {
+      if (!names.entityTypes.contains(type)) {
+        _add(LintRules.unknownEntity, type);
+      }
     }
   }
 
@@ -526,6 +616,31 @@ class _NameCheck {
     }
   }
 
+  void _checkValidation(Map validation) {
+    final type = validation['type'] ?? '', value = validation['value'];
+    if (!names.validationTypes.contains(type)) {
+      _add(LintRules.validationNotRead, 'type ${type == '' ? _empty : type}');
+    }
+    // The screen before gives this number.
+    final given = value is String && value.startsWith('navigation.');
+    final isRead = switch (type) {
+      // As `buildValidators` reads them.
+      'min' || 'max' || 'minValue' || 'maxValue' => given || _isNumber(value),
+      'minLength' || 'maxLength' => _isNumber(value),
+      // As `_safeTimestamp` reads them.
+      'startDate' || 'endDate' => value is int,
+      'required' => value is bool,
+      _ => true,
+    };
+    if (!isRead) {
+      _add(LintRules.validationNotRead,
+          '$type ${value == null || value == '' ? _empty : value}');
+    }
+  }
+
+  static bool _isNumber(Object? value) =>
+      value is int || value is String && int.tryParse(value) != null;
+
   void _checkFormat(Object? format) {
     if (format is! String || format.contains('{{')) return;
     if (!_formats.contains(format)) {
@@ -545,6 +660,12 @@ Iterable<String> _choices(String text) {
 
 final _fnCall = RegExp(r'fn:\s*([A-Za-z_][A-Za-z0-9_]*)\(');
 final _bareCall = RegExp(r'(\w+)\(');
+final _callWithName = RegExp(r'(\w+)\((.*?)\)');
+final _dottedName = RegExp(r'\b[A-Za-z_]\w*(?:\.[\w$]+)+');
+
+/// As `_resolveDynamicVariables` in digit_forms_engine reads it.
+final _tabNumber = RegExp(r'_\$(?:tabIndex|entityIndex|index)');
+final _tabOfField = RegExp(r'_item_\d+$');
 
 /// `fn:` and the name behind it, in any way that somebody can mean it.
 final _fnMark = RegExp(r'\bfn\s*:\s*(\w*)\(?', caseSensitive: false);
@@ -826,6 +947,8 @@ class AppNames {
     required this.widgetFormats,
     required this.permissionFormats,
     required this.pageKeys,
+    required this.validationTypes,
+    required this.entityTypes,
     required this.modules,
     required this.modulesNotFromServer,
   });
@@ -857,6 +980,12 @@ class AppNames {
   /// others (`transformJson`).
   final Set<String> pageKeys;
 
+  /// `type` of a validation of a form field.
+  final Set<String> validationTypes;
+
+  /// The types of the records that the app saves.
+  final Set<String> entityTypes;
+
   /// The modules that the app opens, and those of them that it never reads from
   /// the server.
   final Set<String> modules, modulesNotFromServer;
@@ -875,6 +1004,8 @@ class AppNames {
         if (widgetFormats.isEmpty) 'widget formats',
         if (permissionFormats.isEmpty) 'widget formats of the permission page',
         if (pageKeys.isEmpty) 'keys of a form page',
+        if (validationTypes.isEmpty) 'validation types',
+        if (entityTypes.isEmpty) 'types of records',
         if (modules.isEmpty) 'modules',
       ];
 
@@ -886,6 +1017,7 @@ class AppNames {
     final actions = <String>{}, permissionActions = <String>{};
     final screenTypes = <String>{}, fieldFormats = <String>{};
     final permissionFormats = <String>{}, pageKeys = <String>{};
+    final validationTypes = <String>{}, entityTypes = <String>{};
     final modules = <String>{}, modulesNotFromServer = <String>{};
     final formatOfClass = <String, String>{}, registeredClasses = <String>{};
 
@@ -913,6 +1045,15 @@ class AppNames {
         permissionFormats.addAll(all(_case, cases));
       }
       pageKeys.addAll(all(_pageKey));
+      for (final cases in all(_validationSwitch)) {
+        validationTypes.addAll(all(_case, cases));
+      }
+      validationTypes.addAll(all(_validationType));
+      for (final type in all(_ageType)) {
+        // The other one is for the head of a household.
+        validationTypes.addAll([type, '${type}Head']);
+      }
+      entityTypes.addAll(all(_entityClass));
       screenTypes.addAll(all(_screenType));
       for (final values in all(_fieldFormatEnum)) {
         fieldFormats.addAll(all(_word, values));
@@ -938,6 +1079,8 @@ class AppNames {
           registeredClasses.map((c) => formatOfClass[c]).nonNulls.toSet(),
       permissionFormats: permissionFormats,
       pageKeys: pageKeys,
+      validationTypes: validationTypes,
+      entityTypes: entityTypes,
       modules: modules,
       modulesNotFromServer: modulesNotFromServer,
     );
@@ -961,6 +1104,12 @@ class AppNames {
       RegExp(r'Widget _buildWidget\([^]*?switch \(format\) \{([^]*?)\n    \}');
   static final _case = RegExp(r'''\bcase ['"](\w+)['"]:''');
   static final _pageKey = RegExp(r'''\bpageMap\[['"](\w+)['"]\]''');
+  static final _validationSwitch =
+      RegExp(r'switch \(rule\.type\) \{([^]*?)\n\}');
+  static final _validationType = RegExp(
+      r'''\b(?:(?:v|e|item|rule|validation)\.type [!=]= |_safeTimestamp\()['"](\w+)['"]''');
+  static final _ageType = RegExp(r'''\b_parseAgeConstraint\(['"](\w+)['"]''');
+  static final _entityClass = RegExp(r'\bclass (\w+) extends EntityModel\b');
   static final _screenType = RegExp(r'''\bscreenType == ['"](\w+)['"]''');
   static final _fieldFormatEnum =
       RegExp(r'^enum PropertySchemaFormat \{([^;}]*)', multiLine: true);

@@ -24,6 +24,7 @@ final Map<String, num Function(num)> functionsWithOneNumberArg = {
   'abs': f,
 };
 enum PropertySchemaFormat { text, date }
+class TaskModel extends EntityModel {}
 class CardWidget implements FlowWidget {
   String get format => 'card';
 }
@@ -36,6 +37,7 @@ void all() {
       case 'REQUEST_PERMISSION':
     }
   final page = {'label': pageMap['label'], 'properties': pageMap['properties']};
+  if (rule.type == 'required') check();
 }
   Widget _buildWidget(Map config) {
     switch (format) {
@@ -332,6 +334,8 @@ Future<void> newFindingsTests() async {
       widgetFormats: {'card'},
       permissionFormats: {'card'},
       pageKeys: {'label', 'properties'},
+      validationTypes: {'required'},
+      entityTypes: {'TaskModel'},
       modules: {'A', 'B', 'C'},
       modulesNotFromServer: {},
     ),

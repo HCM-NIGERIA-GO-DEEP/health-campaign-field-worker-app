@@ -499,6 +499,10 @@ int ageInMonthsOn(DateTime dob, DateTime today) {
   return today.day < dob.day ? months - 1 : months;
 }
 
+/// Today for `calculateAgeInMonths`. Only a test sets another day.
+@visibleForTesting
+DateTime Function() todayForAge = DateTime.now;
+
 final functionRegistry = {
   'calculateAgeInMonths': (List<dynamic> args) {
     final dobString = args[0] as String;
@@ -517,7 +521,7 @@ final functionRegistry = {
       }
     }
 
-    return ageInMonthsOn(dob, DateTime.now());
+    return ageInMonthsOn(dob, todayForAge());
   },
 
   // Calculates wastage for a returned stock entry.

@@ -14,6 +14,14 @@ import 'package:intl/intl.dart';
 void main() {
   String ddMMyyyy(DateTime d) => DateFormat('dd/MM/yyyy').format(d);
 
+  // A fixed day: midnight can come during a run, and on the last day of a month
+  // there is no birthday later in this month.
+  final now = DateTime(2026, 11, 3);
+  void setToday() {
+    todayForAge = () => now;
+    addTearDown(() => todayForAge = DateTime.now);
+  }
+
   group('ageInMonthsOn', () {
     final today = DateTime(2026, 11, 3);
 
@@ -74,12 +82,17 @@ void main() {
 
   group('calculateAgeInMonths (forms function)', () {
     final fn = functionRegistry['calculateAgeInMonths']!;
-    final now = DateTime.now();
     // A day later than today, a year ago, in this month: 11 months old.
     final dayNotReached = DateTime(now.year - 1, now.month, now.day + 1);
-    final skipOnLastDay = dayNotReached.month != now.month
-        ? 'needs a later day in this month'
-        : null;
+
+    test('the app uses the day of the phone', () {
+      final dob = DateTime(2020, 1, 1);
+      final before = DateTime.now();
+      final age = fn([ddMMyyyy(dob)]);
+      final after = DateTime.now();
+      expect(
+          age, anyOf(ageInMonthsOn(dob, before), ageInMonthsOn(dob, after)));
+    });
 
     test('empty or unreadable input is 0, as before', () {
       expect(fn(['']), 0);
@@ -87,14 +100,16 @@ void main() {
     });
 
     test('dd/MM/yyyy and yyyy-MM-dd give the same age', () {
+      setToday();
       final dob = DateTime(now.year - 2, now.month, 1);
       expect(fn([ddMMyyyy(dob)]), fn([DateFormat('yyyy-MM-dd').format(dob)]));
       expect(fn([ddMMyyyy(dob)]), ageInMonthsOn(dob, now));
     });
 
     test('a birthday later this month is not counted yet', () {
+      setToday();
       expect(fn([ddMMyyyy(dayNotReached)]), 11);
-    }, skip: skipOnLastDay);
+    });
   });
 
   group('Height rule (12-59 months)', () {
@@ -104,11 +119,7 @@ void main() {
             'calculateAgeInMonths(beneficiaryDetails.dobPicker)>=12 && calculateAgeInMonths(beneficiaryDetails.dobPicker)<=59',
       ),
     ];
-    final now = DateTime.now();
-    final laterThisMonth = DateTime(now.year, now.month, now.day + 1);
-    final skipOnLastDay = laterThisMonth.month != now.month
-        ? 'needs a later day in this month'
-        : null;
+    setUp(setToday);
 
     bool heightShown(DateTime dob) => evaluateVisibilityExpression(
         rule, {'beneficiaryDetails.dobPicker': ddMMyyyy(dob)});
@@ -116,7 +127,7 @@ void main() {
     test('11 months (birthday later this month): hidden', () {
       expect(heightShown(DateTime(now.year - 1, now.month, now.day + 1)),
           isFalse);
-    }, skip: skipOnLastDay);
+    });
 
     test('exactly 12 months: shown', () {
       expect(heightShown(DateTime(now.year - 1, now.month, now.day)), isTrue);
@@ -125,7 +136,7 @@ void main() {
     test('59 months (birthday later this month): shown', () {
       expect(heightShown(DateTime(now.year - 5, now.month, now.day + 1)),
           isTrue);
-    }, skip: skipOnLastDay);
+    });
 
     test('exactly 60 months: hidden', () {
       expect(heightShown(DateTime(now.year - 5, now.month, now.day)), isFalse);

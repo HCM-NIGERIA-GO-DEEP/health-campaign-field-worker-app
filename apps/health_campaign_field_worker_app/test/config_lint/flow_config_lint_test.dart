@@ -61,6 +61,8 @@ AppNames _names({
         'BACK_NAVIGATION',
         'SEARCH_EVENT',
         'CLEAR_STATE',
+        'CREATE_EVENT',
+        'UPDATE_EVENT',
       },
       permissionActions: const {'REQUEST_PERMISSION', 'BACK_NAVIGATION'},
       screenTypes: const {'FORM', 'TEMPLATE'},
@@ -73,7 +75,20 @@ AppNames _names({
         'navigateTo',
         'conditionalNavigateTo',
         'showAlertPopUp',
+        'submitCondition',
       },
+      validationTypes: const {
+        'required',
+        'min',
+        'max',
+        'minValue',
+        'maxValue',
+        'minLength',
+        'maxLength',
+        'startDate',
+        'endDate',
+      },
+      entityTypes: const {'TaskModel', 'StockModel'},
       modules: modules,
       modulesNotFromServer: modulesNotFromServer,
     );
@@ -853,6 +868,300 @@ void main() {
     });
   });
 
+  group('condition-field-missing', () {
+    /// A form with the pages p (fields x and dob) and q (field y). [onField],
+    /// [onPage] and [onForm] go to the field x, the page p and the form.
+    List<String> missing({
+      Map<String, Object?> onField = const {},
+      Map<String, Object?> onPage = const {},
+      Map<String, Object?> onForm = const {},
+    }) =>
+        _found(LintRules.conditionFieldMissing, {
+          'R.json': _flows([
+            {
+              ..._form('F', pages: [
+                {
+                  'page': 'p',
+                  'properties': [
+                    {'fieldName': 'x', ...onField},
+                    {'fieldName': 'dob'},
+                  ],
+                  ...onPage,
+                },
+                {
+                  'page': 'q',
+                  'properties': [
+                    {'fieldName': 'y'}
+                  ]
+                },
+                // The app does not keep it with the pages.
+                {
+                  'page': 't',
+                  'type': 'template',
+                  'properties': [
+                    {'fieldName': 'z'}
+                  ]
+                },
+              ]),
+              ...onForm,
+            },
+            _form('G', pages: [
+              {
+                'page': 'r',
+                'properties': [
+                  {'fieldName': 'x'}
+                ]
+              }
+            ]),
+          ])
+        });
+
+    List<String> shown(String condition) => missing(onField: {
+          'visibilityCondition': {
+            'expression': [
+              {'condition': condition}
+            ]
+          }
+        });
+    List<String> filled(String condition) => missing(onField: {
+          'autoFillCondition': [
+            {'expression': condition, 'value': 'a'}
+          ]
+        });
+    List<String> onSubmit(String condition) => missing(onForm: {
+          'onAction': [
+            {
+              'condition': {'expression': condition},
+              'actions': []
+            }
+          ]
+        });
+    String line(String name, [int count = 1]) =>
+        'condition-field-missing | R.json | F | $name x$count';
+
+    test('a condition can name each field of each page of its form', () {
+      expect(shown('p.x == YES && q.y != p.dob'), isEmpty);
+    });
+
+    test('flags a field, or a page, that the form does not have', () {
+      expect(shown('p.X1 == YES || p.y == NO'), [line('p.X1'), line('p.y')]);
+      expect(shown('s.x == 1'), [line('s.x')]);
+      // A page of another form, and one that the app does not keep.
+      expect(shown('r.x == 1 && t.z == 1'), [line('r.x'), line('t.z')]);
+      // The value of a field has no parts.
+      expect(shown('p.x.code == 1'), [line('p.x.code')]);
+      expect(shown('p.a == 1 || p.a == 2'), [line('p.a', 2)]);
+    });
+
+    test('reads each condition of a form that an engine reads', () {
+      const bad = 'p.x == 1 && p.a == 1';
+      final found = {
+        'visibilityCondition': shown(bad),
+        'autoFillCondition': filled(bad),
+        'submitCondition': missing(onPage: {
+          'submitCondition': {
+            'expression': {'condition': bad}
+          }
+        }),
+        'conditionalNavigateTo': missing(onPage: {
+          'conditionalNavigateTo': [
+            {
+              'condition': bad,
+              'navigateTo': {'type': 'submit'}
+            }
+          ]
+        }),
+        'showAlertPopUp': missing(onPage: {
+          'showAlertPopUp': {
+            'conditions': [
+              {'expression': bad, 'value': 'v'}
+            ]
+          }
+        }),
+        'onAction': onSubmit(bad),
+        'onSecondaryAction': missing(onForm: {
+          'onSecondaryAction': [
+            {
+              'condition': {'expression': bad},
+              'actions': []
+            }
+          ]
+        }),
+      };
+      for (final MapEntry(key: place, value: lines) in found.entries) {
+        expect(lines, [line('p.a')], reason: place);
+      }
+    });
+
+    test('leaves out what is no field', () {
+      for (final check in [shown, filled, onSubmit]) {
+        expect(check('navigation.isEdit == true'), isEmpty);
+        expect(check('isEdit == true'), isEmpty);
+        expect(check("p.x == 'a.b' || p.x == \"a.b\""), isEmpty);
+        expect(check('p.x > 1.5'), isEmpty);
+        expect(check('DEFAULT'), isEmpty);
+      }
+      // The flow builder fills in the braces before it reads the condition.
+      expect(onSubmit('{{item.count}} > 1 && p.a == 1'), [line('p.a')]);
+    });
+
+    test('a page with tabs has each field once for each tab', () {
+      expect(shown('p.x_item_0 == 1'), isEmpty);
+      expect(shown('p.a_item_0 == 1'), [line('p.a_item_0')]);
+      // Only here the engine puts in the number of the tab.
+      for (final name in ['tabIndex', 'entityIndex', 'index']) {
+        expect(filled('p.x_\$$name == 1'), isEmpty);
+      }
+      expect(filled(r'p.a_$tabIndex == 1'), [line('p.a_item_0')]);
+      expect(shown(r'p.x_$tabIndex == 1'), [line(r'p.x_$tabIndex')]);
+    });
+
+    test('a field that has the name of a tab', () {
+      final f = _found(LintRules.conditionFieldMissing, {
+        'R.json': _flows([
+          _form('F', pages: [
+            {
+              'page': 'p',
+              'properties': [
+                {
+                  'fieldName': 'x_item_0',
+                  'visibilityCondition': {
+                    'expression': {'condition': 'p.x_item_0 == 1'}
+                  }
+                }
+              ]
+            }
+          ])
+        ])
+      });
+      expect(f, isEmpty);
+    });
+
+    test('only a function of the forms engine looks at the case', () {
+      expect(shown('P.X == 1 && Navigation.isEdit == true'), isEmpty);
+      expect(shown('contains(P.X, 1)'), isEmpty);
+      expect(shown('inForms(p.dob) >= 3 && inForms(q.y) < 5'), isEmpty);
+      expect(shown('inForms(p.DOB) >= 3'), [line('p.DOB')]);
+      expect(shown('inForms(p.a) >= 3'), [line('p.a')]);
+      expect(shown('inForms(p.dob) >= 3 && P.A == 1'), [line('P.A')]);
+      expect(shown('inForms(navigation.dob) >= 3'), isEmpty);
+    });
+
+    test('reads neither other texts of a form nor other screens', () {
+      expect(missing(onField: {'label': 'p.a == 1', 'value': 'p.a'}), isEmpty);
+      expect(
+          _found(LintRules.conditionFieldMissing, {
+            'R.json': _flows([
+              _screen({
+                'onAction': [
+                  {
+                    'condition': {'expression': 'p.a == 1'},
+                    'actions': []
+                  }
+                ]
+              })
+            ])
+          }),
+          isEmpty);
+    });
+  });
+
+  group('validation-not-read', () {
+    List<String> of(List<Object?> validations) =>
+        _found(LintRules.validationNotRead, {
+          'R.json': _flows([
+            _form('F', pages: [
+              {
+                'page': 'p',
+                'properties': [
+                  {'fieldName': 'x', 'validations': validations}
+                ]
+              }
+            ])
+          ])
+        });
+    String line(String detail, [int count = 1]) =>
+        'validation-not-read | R.json | F | $detail x$count';
+
+    test('flags a type that the app does not know', () {
+      expect(
+          of([
+            {'type': 'required', 'value': true},
+            {'type': 'requird', 'value': true},
+            {'type': 'requird', 'value': true},
+            {'type': '', 'value': true},
+            {'value': true},
+          ]),
+          [line('type (empty)', 2), line('type requird', 2)]);
+    });
+
+    test('flags what is no number where the forms engine needs one', () {
+      for (final type in [
+        'min', 'max', 'minValue', 'maxValue', 'minLength', 'maxLength' //
+      ]) {
+        List<String> value(Object? value) => of([
+              {'type': type, 'value': value}
+            ]);
+        expect([...value(0), ...value('5'), ...value('-1')], isEmpty,
+            reason: type);
+        expect(value('ten'), [line('$type ten')]);
+        expect(value(1.5), [line('$type 1.5')]);
+        expect(value(''), [line('$type (empty)')]);
+        expect(value(null), [line('$type (empty)')]);
+      }
+    });
+
+    test('required needs true or false without quotes', () {
+      List<String> value(Object? value) => of([
+            {'type': 'required', 'value': value}
+          ]);
+      expect([...value(true), ...value(false)], isEmpty);
+      expect(value('true'), [line('required true')]);
+      expect(value(null), [line('required (empty)')]);
+    });
+
+    test('only min and max take a number that the screen before gives', () {
+      List<String> given(String type) => of([
+            {'type': type, 'value': 'navigation.count'}
+          ]);
+      for (final type in ['min', 'max', 'minValue', 'maxValue']) {
+        expect(given(type), isEmpty, reason: type);
+      }
+      expect(given('minLength'), [line('minLength navigation.count')]);
+      expect(given('maxLength'), [line('maxLength navigation.count')]);
+    });
+
+    test('a date must be a number without quotes', () {
+      for (final type in ['startDate', 'endDate']) {
+        List<String> value(Object? value) => of([
+              {'type': type, 'value': value}
+            ]);
+        expect(value(1767225600000), isEmpty, reason: type);
+        expect(value('1767225600000'), [line('$type 1767225600000')]);
+        expect(value('today'), [line('$type today')]);
+      }
+    });
+
+    test('a widget of another screen has its own validations', () {
+      expect(
+          _found(LintRules.validationNotRead, {
+            'R.json': _flows([
+              _screen({
+                'body': [
+                  {
+                    'format': 'card',
+                    'validations': [
+                      {'type': 'minSearchChars', 'value': 'ten'}
+                    ]
+                  }
+                ]
+              })
+            ])
+          }),
+          isEmpty);
+    });
+  });
+
   group('blocks of a form page that never run', () {
     final dead = {
       'format': 'button',
@@ -996,6 +1305,46 @@ void main() {
       ]);
       expect(
           of(actions), ['unknown-action | R.json | T | REQUEST_PERMISSION x1']);
+    });
+  });
+
+  group('unknown-entity', () {
+    List<String> saves(Object? entity, [String type = 'CREATE_EVENT']) =>
+        _found(LintRules.unknownEntity, {
+          'R.json': _flows([
+            _screen({
+              'onAction': [
+                {
+                  'actionType': type,
+                  'properties': {'entity': entity}
+                }
+              ]
+            })
+          ])
+        });
+    String line(String name) => 'unknown-entity | R.json | T | $name x1';
+
+    test('flags a name that is no type of a record', () {
+      for (final type in ['CREATE_EVENT', 'UPDATE_EVENT']) {
+        expect(saves('TaskModel', type), isEmpty);
+        expect(saves('TaskModel, StockModel', type), isEmpty);
+        expect(saves('TASK,StockModel, stockModel', type),
+            [line('TASK'), line('stockModel')]);
+      }
+      // Here the text is not the name of a class.
+      expect(saves('STOCK', 'CLEAR_STATE'), isEmpty);
+    });
+
+    test('without a text the app saves each record', () {
+      expect(saves(null), isEmpty);
+      expect(saves(''), isEmpty);
+      expect(saves('TaskModel,,'), isEmpty);
+      // But this names no record, so it saves none.
+      expect(saves(' , '), [line('(empty)')]);
+    });
+
+    test('a list is no text', () {
+      expect(saves(['TaskModel']), [line('[TaskModel]')]);
     });
   });
 
@@ -1667,6 +2016,67 @@ class ForgottenWidget extends ResolvedFlowWidget {
           {'label', 'navigateTo'});
     });
 
+    test('reads the types of a validation', () {
+      expect(
+          AppNames.fromSources([
+            '''
+      switch (rule.type) {
+        case 'min':
+        case "minValue":
+          if (parsed != null) {
+            break;
+          }
+        // case 'old':
+        case 'regex':
+          break;
+      }
+  return validators;
+}
+      switch (field.type) {
+        case 'integer':
+      }
+}
+''',
+            '''
+    (v) => v.type == 'relativeMin',
+    if (item.type != "facilityHierarchy") return null;
+    if (rule.type == 'max' || rule.type == type) return null;
+    ?.any((e) => e.type == 'required')
+    ?.any((validation) => validation.type == 'duplicate')
+    if (field.type == 'integer') return null;
+    // (v) => v.type == 'old',
+    initialDate: _safeTimestamp("startDate") != null
+    final minAge = _parseAgeConstraint('minAge', form, navigationParams);
+''',
+          ]).validationTypes,
+          {
+            'min',
+            'minValue',
+            'regex',
+            'relativeMin',
+            'facilityHierarchy',
+            'max',
+            'required',
+            'duplicate',
+            'startDate',
+            'minAge',
+            'minAgeHead',
+          });
+    });
+
+    test('reads the types of the records', () {
+      expect(
+          AppNames.fromSources([
+            '''
+class TaskModel extends EntityModel with TaskModelMappable {
+class TaskSearchModel extends EntitySearchModel {
+class TaskPage extends StatelessWidget {
+// class OldModel extends EntityModel {
+'''
+          ]).entityTypes,
+          {'TaskModel'});
+    });
+
     test('says what it could not read', () {
       expect(AppNames.fromSources([]).missing, [
         'functions',
@@ -1679,6 +2089,8 @@ class ForgottenWidget extends ResolvedFlowWidget {
         'widget formats',
         'widget formats of the permission page',
         'keys of a form page',
+        'validation types',
+        'types of records',
         'modules',
       ]);
       expect(_names(modules: {'A'}).missing, isEmpty);

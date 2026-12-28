@@ -4,9 +4,8 @@
 # tests that are left still pass. Skipped tests do not count.
 # You added tests? Raise the number by as many. You removed tests on purpose?
 # Lower it. Do it in the same commit.
-CONFIG-RULES 95
-TESTS-APP 365
-# 309, but 3 tests about the age skip themselves on the last day of a month.
-TESTS-PACKAGES 306
+CONFIG-RULES 114
+TESTS-APP 366
+TESTS-PACKAGES 310
 # The Kotlin tests of all packages, for tools/ci/android.sh.
 TESTS-KOTLIN 11
