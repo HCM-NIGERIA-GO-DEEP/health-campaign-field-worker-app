@@ -155,12 +155,16 @@ read_apk_identity() {
   [[ -n "$APK_TENANT_ID" ]] || die "TENANT_ID is empty in the APK's .env."
 }
 
+# No request waits without an end: 30 seconds to connect, 2 minutes in which
+# nothing moves. A slow upload goes on as long as something moves.
+LIMITS=(--connect-timeout 30 --speed-limit 1 --speed-time "${GITHUB_WAIT_SECONDS:-120}")
+
 github() { # METHOD URL [curl args...] -> body in $WORK_DIR/response, prints HTTP code
   local method="$1" url="$2"
   shift 2
   local code
   # On a failed connection curl still prints its own "000".
-  code=$(curl -sS -o "$WORK_DIR/response" -w '%{http_code}' -X "$method" \
+  code=$(curl "${LIMITS[@]}" -sS -o "$WORK_DIR/response" -w '%{http_code}' -X "$method" \
     -H "Authorization: Bearer $GITHUB_TOKEN" \
     -H "Accept: application/vnd.github+json" \
     -H "X-GitHub-Api-Version: 2022-11-28" \
@@ -172,7 +176,7 @@ github() { # METHOD URL [curl args...] -> body in $WORK_DIR/response, prints HTT
 # version, or another server, tenant, package or key.
 check_against_live() {
   local live="$WORK_DIR/live.json" code
-  code=$(curl -sSL -o "$live" -w '%{http_code}' "https://github.com/$APK_REPO/releases/latest/download/manifest.json") || true
+  code=$(curl "${LIMITS[@]}" -sSL -o "$live" -w '%{http_code}' "https://github.com/$APK_REPO/releases/latest/download/manifest.json") || true
   code="${code:-000}"
   case "$code" in
     200) ;;
@@ -471,7 +475,7 @@ publish() {
 check_live_after() {
   local try live="$WORK_DIR/after.json"
   for try in 1 2 3 4 5 6; do
-    if curl -sSL -o "$live" "https://github.com/$APK_REPO/releases/latest/download/manifest.json" &&
+    if curl "${LIMITS[@]}" -sSL -o "$live" "https://github.com/$APK_REPO/releases/latest/download/manifest.json" &&
       [[ "$(json_string sha256 "$live")" == "$APK_SHA256" ]]; then
       echo "==> Live: phones now get $TAG."
       return

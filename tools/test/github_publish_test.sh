@@ -972,6 +972,46 @@ test_lock_choice_and_check_lock_written() {
   check "lock_choice answers, and check_lock_written reads the value as written" "$ok"
 }
 
+# A server that takes the connection and never answers. The real curl talks to it.
+test_silent_server() {
+  local where port server real ok
+  real="$(command -v curl)"
+  while IFS='|' read -r where want; do
+    setup_case
+    perl -MIO::Socket::INET -e '
+      $| = 1; my $s = IO::Socket::INET->new(Listen => 5, LocalAddr => "127.0.0.1") or die;
+      print $s->sockport, "\n"; my @c; alarm 60;
+      while (my $c = $s->accept) { push @c, $c }' >"$T/port" &
+    server=$!
+    for _ in $(seq 50); do [[ -s "$T/port" ]] && break; sleep 0.1; done
+    port="$(<"$T/port")"
+    mv "$T/bin/curl" "$T/bin/fake_curl"
+    cat >"$T/bin/curl" <<EOF
+#!/usr/bin/env bash
+if [[ "\$*" == *"$where"* ]]; then
+  echo "SILENT" >>"\$CALLS"
+  exec "$real" "\${@:1:\$#-1}" "http://127.0.0.1:$port/"
+fi
+exec "$T/bin/fake_curl" "\$@"
+EOF
+    chmod +x "$T/bin/curl"
+    OUTPUT=$(PATH="$T/bin:$PATH" GITHUB_WAIT_SECONDS=1 timeout 25 bash "$T/repo/tools/github_publish.sh" 2>&1)
+    STATUS=$?
+    kill "$server" 2>/dev/null; wait "$server" 2>/dev/null
+    ok=ok
+    [[ $STATUS -eq 1 ]] || ok="exit $STATUS, 124 is a wait without an end"
+    called SILENT || ok="this request was never made"
+    grep -qF "$want" <<<"$OUTPUT" || ok="no '$want'"
+    check "no answer to '$where': stops by itself" "$ok"
+  done <<'EOF'
+releases/latest/download/manifest.json|Nothing was published
+api.github.com/repos/egov/hcm-releases/releases/latest|HTTP 000
+git/ref/tags/|HTTP 000
+name=app-v2.2.114-release.apk|Deleted draft release v2.2.114
+"make_latest"|The publish answer was lost
+EOF
+}
+
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do
   "$t"
 done
