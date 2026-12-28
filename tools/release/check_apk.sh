@@ -86,8 +86,7 @@ if [[ -z "${BUILD_TOOLS:-}${ANDROID_HOME:-}${ANDROID_SDK_ROOT:-}" ]]; then
 fi
 tools="$(find_build_tools)" && AAPT2="$(tool_path "$tools" aapt2)" && APKSIGNER="$(tool_path "$tools" apksigner)" ||
   stop "No Android build tools. Set ANDROID_HOME"
-"$APKSIGNER" --version ||
-  stop "apksigner does not start. It needs Java: set JAVA_HOME to your JDK folder (flutter doctor -v shows it)"
+"$APKSIGNER" --version || stop "$NO_JAVA"
 
 # --- Read the APK ---
 

@@ -149,7 +149,8 @@ The last command does not build. It takes the APK of the last release build, and
 did not pass. So after a new build, check again.
 
 It needs the file `tools/secrets.env` with the line `GITHUB_TOKEN=...`. That file is private: do not send it by chat or
-email. It also needs `ANDROID_HOME`, the folder of your Android SDK.
+email. It also needs `ANDROID_HOME`, the folder of your Android SDK, and Java. If it does not find Java, set `JAVA_HOME`
+to your JDK folder. `flutter doctor -v` shows that folder.
 
 | It asks | Your answer |
 | --- | --- |
@@ -169,6 +170,9 @@ bash tools/ci/check.sh
 This checks the config, the install, the code and all tests in your folder, with the changes that you did not commit.
 It takes 5 to 15 minutes. It goes on after a failure where it can, so that you see more than one problem at once. Push when it ends with
 `All checks passed.`
+
+A check with tests is also red when fewer tests ran than [lowest_tests.txt](../../tools/ci/lowest_tests.txt) says, because
+a merge can lose test files. Did you add tests? Then raise the number there by as many, in the same commit.
 
 GitHub runs the same command after each push to this branch, and also the tests of our scripts. So after a change in
 `tools/`, run its test too, for example `bash tools/test/ci_check_test.sh`. The result is on the
@@ -228,13 +232,13 @@ server. This command shows where the server is different from the config of one 
 dart tools/server_config/check.dart --app <app commit> <saved answer>
 ```
 
-- **App commit:** the one that phones run now. The report of "Check your APK" names it.
-- **Saved answer:** send the search below to the server of the app, and save the whole answer to a file outside of the
-  repo. This file is private: do not send it by chat or email.
+- **App commit:** the one that phones run now. The report of "Check your APK" names it. An app from before 22 December 2026
+  does not name its config. Then use `--app HEAD` on this branch, and see "Older apps" below. An app of another branch does
+  not name it either: this command cannot check that app, also not with `--app HEAD`.
+- **Saved answer:** the answer of the server of the app to the search below. Save the search as `search.json` in a folder
+  outside of the repo:
 
-```text
-POST <server>/mdms-v2/v2/_search
-
+```json
 {
   "RequestInfo": {"authToken": "<token>"},
   "MdmsCriteria": {
@@ -245,6 +249,16 @@ POST <server>/mdms-v2/v2/_search
   }
 }
 ```
+
+Then run this command in that folder:
+
+```bash
+curl -sS --fail-with-body -H 'Content-Type: application/json' --data-binary @search.json -o answer.json https://<server>/mdms-v2/v2/_search
+```
+
+If it prints an error, correct that first. Then go back to the top folder of the repo and run the comparison with the full
+path of `answer.json`. Both files are private: do not send them by chat or email, and delete them after the comparison. Do
+not save the answer with `ConvertTo-Json` of PowerShell, because that cuts the deeper parts.
 
 Without `limit` the server gives only 10 records. Without `filters` it gives the records of all campaigns: then the command
 lists them, and you add `--project <campaign ID>`.
@@ -269,6 +283,13 @@ More words in the report:
   module with this name. Then phones never use it: correct the `name` at the top of the file, and paste it again.
 - `This answer may be cut off`: the file has exactly 10 or 100 records. Search again with a higher `limit`, if yours was
   not higher already.
+
+**Older apps:** with `--app HEAD` the report is about our newest app, not about the app on the phones:
+
+- "Older" in part 1 can be right for these phones. Do not put our config on the server because of this report. First give
+  the phones a new app.
+- An empty part 4 does not mean that the config fits the older app. But a screen that is there twice, or a link to a screen
+  that is not there, is wrong for the older app too.
 
 In a script: the command ends with 0 if there is nothing to look at, with 1 if there is something, and with 2 if it could
 not compare.

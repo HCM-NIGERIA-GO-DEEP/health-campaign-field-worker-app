@@ -179,7 +179,24 @@ class ServerRecord {
 
 const _schema = 'HCM-ADMIN-CONSOLE.FormConfig';
 
+/// PowerShell's ConvertTo-Json writes 2 levels, or as many as its -Depth says. A deeper object becomes a text like
+/// `@{name=x}`, or the name of its type. Compared as if it were real, it looks like many changes on the server.
+/// No version of our config has such a text.
+bool _isCut(Object? value) => switch (value) {
+      String() => value.startsWith('@{') ||
+          value.startsWith('System.Object[]') ||
+          value.startsWith('System.Collections.') ||
+          value.startsWith('System.Management.Automation.'),
+      List() => value.any(_isCut),
+      Map() => value.values.any(_isCut),
+      _ => false,
+    };
+
 List<ServerRecord> readRecords(Object? answer) {
+  if (_isCut(answer)) {
+    throw const Stop('PowerShell cut this file: its deeper parts are missing. '
+        'Save the answer again with the curl command in docs/release/SETUP.md');
+  }
   final list = answer is Map ? answer['mdms'] : answer;
   final records = <ServerRecord>[];
   for (final item in list is List ? list : const <Object?>[]) {

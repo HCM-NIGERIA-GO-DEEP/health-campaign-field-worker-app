@@ -148,6 +148,7 @@ start() { # name
   printf '{\n  "repo": "%s",\n  "branch": "main",\n  "commit": "%s"\n}\n' "$ROOT/config" "$PIN" \
     >"$R/tools/release/settings-pin.json"
   printf '{\n  "flutter": "3.22.2"\n}\n' >"$R/.fvmrc"
+  printf '%s\n' '# Lowest numbers' '' 'CONFIG-RULES 7' 'TESTS-APP 7' 'TESTS-PACKAGES 7' >"$R/tools/ci/lowest_tests.txt"
   file "$APP/pubspec.lock"
   echo "name: the_app" >"$R/$APP/pubspec.yaml"
   file "$APP/test/a_test.dart"
@@ -386,6 +387,44 @@ skipped_tests_are_shown() {
   says "7 tests, 2 skipped"; reports "7 tests, 2 skipped"
 }
 
+lowest() { # ID, its new line. Without sed -i, because that is different on a Mac
+  local file="$R/tools/ci/lowest_tests.txt" others
+  others="$(grep -v "^$1 " "$file")"
+  printf '%s\n%b\n' "$others" "$2" >"$file"
+}
+fewer_tests_than_before() { # a merge can lose test files, and all that are left pass
+  local id
+  for id in CONFIG-RULES TESTS-APP TESTS-PACKAGES; do
+    start "fewer $id"; lowest "$id" "$id 8"; run
+    only_fails "$id"
+    says "Only 7 tests ran and passed, but at least 8 must."; says "tools/ci/lowest_tests.txt"
+    reports "Only 7 tests ran and passed, but at least 8 must."
+    # Else the log ends with "All tests passed!", and nobody knows why this is red.
+    check "the reason is the end of the log" grep -q "^    Only 7 tests ran" <<<"$REPORT"
+  done
+  start skipped_do_not_count; lowest TESTS-APP "TESTS-APP 8"; run FAKE_APP=skip
+  only_fails TESTS-APP
+  says "Only 7 tests ran and passed (2 skipped), but at least 8 must."
+  start more_than_before; lowest TESTS-APP "TESTS-APP 6"; run
+  check "exit 0" test "$CODE" -eq 0
+  says "app tests: 7 tests, lowest 6 ("
+  start windows_line_ends
+  printf '%s\r\n' 'CONFIG-RULES 7' 'TESTS-APP 7' 'TESTS-PACKAGES 7' >"$R/tools/ci/lowest_tests.txt"; run
+  check "exit 0" test "$CODE" -eq 0
+}
+
+no_lowest_number() { # then nobody knows if tests are missing
+  local line
+  start no_file; rm "$R/tools/ci/lowest_tests.txt"; run
+  only_fails CONFIG-RULES TESTS-APP TESTS-PACKAGES
+  says "tools/ci/lowest_tests.txt must have one line with TESTS-APP and its number"
+  for line in "" "#TESTS-APP 7" "TESTS-APP" "TESTS-APP 0" "TESTS-APP 07" "TESTS-APP x" "TESTS-APP 7 or 8" "TESTS-APP 7\nTESTS-APP 9"; do
+    start "line '$line'"; lowest TESTS-APP "$line"; run
+    only_fails TESTS-APP
+    says "tools/ci/lowest_tests.txt must have one line with TESTS-APP and its number"
+  done
+}
+
 files_that_a_test_changes() {
   start a_test_changes_a_file; run FAKE_APP=changes; only_fails CLEAN
   says "$APP/pubspec.lock"; says "> +40"; says "before the next run"
@@ -496,6 +535,7 @@ wrong_option() {
 TESTS=(all_good what_is_run wrong_flutter install_fails config_not_pinned config_not_pushed config_missing config_has_newer_commits
   each_check_fails_alone reasons no_false_pass_of_the_analysis no_false_pass_of_the_tests
   no_false_pass_when_git_fails no_false_failure two_problems_in_one_run skipped_tests_are_shown
+  fewer_tests_than_before no_lowest_number
   files_that_a_test_changes files_of_the_developer coverage full_log_on_github many_errors github_summary old_report_is_gone two_runs_at_once wrong_option)
 mkdir "$ROOT/results"
 for t in "${TESTS[@]}"; do

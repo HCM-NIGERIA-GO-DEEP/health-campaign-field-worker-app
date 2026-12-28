@@ -1484,6 +1484,9 @@ Future<void> runTests(Small small, Directory tool) async {
       equal(await small.stop(<int>[]), 'The file is not valid JSON, line 1');
       const line = '"name": "Zainabu Madeupson", 08099912345 zainabu@private.example user-4711';
       equal(await small.stop(utf8.encode('{"mdms": [\n{"data": {\n$line\n}}]}')), 'The file is not valid JSON, line 3');
+      equal(await small.stop({'mdms': [{'data': {'name': 'INVENTORY', 'flows': ['@{name=Zainabu Madeupson}']}}]}),
+          'PowerShell cut this file: its deeper parts are missing. '
+          'Save the answer again with the curl command in docs/release/SETUP.md');
       equal(await small.stop({'mdms': []}),
           'The file has no config records. Save the whole answer of the search for HCM-ADMIN-CONSOLE.FormConfig');
     });
@@ -1551,7 +1554,8 @@ Future<void> runTests(Small small, Directory tool) async {
       }
       for (final app in ['no pin', 'pin without a commit', 'pin that is a branch']) {
         equal(await small.stop(sent, app: app),
-            'This app commit does not name a config commit. Take one from 2026-12-22 or later', app);
+            'This app commit does not name a config commit: it is older than 2026-12-22, or of another branch. '
+            'See "App commit" in docs/release/SETUP.md', app);
       }
       equal(await small.stop(sent, app: 'pin that is not JSON'), 'The pin of the app commit is not valid JSON, line 2');
       equal(await small.stop(sent, app: 'pin that is nowhere'),

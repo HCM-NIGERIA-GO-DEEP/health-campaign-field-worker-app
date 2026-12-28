@@ -11,6 +11,7 @@ unset $(git rev-parse --local-env-vars) # set in a git hook: git then answers fo
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 APP=apps/health_campaign_field_worker_app
 OUT=build/ci # not the full path: cmd on Windows would read an & in it
+LOWEST=tools/ci/lowest_tests.txt
 IDS=(FLUTTER CONFIG-PIN INSTALL CONFIG-RULES ANALYSIS TESTS-APP TESTS-PACKAGES CLEAN)
 # Tests that do not run here, as patterns for find:
 # - example apps of the packages
@@ -91,7 +92,7 @@ config_pin() {
 }
 
 run_tests() { # ID, then the test files
-  local id="$1" result; shift
+  local id="$1" result ran skipped lowest; shift
   [[ $# -gt 0 ]] || { echo "There are no test files."; return 1; }
   # Without --reporter the text differs on GitHub.
   flutter test --no-pub --reporter expanded --coverage "${our_packages[@]}" \
@@ -99,7 +100,21 @@ run_tests() { # ID, then the test files
   # A run that stops early can end without an error, but not with this line.
   result="$(grep ': All tests passed!$' "$OUT/$id.log")"
   [[ "$result" =~ \+([0-9]+)(\ ~([0-9]+))?: ]] || return 1
-  note="${BASH_REMATCH[1]} tests${BASH_REMATCH[3]:+, ${BASH_REMATCH[3]} skipped}"
+  ran="${BASH_REMATCH[1]}" skipped="${BASH_REMATCH[3]:-}"
+  note="$ran tests${skipped:+, $skipped skipped}"
+  # When a merge loses test files, all tests that are left still pass.
+  lowest="$(tr -d '\r' <"$REPO/$LOWEST" | sed -nE "s/^$id ([1-9][0-9]*)$/\1/p")"
+  # todo is the one of check(): here the code and the tests are not the problem.
+  if [[ ! "$lowest" =~ ^[0-9]+$ ]]; then
+    todo="$LOWEST must have one line with $id and its number"
+  elif [[ "$ran" -lt "$lowest" ]]; then
+    todo="Only $ran tests ran and passed${skipped:+ ($skipped skipped)}, but at least $lowest must. Put the missing tests back. Removed on purpose? Then change the number in $LOWEST"
+  else
+    [[ "$ran" -eq "$lowest" ]] || note+=", lowest $lowest"
+    return 0
+  fi
+  echo "$todo"
+  return 1
 }
 
 analysis() {

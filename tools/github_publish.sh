@@ -125,6 +125,9 @@ require_checked_apk() {
   grep -qxF -- "- SHA-256: \`$APK_SHA256\`" "$report" || die "This APK is not the one that was checked. $run"
 }
 
+# check_apk.sh says this too.
+NO_JAVA="apksigner does not start. It needs Java: set JAVA_HOME to your JDK folder (flutter doctor -v shows it)"
+
 # Sets APK_PACKAGE, APK_VERSION, APK_VERSION_CODE, APK_CERT, APK_REPO,
 # APK_BASE_URL, APK_TENANT_ID from the built APK.
 read_apk_identity() {
@@ -139,7 +142,10 @@ read_apk_identity() {
   # Goes into the tag, the asset name and a regex: letters, digits, '.', '-'.
   [[ "$APK_VERSION" =~ ^[0-9A-Za-z.-]+$ ]] || die "Unexpected versionName '$APK_VERSION'."
 
-  certs=$("$APKSIGNER" verify --print-certs "$APK_PATH") || die "apksigner: the APK signature is not valid."
+  if ! certs=$("$APKSIGNER" verify --print-certs "$APK_PATH"); then
+    "$APKSIGNER" --version >/dev/null 2>&1 || die "$NO_JAVA"
+    die "apksigner: the APK signature is not valid."
+  fi
   [[ $(grep -c 'certificate SHA-256 digest' <<<"$certs") -eq 1 ]] || die "Expected exactly one signer."
   APK_CERT=$(grep -m1 'certificate SHA-256 digest' <<<"$certs" | sed -E 's/.*digest: *//; s/[: ]//g' | tr '[:upper:]' '[:lower:]')
   [[ "$APK_CERT" =~ ^[0-9a-f]{64}$ ]] || die "Could not read the signing certificate digest."

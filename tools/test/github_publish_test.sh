@@ -66,6 +66,9 @@ echo "sdkVersion:'21'"
 EOF
   cat >"$T/build-tools/apksigner" <<'EOF'
 #!/usr/bin/env bash
+[[ "${FAKE_SIGNER:-}" != no_java ]] || exit 1
+[[ "$1" != --version ]] || { echo 0.9; exit 0; }
+[[ "${FAKE_SIGNER:-}" != not_valid ]] || { echo "DOES NOT VERIFY"; exit 1; }
 echo "Signer #1 certificate DN: CN=Test"
 echo "Signer #1 certificate SHA-256 digest: $FAKE_CERT"
 [[ -n "${FAKE_SECOND_SIGNER:-}" ]] && echo "Signer #2 certificate SHA-256 digest: $OTHER"
@@ -82,7 +85,7 @@ setup_case() {
   export CALLS="$T/calls" RULES="$T/rules" FIXTURES="$T/fixtures" UPLOADED="$T/uploaded"
   export FAKE_ENV="$T/apk.env" FAKE_PACKAGE=org.egov.app FAKE_VERSION_CODE=115 FAKE_CERT=$CERT OTHER=$OTHER_CERT
   export BUILD_TOOLS="$T/build-tools" FLUTTER="$T/bin/flutter" CONFIRM_REPO=egov/hcm-releases LIVE_POLL_SECONDS=0
-  unset FIRST_RELEASE FAKE_SECOND_SIGNER FAKE_VERSION_NAME FAKE_BUILD_NOW SKIP_BUILD
+  unset FIRST_RELEASE FAKE_SIGNER FAKE_SECOND_SIGNER FAKE_VERSION_NAME FAKE_BUILD_NOW SKIP_BUILD
   export REQUIRED=no LOCK_HOME=no
   : >"$CALLS"
   mkdir -p "$T/repo/tools/release" "$T/repo/apps/health_campaign_field_worker_app/build/app/outputs/flutter-apk" "$FIXTURES"
@@ -970,6 +973,20 @@ test_lock_choice_and_check_lock_written() {
   rm -f "$f"
   STATUS=0 OUTPUT="$ok" CALLS=/dev/null
   check "lock_choice answers, and check_lock_written reads the value as written" "$ok"
+}
+
+# apksigner is a Java program. Without Java it fails in the same way as for a bad signature.
+test_no_java() {
+  setup_case
+  export FAKE_SIGNER=no_java
+  run
+  expect_stop "no Java" "apksigner does not start. It needs Java: set JAVA_HOME to your JDK folder (flutter doctor -v shows it)"
+  ! grep -qF "signature" <<<"$OUTPUT" && check "no Java: no word about the signature" ok ||
+    check "no Java: no word about the signature" bad
+  setup_case
+  export FAKE_SIGNER=not_valid
+  run
+  expect_stop "a bad signature" "apksigner: the APK signature is not valid."
 }
 
 # A server that takes the connection and never answers. The real curl talks to it.

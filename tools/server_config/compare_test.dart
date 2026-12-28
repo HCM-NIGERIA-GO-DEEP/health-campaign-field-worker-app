@@ -362,6 +362,36 @@ Future<void> main() async {
     }
   });
 
+  await test('readRecords: an answer that PowerShell cut', () async {
+    const stop = 'PowerShell cut this file: its deeper parts are missing. '
+        'Save the answer again with the curl command in docs/release/SETUP.md';
+    // Texts of ConvertTo-Json with a depth that is too small. The last one is of PowerShell 7, the others of 5.1.
+    for (final cut in [
+      '@{k=v; n=}',
+      '@{x=1} @{y=2}',
+      'System.Object[]',
+      'System.Collections.Hashtable',
+      r'System.Collections.Generic.Dictionary`2[System.String,System.Object]',
+      'System.Management.Automation.OrderedHashtable',
+    ]) {
+      for (final answer in <Object?>[
+        [record({}, {'flows': cut})],
+        [record({}, {'flows': [{'pages': ['a', cut]}]})],
+        [record(), record({'auditDetails': cut})],
+        [record({'data': cut})],
+        {'mdms': cut},
+        {'ResponseInfo': {'a': cut}, 'mdms': [record()]},
+      ]) {
+        equal((await throwsA<Stop>(() => readRecords(answer))).message, stop, cut);
+      }
+    }
+    for (final fine in ['{{a.b}}', 'a@{b}', '@', '{a}', 'x System.Object[]', 'System', 'System.Object', ' ', '']) {
+      equal(readRecords([record({}, {'flows': fine, fine: 1})]).length, 1, fine);
+    }
+    // A name of the config is not a cut value.
+    equal(readRecords([record({}, {'@{a}': 1})]).length, 1);
+  });
+
   await test('readRecords: what is not a config record is left out, the others stay', () {
     final all = readRecords([
       record({'schemaCode': 'HCM-PROJECT-TYPES.projectTypes'}, {'name': 'other schema'}),

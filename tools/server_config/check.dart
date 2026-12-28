@@ -268,7 +268,8 @@ Future<({String repo, String pin})> _pinOf(Git app, String commit) async {
   if (json case {'repo': final String repo, 'commit': final String pin} when RegExp(r'^[0-9a-f]{40}$').hasMatch(pin)) {
     return (repo: repo, pin: pin);
   }
-  throw const Stop('This app commit does not name a config commit. Take one from 2026-12-22 or later');
+  throw const Stop('This app commit does not name a config commit: it is older than 2026-12-22, or of another branch. '
+      'See "App commit" in docs/release/SETUP.md');
 }
 
 /// In a folder without a repo of its own, git answers for the repo around it.

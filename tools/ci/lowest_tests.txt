@@ -1,0 +1,9 @@
+# The lowest number of tests that must run and pass in each check of check.sh.
+# With fewer tests the check is red: a merge can lose test files, and then all
+# tests that are left still pass. Skipped tests do not count.
+# You added tests? Raise the number by as many. You removed tests on purpose?
+# Lower it. Do it in the same commit.
+CONFIG-RULES 95
+TESTS-APP 365
+# 309, but 3 tests about the age skip themselves on the last day of a month.
+TESTS-PACKAGES 306
