@@ -6,7 +6,7 @@ import 'dart:io';
 import 'package:bloc_test/bloc_test.dart';
 import 'package:digit_downloader/digit_downloader.dart' as downloads;
 import 'package:digit_installer/digit_installer.dart';
-import 'package:digit_ui_components/digit_components.dart' show DigitButton;
+import 'package:digit_ui_components/digit_components.dart' show DigitButton, ToastType;
 import 'package:digit_ui_components/theme/digit_extended_theme.dart';
 import 'package:digit_ui_components/widgets/atoms/digit_tag.dart';
 import 'package:digit_ui_components/widgets/atoms/pop_up_card.dart';
@@ -25,11 +25,11 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sync_service/blocs/sync/sync.dart';
 
 // Installed build 113; the server and tenant every manifest names.
-const _repo = 'owner/hcm-update-test';
 const _server = 'https://uat.example.org/';
 const _tenant = 'ba';
 
@@ -54,6 +54,10 @@ UpdateManifest _requiredRelease(int versionCode, {required int below, bool lockH
       requiredBelowVersionCode: below,
       lockHome: lockHome,
     );
+
+/// [m] published again under the same key, with other content.
+UpdateManifest _with(UpdateManifest m, Map<String, Object?> changes) =>
+    UpdateManifest.fromJson({...m.toJson(), ...changes});
 
 /// What the release server answers next.
 sealed class _Answer {}
@@ -81,6 +85,9 @@ class _FakeDownloader implements downloads.Downloader {
   _FakeDownloader(this.apkPath);
   final String apkPath;
   final started = <String>[];
+
+  /// The address of each start.
+  final urls = <Uri>[];
   final completeTaskIds = <String>{};
   List<downloads.DownloadState>? nextStates;
 
@@ -90,6 +97,7 @@ class _FakeDownloader implements downloads.Downloader {
   @override
   Stream<downloads.DownloadState> start(downloads.DownloadRequest request) {
     started.add(request.taskId);
+    urls.add(request.url);
     if (queued.isNotEmpty) return queued.removeAt(0);
     return Stream.fromIterable(
       nextStates ?? [downloads.DownloadCompleted(apkPath)],
@@ -133,6 +141,12 @@ class _FakePlatform extends DigitInstallerPlatform {
       apkFilePath == null
           ? const PackageIdentity(packageName: 'com.digit.hcm', versionCode: 113, signingCertSha256: null)
           : apkIdentity;
+
+  /// The signing key of the downloaded file; null when it cannot be read.
+  String? fileKey;
+
+  @override
+  Future<String?> getApkSigningCertSha256(String apkFilePath) async => fileKey;
 
   /// "Install unknown apps" for this app.
   bool installPermitted = true;
@@ -211,6 +225,25 @@ class _CancelNotLandedInstaller extends DigitInstaller {
   Future<void> cancelInstall() async {}
 }
 
+/// The phone's folder for app files, answered only when [hold] completes
+/// (when set).
+class _SupportFolder extends PathProviderPlatform {
+  _SupportFolder(this.path);
+  final String path;
+  Completer<void>? hold;
+
+  @override
+  Future<String?> getApplicationSupportPath() async {
+    await hold?.future;
+    return path;
+  }
+}
+
+class _UnreadableFolder extends Fake implements Directory {
+  @override
+  Future<bool> exists() => throw const FileSystemException('unreadable');
+}
+
 class _MockAuthBloc extends MockBloc<AuthEvent, AuthState> implements AuthBloc {}
 
 class _MockSyncBloc extends MockBloc<SyncEvent, SyncState> implements SyncBloc {}
@@ -277,6 +310,7 @@ void main() {
   /// A controller whose start (reading the saved update) may still run.
   AppUpdateController unstarted({
     Duration? stopWaitingAfter,
+    DateTime Function()? now,
     String buildNumber = '113',
     DigitInstaller Function(DigitInstallerConfig, {downloads.Downloader? downloader, http.Client? httpClient})
         newInstaller = DigitInstaller.new,
@@ -308,17 +342,17 @@ void main() {
         buildNumber: buildNumber,
       ),
       isConnected: () => connectionHold?.future.then((_) => connected) ?? Future.value(connected),
-      repo: _repo,
       expectedBaseUrl: _server,
       expectedTenantId: _tenant,
       connectivityChanges: () => connectivity.stream,
       resumeDelays: const [Duration.zero],
       stopWaitingAfter: stopWaitingAfter,
+      now: now,
     );
   }
 
-  Future<AppUpdateController> controller({Duration? stopWaitingAfter}) async {
-    final c = unstarted(stopWaitingAfter: stopWaitingAfter);
+  Future<AppUpdateController> controller({Duration? stopWaitingAfter, DateTime Function()? now}) async {
+    final c = unstarted(stopWaitingAfter: stopWaitingAfter, now: now);
     await c.start();
     return c;
   }
@@ -326,7 +360,7 @@ void main() {
   Future<void> saveUpdate(UpdateManifest manifest) async {
     SharedPreferences.setMockInitialValues({
       AppUpdateController.savedUpdateKey:
-          encodeSavedUpdate(repo: _repo, manifest: manifest),
+          encodeSavedUpdate(manifest: manifest),
     });
   }
 
@@ -336,6 +370,20 @@ void main() {
     if (raw == null) return null;
     return ((jsonDecode(raw) as Map)['manifest'] as Map)['version'] as String;
   }
+
+  Future<String?> savedRaw() async =>
+      (await SharedPreferences.getInstance()).getString(AppUpdateController.savedUpdateKey);
+
+  /// [field] of the saved release.
+  Future<Object?> saved(String field) async =>
+      ((jsonDecode((await savedRaw())!) as Map)['manifest'] as Map)[field];
+
+  /// Everything a worker sees or that lasts. The same state object, not only
+  /// the same kind.
+  Future<List<Object?>> all(AppUpdateController c) async => [
+        c.state, c.manifest, c.isVisible, c.homeLock.value, c.requiredNow, c.fromSaved, c.savedFileReady,
+        c.updateRequested, c.readyToContinue, await savedRaw(),
+      ];
 
   Future<ActionResult> tap(AppUpdateController c, UpdateAction action,
           {int pending = 0, UpdateManifest? shownAtTap}) =>
@@ -408,6 +456,28 @@ void main() {
       expect(c.isVisible, isTrue);
       expect(c.fromSaved, isTrue);
     });
+
+    test('a saved release for another server or tenant is not offered', () async {
+      for (final (field, other) in [('baseUrl', 'https://prod.example.org/'), ('tenantId', 'kb')]) {
+        await saveUpdate(UpdateManifest.fromJson({..._release(116).toJson(), field: other}));
+        connected = false;
+        final c = await controller();
+        expect(c.isVisible, isFalse, reason: field);
+        expect(await savedVersion(), isNull, reason: field);
+      }
+    });
+
+    test('a saved release that this phone refused is not offered, and locks nothing', () async {
+      final locking = _requiredRelease(116, below: 116, lockHome: true);
+      SharedPreferences.setMockInitialValues({
+        AppUpdateController.savedUpdateKey: encodeSavedUpdate(manifest: locking),
+        AppUpdateController.refusalKey: encodeRefusal(manifestKey(locking),
+            const IdentityMismatch(field: IdentityField.packageName, expected: 'a', actual: 'b')),
+      });
+      connected = false;
+      final c = await controller();
+      expect([c.isVisible, c.homeLock.value, await savedRaw()], [false, false, null]);
+    });
   });
 
   group('a tap online asks the server first', () {
@@ -447,14 +517,15 @@ void main() {
       expect(downloader.started, isEmpty);
     });
 
-    test('no release found (404): hides the card and forgets it', () async {
+    test('no release found (404): keeps the card and the saved copy, downloads nothing', () async {
       await saveUpdate(_release(116));
       answer = _Status(404);
       final c = await controller();
 
       expect((await tap(c, UpdateAction.download)).outcome, UpdateOutcome.notFound);
-      expect(c.isVisible, isFalse);
-      expect(await savedVersion(), isNull);
+      expect(c.isVisible, isTrue);
+      expect(await savedVersion(), '2.2.116');
+      expect(downloader.started, isEmpty);
     });
 
     test('connection drops during the check: keeps the card, does nothing', () async {
@@ -467,12 +538,13 @@ void main() {
       expect(downloader.started, isEmpty);
     });
 
-    test('an older answer (GitHub lag) keeps a confirmed card and does nothing', () async {
+    test('an older release: shows it, downloads nothing', () async {
       final c = await confirmedCard(_release(116));
       answer = _Offers(_release(115));
 
       expect((await tap(c, UpdateAction.download)).outcome, UpdateOutcome.older);
-      expect((c.state as UpdateAvailable).manifest.versionCode, 116);
+      expect((c.state as UpdateAvailable).manifest.versionCode, 115);
+      expect(await savedVersion(), '2.2.115');
       expect(downloader.started, isEmpty);
     });
 
@@ -804,6 +876,205 @@ void main() {
     });
   });
 
+  group('a background look for the finished file', () {
+    /// What the card was told, in order.
+    late List<UpdateState> told;
+
+    /// After a restart with the finished file: the first check finds the
+    /// release again, and the card looks for its file.
+    Future<AppUpdateController> looked({
+      DigitInstaller Function(DigitInstallerConfig, {downloads.Downloader? downloader, http.Client? httpClient})
+          newInstaller = DigitInstaller.new,
+    }) async {
+      await saveUpdate(_release(116));
+      downloader.completeTaskIds.add(DigitInstaller.taskIdFor(_release(116)));
+      final c = unstarted(newInstaller: newInstaller);
+      await c.start();
+      expect(c.savedFileReady, isTrue);
+      told = [];
+      c.addListener(() => told.add(c.state));
+      expect(await c.checkForUpdate(), UpdateOutcome.done);
+      await settle();
+      return c;
+    }
+
+    test('no link: the card stays, and a tap shows the failure', () async {
+      final c = await looked(
+        newInstaller: (config, {downloader, httpClient}) => DigitInstaller(
+          DigitInstallerConfig(
+            manifestUrl: config.manifestUrl,
+            expectedBaseUrl: _server,
+            expectedTenantId: _tenant,
+            downloadUrlResolver: (_, __) async => throw const NetworkFailure('no link', null, 404),
+          ),
+          downloader: downloader,
+          httpClient: httpClient,
+        ),
+      );
+      expect([c.state, c.busy, c.savedFileReady], [isA<UpdateAvailable>(), isFalse, isTrue]);
+      expect(told.last, same(c.state), reason: 'the card does not stay on "Preparing download"');
+      expect(told.whereType<UpdateFailed>(), isEmpty);
+      expect(downloader.started, isEmpty);
+
+      expect((await tap(c, UpdateAction.update)).outcome, UpdateOutcome.done);
+      await settle();
+      expect(c.state, isA<UpdateFailed>());
+      expect((await tap(c, UpdateAction.retry)).outcome, UpdateOutcome.done, reason: 'not stuck');
+    });
+
+    test('the storage refuses the first request: the card stays', () async {
+      downloader.nextStates = [
+        const downloads.DownloadStarting(),
+        const downloads.DownloadFailed(
+            downloads.DownloadNetworkFailure('Unexpected status 403 for ranged request')),
+      ];
+      final c = await looked();
+      expect(downloader.started, hasLength(1));
+      expect((c.state as UpdateAvailable).manifest.versionCode, 116);
+      downloader.nextStates = null;
+      expect((await tap(c, UpdateAction.install)).outcome, UpdateOutcome.done);
+      expect(platform.installs, 1);
+    });
+
+    test('a file that this phone refuses is shown', () async {
+      platform.apkIdentity =
+          const PackageIdentity(packageName: 'org.other.app', versionCode: 116, signingCertSha256: null);
+      final c = await looked();
+      await until(() => c.isRefused);
+    });
+
+    test('a transfer that began and then stopped is shown', () async {
+      downloader.nextStates = [
+        const downloads.DownloadStarting(),
+        const downloads.DownloadInProgress(downloads.DownloadProgress(
+            bytesReceived: 10, totalBytes: 100, bytesPerSecond: 1, chunksTotal: 1, chunksCompleted: 0)),
+        const downloads.DownloadStarting(),
+        const downloads.DownloadFailed(downloads.DownloadNetworkFailure('reset')),
+      ];
+      final c = await looked();
+      expect(c.state, isA<UpdateFailed>());
+      expect(c.isVisible, isTrue);
+    });
+  });
+
+  group('how often a sync tick checks', () {
+    late DateTime clock;
+    late AppUpdateController c;
+
+    /// Requests that a tick makes [minutes] after the last one.
+    Future<int> tickAfter(int minutes) async {
+      clock = clock.add(Duration(minutes: minutes));
+      final before = requests;
+      c.onServiceRunning({'enablesManualSync': false});
+      await settle();
+      return requests - before;
+    }
+
+    Future<void> start(UpdateManifest offered) async {
+      clock = DateTime(2026, 1, 1, 8);
+      answer = _Offers(offered);
+      c = await controller(now: () => clock);
+      await c.checkForUpdate();
+      await settle();
+    }
+
+    test('nothing shown: the number of the record, 10 when it has none', () async {
+      await start(_release(113));
+      expect([await tickAfter(0), await tickAfter(9), await tickAfter(1)], [1, 0, 1]);
+      c.setCheckInterval(60);
+      expect([await tickAfter(59), await tickAfter(1)], [0, 1]);
+      c.setCheckInterval(null);
+      expect(await tickAfter(10), 1);
+    });
+
+    test('Home locked: 10 minutes, whatever the record says; after the lock the number of the record', () async {
+      await start(_requiredRelease(116, below: 116, lockHome: true));
+      c.setCheckInterval(120);
+      expect([await tickAfter(0), await tickAfter(9), await tickAfter(1)], [1, 0, 1]);
+
+      answer = _Offers(_release(113));
+      expect(await tickAfter(10), 1);
+      expect(c.homeLock.value, isFalse);
+      expect([await tickAfter(119), await tickAfter(1)], [0, 1]);
+    });
+
+    test('the clock is set back a day: the next tick checks, and the count starts from there', () async {
+      await start(_release(113));
+      c.setCheckInterval(60);
+      expect(await tickAfter(0), 1);
+      expect([await tickAfter(-24 * 60), await tickAfter(59), await tickAfter(1)], [1, 0, 1]);
+    });
+
+    test('a tick without internet does not count', () async {
+      await start(_release(113));
+      c.setCheckInterval(120);
+      expect(await tickAfter(0), 1);
+      connected = false;
+      expect(await tickAfter(120), 0);
+      connected = true;
+      expect(await tickAfter(1), 1);
+    });
+
+    test('a tick that the server did not answer counts', () async {
+      await start(_release(113));
+      answer = _Status(503);
+      expect([await tickAfter(0), await tickAfter(9), await tickAfter(1)], [1, 0, 1]);
+    });
+  });
+
+  test('not on Android: the updater never starts, and a check does nothing', () async {
+    expect(AppUpdateController.isSupported, isFalse, reason: 'this test runs on a computer');
+    expect(await AppUpdateController.instance.checkForUpdate(), UpdateOutcome.skipped);
+    expect(AppUpdateController.instance.installer, isNull);
+  });
+
+  group('files of earlier updates, at start', () {
+    late _SupportFolder folder;
+    setUp(() {
+      final original = PathProviderPlatform.instance;
+      PathProviderPlatform.instance = folder = _SupportFolder(tempDir.path);
+      addTearDown(() => PathProviderPlatform.instance = original);
+    });
+
+    File file(String path) => File('${tempDir.path}/$path')..createSync(recursive: true);
+
+    test('the old download folder goes, the files of today stay', () async {
+      final old = file('app_flutter/digit_downloader/a');
+      final today = file('digit_downloader/b');
+      await (await controller()).deleteStaleDownloads();
+      expect([old.existsSync(), today.existsSync()], [false, true]);
+    });
+
+    test('the folder of today cannot be read: the old one still goes', () async {
+      final old = file('app_flutter/digit_downloader/a');
+      final c = await controller();
+      await IOOverrides.runZoned(
+        c.deleteStaleDownloads,
+        createDirectory: (path) => path.endsWith('digit_downloader') && !path.contains('app_flutter')
+            ? _UnreadableFolder()
+            : Zone.root.run(() => Directory(path)),
+      );
+      expect(old.existsSync(), isFalse);
+    });
+
+    test('the file of the saved release stays, also when a check confirms the release meanwhile', () async {
+      final anHourAgo = DateTime.now().subtract(const Duration(hours: 1));
+      final [kept, stale] = [
+        for (final m in [_release(116), _release(115)])
+          file('digit_downloader/${DigitInstaller.taskIdFor(m)}')..setLastModifiedSync(anHourAgo),
+      ];
+      await saveUpdate(_release(116));
+      final c = await controller();
+      folder.hold = Completer<void>();
+      final deleting = c.deleteStaleDownloads();
+      await c.checkForUpdate();
+      expect(c.fromSaved, isFalse);
+      folder.hold!.complete();
+      await deleting;
+      expect([kept.existsSync(), stale.existsSync()], [true, false]);
+    });
+  });
+
   group('refused releases', () {
     test('a release refused after download is not offered again after a restart', () async {
       final c = await confirmedCard(_release(116));
@@ -828,6 +1099,27 @@ void main() {
       expect(restarted.isRefused, isTrue);
       expect(restarted.isVisible, isTrue);
       expect(downloader.started.length, startsBefore);
+    });
+
+    // The refused card has no button for this. A tap made just before the
+    // card changed can still come through.
+    test('offered after another release: a download on its card is for it, not for the other one', () async {
+      for (final action in [UpdateAction.update, UpdateAction.download, UpdateAction.retry, UpdateAction.install]) {
+        SharedPreferences.setMockInitialValues({
+          AppUpdateController.refusalKey: encodeRefusal(manifestKey(_release(117)),
+              const IdentityMismatch(field: IdentityField.packageName, expected: 'a', actual: 'b')),
+        });
+        final c = await confirmedCard(_release(116));
+        answer = _Offers(_release(117));
+        await c.checkNow();
+        expect([c.isRefused, c.manifest!.versionCode], [true, 117]);
+
+        downloader.started.clear();
+        await tap(c, action);
+        await settle();
+        expect([downloader.started.single, c.manifest!.versionCode, await savedVersion()],
+            [DigitInstaller.taskIdFor(_release(117)), 117, '2.2.117'], reason: '$action');
+      }
     });
   });
 
@@ -932,6 +1224,35 @@ void main() {
         'The downloaded file does not match the published update, so it was deleted. '
         'Tap Try again to download it again. If this happens again, tell the team that publishes updates.',
       );
+    });
+
+    test('a failed download: the connection is named only when the server gave no answer', () {
+      const noFile = 'The update file cannot be reached on the server. Try again later. If this happens again, '
+          'tell the team that publishes updates.';
+      const offline = 'The internet connection was lost. Tap Try again to continue the download from where it stopped.';
+      for (final (reason, text) in [
+        (const NetworkFailure('Unexpected status 404 for ranged request'), noFile),
+        (const NetworkFailure('Unexpected status 403 for ranged request'), noFile),
+        (const NetworkFailure('Unexpected status 503 for ranged request'), noFile),
+        (const NetworkFailure('no link', null, 400), noFile),
+        (const NetworkFailure('The answer names no usable file size'), noFile),
+        (const ManifestParseFailure('No usable download link'), noFile),
+        (const NetworkFailure('Connection refused'), offline),
+        (const NetworkFailure('Network error (SocketTimeoutException)'), offline),
+        // The sign-in page of a wifi: the connection it is.
+        (const NetworkFailure('The server sent a web page instead of the file'), offline),
+      ]) {
+        expect(updateFailureMessage(reason), text, reason: '$reason');
+      }
+      // The words of both download engines, which the card looks for.
+      for (final engine in [
+        'lib/src/engine/ranged_answer.dart',
+        'android/src/main/kotlin/com/egov/digit_downloader/BackgroundDownloadService.kt',
+      ]) {
+        final code = File('../../packages/digit_downloader/$engine').readAsStringSync();
+        expect(code, contains("The answer names no usable file size"), reason: engine);
+        expect(code, contains('Unexpected status '), reason: engine);
+      }
     });
 
     test('card text for an Android refusal names Android and its reason', () {
@@ -1168,6 +1489,16 @@ void main() {
       expect(c.readyToContinue, isTrue);
     });
 
+    test('"Install unknown apps" off, then on again: Try again downloads', () async {
+      final c = await confirmedCard(_release(116));
+      platform.installPermitted = false;
+      expect((await update(c)).outcome, UpdateOutcome.permissionNeeded);
+      platform.installPermitted = true;
+      expect((await update(c, action: UpdateAction.retry)).outcome, UpdateOutcome.done);
+      await settle();
+      expect(c.state, isA<UpdateVerified>());
+    });
+
     test('a dropped download continues by itself when online, then waits for Home', () async {
       final c = await confirmedCard(_release(116));
       downloader.queued.add(Stream.fromIterable([progressAt(10), dropped]));
@@ -1235,6 +1566,46 @@ void main() {
         await settle();
       }
       expect(downloader.started, hasLength(5));
+      expect(c.readyToContinue, isTrue);
+    });
+
+    test('restarts that each stop at the same byte: only 3 of them', () async {
+      final c = await confirmedCard(_release(116));
+      for (var i = 0; i < 6; i++) {
+        downloader.queued.add(Stream.fromIterable([progressAt(10), dropped]));
+      }
+
+      await update(c);
+      for (var i = 0; i < 10; i++) {
+        await settle();
+      }
+      expect(downloader.started, hasLength(4), reason: 'the first try and 3 restarts');
+      expect([c.resumingByItself, c.readyToContinue, c.state], [false, false, isA<UpdateFailed>()]);
+    });
+
+    test('restarts that each begin at zero and never get past the first stop: only 3 of them', () async {
+      final c = await confirmedCard(_release(116));
+      for (final bytes in [10, 6, 8, 6, 8, 6]) {
+        downloader.queued.add(Stream.fromIterable([progressAt(bytes), dropped]));
+      }
+
+      await update(c);
+      for (var i = 0; i < 10; i++) {
+        await settle();
+      }
+      expect(downloader.started, hasLength(4), reason: 'the first try and 3 restarts');
+      expect([c.resumingByItself, c.readyToContinue, c.state], [false, false, isA<UpdateFailed>()]);
+
+      // A new tap counts from zero again: these all get more bytes.
+      downloader.queued.clear();
+      for (final bytes in [2, 4, 6, 8]) {
+        downloader.queued.add(Stream.fromIterable([progressAt(bytes), dropped]));
+      }
+      await update(c);
+      for (var i = 0; i < 8; i++) {
+        await settle();
+      }
+      expect(downloader.started, hasLength(4 + 5));
       expect(c.readyToContinue, isTrue);
     });
 
@@ -2301,6 +2672,7 @@ void main() {
       test('"Install now" on a file not checked yet counts first, restarts after a drop, and the card installs',
           () async {
         await saveUpdate(release);
+        answer = _Offers(release);
         downloader.completeTaskIds.add(DigitInstaller.taskIdFor(release));
         final c = await controller();
         expect(c.savedFileReady, isTrue);
@@ -2324,25 +2696,27 @@ void main() {
         expect(platform.installs, 1);
       });
 
-      test('a one-tap update that turns out to be required when verified loses its request', () async {
-        // Found earlier as a normal release; the server now marks the same file required.
-        await saveUpdate(_release(116));
-        answer = _Offers(release);
-        final c = await controller();
-        expect(c.requiredNow, isFalse);
-
+      test('a one-tap update that becomes required while it downloads stops at its install step', () async {
+        final c = await confirmedCard(_release(116));
+        final feed = StreamController<downloads.DownloadState>();
+        downloader.queued.add(feed.stream);
         expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.done);
+        feed.add(progressAt(10));
+        await settle();
+        answer = _Offers(release);
+        expect(await c.checkNow(), UpdateOutcome.busy, reason: 'a running download is never interrupted');
+        feed.add(downloads.DownloadCompleted(apkPath));
+        await feed.close();
         await settle();
         expect(c.blocked, isFalse);
-        expect(c.requiredNow, isTrue, reason: 'the verified file carries the number');
+        expect(c.requiredNow, isFalse, reason: 'no answer was read since');
         expect(c.readyToContinue, isTrue);
         final before = requests;
-        final busySeen = <bool>[];
-        c.addListener(() => busySeen.add(c.busy));
 
-        expect(await act(c, UpdateAction.continueUpdate), skipped);
-        expect(busySeen, [false], reason: 'told once, and never shown as "checking"');
-        expect(requests, before);
+        expect(await act(c, UpdateAction.continueUpdate), (outcome: UpdateOutcome.becameRequired, pending: null));
+        expect(requests, before + 1);
+        expect(c.requiredNow, isTrue);
+        expect(c.blocked, isFalse);
         expect(c.updateRequested, isFalse);
         expect(c.readyToContinue, isFalse, reason: "the card's timer stops asking");
         expect(platform.installs, 0);
@@ -2357,7 +2731,7 @@ void main() {
           'nothing installs, and the next tap is the required update', () async {
         // Found earlier as a normal release, with its file on the phone; the
         // server now marks the same file required. The number arrives with
-        // the file check, inside the tap.
+        // the server's answer, inside the tap.
         await saveUpdate(_release(116));
         downloader.completeTaskIds.add(DigitInstaller.taskIdFor(release));
         answer = _Offers(release);
@@ -2372,19 +2746,25 @@ void main() {
         expect(platform.installs, 0, reason: 'a required update installs only under its block');
         expect(blockedSeen, isNot(contains(true)), reason: 'the block starts at a tap, not half-way through one');
         expect(c.busy, isFalse);
-        expect(c.state, isA<UpdateVerified>());
+        expect(c.state, isA<UpdateAvailable>());
+        expect(downloader.started, isEmpty, reason: 'it stops before the file check');
         expect(c.requiredNow, isTrue, reason: 'the card now shows it as required');
 
         // The next tap is a required update from its first step.
         expect(await act(c, UpdateAction.install, pending: 2), (outcome: UpdateOutcome.recordsWaiting, pending: 2));
         expect(platform.installs, 0);
+        expect((await act(c, UpdateAction.install)).outcome, UpdateOutcome.done);
+        await settle();
+        expect(c.readyToContinue, isTrue);
+        expect(c.blocked, isTrue);
+        expect(platform.installs, 0, reason: 'the card starts the install step');
         platform.installEvents = StreamController<InstallProgressEvent>();
-        final second = act(c, UpdateAction.install);
+        final step = act(c, UpdateAction.continueUpdate);
         await until(() => platform.installs == 1);
         expect(c.blocked, isTrue);
         platform.installEvents!.add(const InstallSucceeded());
         await platform.installEvents!.close();
-        expect((await second).outcome, UpdateOutcome.done);
+        expect((await step).outcome, UpdateOutcome.done);
       });
 
       test('"Install now" on a saved copy with no number installs when the server\'s copy has none either',
@@ -2401,15 +2781,15 @@ void main() {
 
       test('the install step needs a count of 0, whatever an older request agreed to', () async {
         // A normal one-tap update whose worker agreed to 3 unsynced records;
-        // the verified file then turns out to be required.
-        await saveUpdate(_release(116));
-        answer = _Offers(release);
-        final c = await controller();
+        // with the file verified, a check in the menu finds it required.
+        final c = await confirmedCard(_release(116));
         expect((await act(c, UpdateAction.update, pending: 3)).outcome, UpdateOutcome.recordsWaiting);
         final anyway = await c.runAction(UpdateAction.updateAnyway,
             pendingRecords: () async => 3, userId: amit, agreedPending: 3);
         expect(anyway.outcome, UpdateOutcome.done);
         await settle();
+        answer = _Offers(release);
+        expect(await c.checkNow(), UpdateOutcome.done);
         expect(c.requiredNow, isTrue);
         expect(c.readyToContinue, isTrue);
 
@@ -2546,16 +2926,17 @@ void main() {
         expect(c.canStopWaiting, isFalse, reason: 'checking -> preparing is progress');
       }));
 
-      test('preparing with no state yet: offered, and nothing else changes when it ends the run', () async {
+      test('preparing with no report from the downloader: "Stop waiting" sets a failure', () async {
         final c = await card(stopWaitingAfter: quiet);
         downloader.queued.add(StreamController<downloads.DownloadState>().stream);
         await act(c, UpdateAction.update);
         expect(c.requiredPhase, RequiredPhase.preparing);
-        final before = c.state;
         await until(() => c.canStopWaiting);
         c.stopWaitingForInstall();
         expect(c.blocked, isFalse);
-        expect(c.state, same(before), reason: 'no failure: nothing reported a start');
+        final failed = c.state;
+        expect(failed, isA<UpdateFailed>(), reason: 'the installer says "initializing" at once');
+        expect(((failed as UpdateFailed).reason as UnknownFailure).error, 'No progress for 5 minutes');
       });
 
       test('preparing after the start reported: "Stop waiting" sets a failure, so the card is not left busy',
@@ -2659,6 +3040,44 @@ void main() {
         expect(platform.opened, isEmpty);
       }));
 
+      test(
+          'during the copy, and the check of the tap lifted the requirement: '
+          'a confirmation that arrives later is dropped', () => byHand(() async {
+        final c = await card(stopWaitingAfter: quiet);
+        answer = _Offers(_release(116));
+        expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.done);
+        await settle();
+        expect([c.requiredNow, c.blocked, c.readyToContinue], [false, true, true]);
+        platform.installEvents = StreamController<InstallProgressEvent>();
+        final step = act(c, UpdateAction.continueUpdate);
+        await until(() => platform.installs == 1);
+        platform.installEvents!.add(const InstallProgress(0.2));
+        await settle();
+        timeUp(c);
+        c.stopWaitingForInstall();
+        expect(c.blocked, isFalse);
+
+        platform.installEvents!.add(const InstallWaitingForUser(7));
+        await until(() => platform.abandoned.isNotEmpty);
+        expect(platform.abandoned, [7]);
+        await step;
+        expect(c.state, isA<UpdateVerified>());
+        expect(c.busy, isFalse);
+        expect(platform.opened, isEmpty);
+
+        // That install is over: the next one is a normal update's, and its
+        // wait on the Android screen is left alone.
+        platform.installEvents = StreamController<InstallProgressEvent>();
+        unawaited(act(c, UpdateAction.install));
+        await until(() => platform.installs == 2);
+        platform.installEvents!.add(const InstallWaitingForUser(8));
+        await until(() => c.state is UpdateInstalling);
+        await settle();
+        expect(platform.abandoned, [7]);
+        await c.openInstallConfirmation();
+        expect(platform.opened, [8]);
+      }));
+
       test('on the Android screen: the install that waits is dropped', () async {
         final (c, step) = await onAndroidScreen(stopWaitingAfter: quiet);
         await until(() => c.canStopWaiting);
@@ -2695,6 +3114,139 @@ void main() {
         expect(platform.abandoned, isEmpty);
         await c.openInstallConfirmation();
         expect(platform.opened, [7]);
+      });
+    });
+
+    group('an old download ends after "Stop waiting"', () {
+      final locking = _requiredRelease(116, below: 116, lockHome: true);
+      final retired = _with(locking, {'versionCode': 0});
+
+      /// Home is locked, and the worker stopped waiting for a download that
+      /// said nothing. It still runs: the feed sends the rest of it.
+      Future<(AppUpdateController, StreamController<downloads.DownloadState>)> stoppedWaiting() async {
+        answer = _Offers(locking);
+        final c = await controller(stopWaitingAfter: const Duration(milliseconds: 150));
+        await c.checkForUpdate();
+        await settle();
+        final feed = StreamController<downloads.DownloadState>();
+        downloader.queued.add(feed.stream);
+        await act(c, UpdateAction.update);
+        await until(() => c.canStopWaiting);
+        c.stopWaitingForInstall();
+        expect(c.homeLock.value, isTrue);
+        return (c, feed);
+      }
+
+      Future<void> end(StreamController<downloads.DownloadState> feed) async {
+        feed
+          ..add(progressAt(50))
+          ..add(downloads.DownloadCompleted(apkPath));
+        await feed.close();
+        await settle();
+      }
+
+      for (final (name, next, visible) in [
+        ('the lock was lifted', _release(116), true),
+        ('the release was retired', retired, false),
+        ('another release is offered', _release(117), true),
+      ]) {
+        test('$name: Home stays open', () async {
+          final (c, feed) = await stoppedWaiting();
+          answer = _Offers(next);
+          await c.checkNow();
+          expect(c.homeLock.value, isFalse);
+
+          await end(feed);
+          expect([c.homeLock.value, c.isVisible, c.busy], [false, visible, false]);
+          expect(c.manifest!.lockHome, next.versionCode == 0);
+          if (visible) expect([await savedVersion(), await saved('lockHome')], [next.version, null]);
+          if (!visible) expect(await savedRaw(), isNull);
+          if (next.versionCode == 116) expect((c.state as UpdateVerified).manifest.lockHome, isFalse);
+          if (next.versionCode == 117) expect(c.state, isA<UpdateAvailable>());
+        });
+      }
+
+      test('the release was retired, then a record of another server came: Home stays open', () async {
+        final (c, feed) = await stoppedWaiting();
+        answer = _Offers(retired);
+        await c.checkNow();
+        answer = _Offers(_with(locking, {'baseUrl': 'https://other.example.org/'}));
+        expect(await c.checkNow(), UpdateOutcome.refused);
+        expect([c.state, c.isVisible], [isA<UpdateFailed>(), isFalse]);
+
+        await end(feed);
+        expect([c.homeLock.value, c.isVisible, await savedRaw()], [false, false, null]);
+      });
+
+      test('a release that this phone refused before is offered: it stays refused, and Home stays open', () async {
+        SharedPreferences.setMockInitialValues({
+          AppUpdateController.refusalKey: encodeRefusal(manifestKey(_release(117)),
+              const IdentityMismatch(field: IdentityField.packageName, expected: 'a', actual: 'b')),
+        });
+        final (c, feed) = await stoppedWaiting();
+        answer = _Offers(_release(117));
+        await c.checkNow();
+        expect([c.isRefused, c.homeLock.value], [true, false]);
+
+        await end(feed);
+        expect([c.isRefused, c.manifest!.versionCode, c.homeLock.value], [true, 117, false]);
+        expect(await savedRaw(), isNull);
+      });
+
+      test('another release, then the first one again: the card does not say "cancelled"', () async {
+        final (c, feed) = await stoppedWaiting();
+        for (final next in [_release(117), locking]) {
+          answer = _Offers(next);
+          await c.checkNow();
+        }
+        expect([c.manifest!.versionCode, c.homeLock.value], [116, true]);
+
+        await end(feed);
+        expect([c.state, c.homeLock.value], [isA<UpdateAvailable>(), true]);
+      });
+
+      test('a retire that was taken back: it is the release on the card, so its file is ready', () async {
+        final (c, feed) = await stoppedWaiting();
+        for (final next in [retired, locking]) {
+          answer = _Offers(next);
+          await c.checkNow();
+        }
+        expect([c.state, c.homeLock.value], [isA<UpdateAvailable>(), true]);
+
+        await end(feed);
+        expect([c.state, c.homeLock.value], [isA<UpdateVerified>(), true]);
+      });
+
+      test('a second try installed the update meanwhile: the card does not come back', () async {
+        final (c, feed) = await stoppedWaiting();
+        await act(c, UpdateAction.retry);
+        await until(() => c.readyToContinue);
+        await act(c, UpdateAction.continueUpdate);
+        expect([c.state, c.isVisible], [isA<UpdateInstalled>(), isFalse]);
+
+        await end(feed);
+        expect([c.state, c.isVisible, c.homeLock.value], [isA<UpdateInstalled>(), isFalse, isTrue]);
+      });
+
+      test('Android refused the file of a second try meanwhile: it stays refused, and Home stays open', () async {
+        final (c, feed) = await stoppedWaiting();
+        await act(c, UpdateAction.retry);
+        await until(() => c.readyToContinue);
+        platform.installEvents = StreamController<InstallProgressEvent>()
+          ..add(const InstallFailed(userCancelled: false, nativeStatusCode: 5, message: 'another key'))
+          ..close();
+        await act(c, UpdateAction.continueUpdate);
+        expect([c.isRefused, c.homeLock.value], [true, false]);
+
+        await end(feed);
+        expect([c.isRefused, c.homeLock.value, await savedRaw()], [true, false, null]);
+      });
+
+      test('the same release: the file is ready, as before', () async {
+        final (c, feed) = await stoppedWaiting();
+        await end(feed);
+        expect([c.state, c.homeLock.value, platform.installs], [isA<UpdateVerified>(), true, 0]);
+        expect(await saved('lockHome'), isTrue);
       });
     });
 
@@ -2751,16 +3303,18 @@ void main() {
         expect(c.homeLock.value, isFalse);
       });
 
-      test('a 404 or an "up to date" answer ends the lock (ruling P4)', () async {
+      test('a 404 keeps the lock', () async {
         final c = await lockedCard();
         answer = _Status(404);
         await c.checkNow();
-        expect(c.homeLock.value, isFalse, reason: '404');
+        expect(c.homeLock.value, isTrue);
+      });
 
-        final d = await lockedCard();
+      test('an "up to date" answer ends the lock', () async {
+        final c = await lockedCard();
         answer = _Offers(_release(113));
-        await d.checkNow();
-        expect(d.homeLock.value, isFalse, reason: 'up to date');
+        await c.checkNow();
+        expect(c.homeLock.value, isFalse);
       });
 
       test('a release refused after download ends the lock', () async {
@@ -2770,6 +3324,180 @@ void main() {
         await act(c, UpdateAction.update);
         await until(() => c.isRefused);
         expect(c.homeLock.value, isFalse);
+      });
+
+      // The file is ours, but the record names another key: no download can
+      // ever pass, so Home must not wait for it.
+      test('a record with a wrong signing key is a refusal: no lock, not offered again after a restart', () async {
+        final wrongKey = _with(locking, {'signingCertSha256': 'aa'});
+        platform.apkIdentity = const PackageIdentity(
+            packageName: 'com.digit.hcm', versionCode: 116, signingCertSha256: null,
+            env: {'BASE_URL': _server, 'TENANT_ID': _tenant});
+        platform.fileKey = 'bb';
+        await saveUpdate(wrongKey);
+        answer = _Offers(wrongKey);
+        final c = await controller();
+        expect(c.homeLock.value, isTrue);
+        await act(c, UpdateAction.update);
+        await until(() => c.state is UpdateFailed);
+        await settle();
+        final reason = (c.state as UpdateFailed).reason as IdentityMismatch;
+        expect([reason.field, reason.expected, reason.actual], [IdentityField.signingCert, 'aa', 'bb']);
+        expect([c.isRefused, c.homeLock.value, await savedRaw()], [true, false, null]);
+        expect(updateFailureMessage(reason), startsWith('It is signed with another key than expected. Tell the team'));
+
+        final prefs = await SharedPreferences.getInstance();
+        SharedPreferences.setMockInitialValues({for (final k in prefs.getKeys()) k: prefs.get(k)!});
+        final starts = downloader.started.length;
+        final restarted = await controller();
+        await restarted.checkForUpdate();
+        expect([restarted.isRefused, restarted.homeLock.value, downloader.started.length], [true, false, starts]);
+      });
+
+      // The APK was right all the time, so the correction must reach the
+      // phones that refused it.
+      for (final (name, corrected) in [('takes the key away', null), ('names the right key', 'bb')]) {
+        for (final restart in [false, true]) {
+          test('the publisher $name: offered and locked again${restart ? ', also after a restart' : ''}', () async {
+            final wrongKey = _with(locking, {'signingCertSha256': 'aa'});
+            platform.apkIdentity = const PackageIdentity(
+                packageName: 'com.digit.hcm', versionCode: 116, signingCertSha256: null,
+                env: {'BASE_URL': _server, 'TENANT_ID': _tenant});
+            platform.fileKey = 'bb';
+            await saveUpdate(wrongKey);
+            answer = _Offers(wrongKey);
+            var c = await controller();
+            Future<void> restarted() async {
+              final prefs = await SharedPreferences.getInstance();
+              SharedPreferences.setMockInitialValues({for (final k in prefs.getKeys()) k: prefs.get(k)!});
+              c = await controller();
+            }
+
+            await act(c, UpdateAction.update);
+            await until(() => c.isRefused);
+            await settle();
+            // Another text with the same wrong key: nothing to try again.
+            answer = _Offers(_with(wrongKey, {'releaseNotes': 'New text'}));
+            await c.checkNow();
+            await settle();
+            expect([c.isRefused, c.homeLock.value], [true, false]);
+
+            final right = _with(locking, {'signingCertSha256': corrected});
+            answer = _Offers(right);
+            if (restart) await restarted();
+            await c.checkNow();
+            await settle();
+            expect([c.isRefused, c.homeLock.value, c.requiredNow], [false, true, true]);
+
+            // The correction is saved: an offline start still offers it.
+            answer = _Drops();
+            await restarted();
+            expect([c.isRefused, c.homeLock.value, c.manifest?.signingCertSha256], [false, true, corrected]);
+
+            // The wrong key again: refused without another download.
+            final starts = downloader.started.length;
+            answer = _Offers(wrongKey);
+            await c.checkNow();
+            await settle();
+            expect([c.isRefused, c.homeLock.value, downloader.started.length], [true, false, starts]);
+
+            answer = _Offers(right);
+            await c.checkNow();
+            await settle();
+            await act(c, UpdateAction.update);
+            await until(() => c.state is UpdateVerified);
+            expect(c.isRefused, isFalse);
+          });
+        }
+      }
+
+      test('the record is corrected while the old download still runs: its end is no refusal of the new one', () async {
+        platform.apkIdentity = const PackageIdentity(
+            packageName: 'com.digit.hcm', versionCode: 116, signingCertSha256: null,
+            env: {'BASE_URL': _server, 'TENANT_ID': _tenant});
+        platform.fileKey = 'bb';
+        SharedPreferences.setMockInitialValues({});
+        answer = _Offers(_with(locking, {'signingCertSha256': 'aa'}));
+        final c = await controller(stopWaitingAfter: const Duration(milliseconds: 150));
+        await c.checkForUpdate();
+        await settle();
+        final feed = StreamController<downloads.DownloadState>();
+        downloader.queued.add(feed.stream);
+        await act(c, UpdateAction.update);
+        await until(() => c.canStopWaiting);
+        c.stopWaitingForInstall();
+        answer = _Offers(locking);
+        await c.checkNow();
+        await settle();
+        expect(c.manifest?.signingCertSha256, isNull);
+
+        feed.add(downloads.DownloadCompleted(apkPath));
+        await feed.close();
+        await until(() => switch (c.state) {
+              UpdateFailed(reason: SignatureMismatch() || IdentityMismatch()) => true,
+              _ => false,
+            });
+        await settle();
+        expect([c.isRefused, c.homeLock.value], [false, true]);
+        await act(c, UpdateAction.retry);
+        await until(() => c.state is UpdateVerified);
+      });
+
+      test('a tap whose own check brings the refused record again downloads nothing', () async {
+        platform.apkIdentity = const PackageIdentity(
+            packageName: 'com.digit.hcm', versionCode: 116, signingCertSha256: null,
+            env: {'BASE_URL': _server, 'TENANT_ID': _tenant});
+        platform.fileKey = 'bb';
+        final wrongKey = _with(locking, {'signingCertSha256': 'aa'});
+        answer = _Offers(wrongKey);
+        final c = await controller();
+        await c.checkForUpdate();
+        await act(c, UpdateAction.update);
+        await until(() => c.isRefused);
+        await settle();
+        final starts = downloader.started.length;
+        for (final action in [UpdateAction.update, UpdateAction.retry]) {
+          answer = _Offers(locking);
+          await c.checkNow();
+          await settle();
+          expect(c.isRefused, isFalse);
+          answer = _Offers(wrongKey);
+          expect((await act(c, action)).outcome, UpdateOutcome.refused, reason: '$action');
+          await settle();
+          expect([c.isRefused, c.blocked, downloader.started.length], [true, false, starts], reason: '$action');
+        }
+      });
+
+      test('a file of another app stays refused, also when the record names another signing key', () async {
+        platform.apkIdentity =
+            const PackageIdentity(packageName: 'com.other.app', versionCode: 116, signingCertSha256: null);
+        answer = _Offers(locking);
+        final c = await controller();
+        await c.checkForUpdate();
+        await act(c, UpdateAction.update);
+        await until(() => c.isRefused);
+        await settle();
+        for (final key in ['bb', 'BB', null]) {
+          answer = _Offers(_with(locking, {'signingCertSha256': key}));
+          await c.checkNow();
+          await settle();
+          expect([c.isRefused, c.homeLock.value], [true, false], reason: '$key');
+        }
+      });
+
+      test('a file whose signing key cannot be read is not a refusal: it stays locked, with "Try again"', () async {
+        final named = _with(locking, {'signingCertSha256': 'aa'});
+        platform.apkIdentity = const PackageIdentity(
+            packageName: 'com.digit.hcm', versionCode: 116, signingCertSha256: null,
+            env: {'BASE_URL': _server, 'TENANT_ID': _tenant});
+        await saveUpdate(named);
+        answer = _Offers(named);
+        final c = await controller();
+        await act(c, UpdateAction.update);
+        await until(() => c.state is UpdateFailed);
+        await settle();
+        expect((c.state as UpdateFailed).reason, isA<SignatureMismatch>());
+        expect([c.isRefused, c.homeLock.value], [false, true]);
       });
 
       test('stays locked after "Back to Home" and after "Stop waiting"', () async {
@@ -2875,6 +3603,499 @@ void main() {
       });
     });
 
+    group('what a server answer changes', () {
+      final locking = _requiredRelease(116, below: 116, lockHome: true);
+      final foreign = {'baseUrl': 'https://other.example.org/'};
+      final retired = _Offers(_with(locking, {'versionCode': 0}));
+      const required = (outcome: UpdateOutcome.becameRequired, pending: null);
+
+      /// A card whose file turned out to be another app's.
+      Future<AppUpdateController> refusedCard() async {
+        final c = await confirmedCard(_release(116));
+        platform.apkIdentity =
+            const PackageIdentity(packageName: 'org.other.app', versionCode: 116, signingCertSha256: null);
+        await tap(c, UpdateAction.download);
+        await until(() => c.isRefused);
+        await settle();
+        return c;
+      }
+
+      final answers = <String, (_Answer, UpdateOutcome)>{
+        'no record': (_Status(404), UpdateOutcome.notFound),
+        'another server': (_Offers(_with(_release(117), foreign)), UpdateOutcome.refused),
+        'another server, lower version': (_Offers(_with(_release(100), foreign)), UpdateOutcome.refused),
+        for (final code in [401, 403, 500]) 'status $code': (_Status(code), UpdateOutcome.unreachable),
+        'not readable': (_Status(200), UpdateOutcome.unreachable),
+        'no answer': (_Drops(), UpdateOutcome.unreachable),
+      };
+      final phones = <String, Future<AppUpdateController> Function()>{
+        'found online': () => confirmedCard(locking),
+        'saved before a restart': () async {
+          await saveUpdate(locking);
+          return controller();
+        },
+        'normal update, file ready, waits for Home': () async {
+          final c = await confirmedCard(_release(116));
+          await act(c, UpdateAction.update);
+          await settle();
+          expect(c.readyToContinue, isTrue);
+          return c;
+        },
+        'installed, but this app still runs': () async {
+          final c = await confirmedCard(locking);
+          await act(c, UpdateAction.update);
+          await settle();
+          await act(c, UpdateAction.continueUpdate);
+          expect([c.state, c.homeLock.value], [isA<UpdateInstalled>(), isTrue]);
+          return c;
+        },
+        'refused by this phone': refusedCard,
+      };
+      for (final MapEntry(key: phone, value: build) in phones.entries) {
+        for (final MapEntry(key: name, value: (reply, outcome)) in answers.entries) {
+          test('$phone; $name: nothing changes', () async {
+            final c = await build();
+            final before = await all(c);
+            var told = 0;
+            c.addListener(() => told++);
+            answer = reply;
+            expect(await c.checkNow(), outcome);
+            expect(await all(c), before);
+            expect(told, 0);
+          });
+        }
+      }
+
+      test('the same release with the same content: nothing changes', () async {
+        final c = await confirmedCard(locking);
+        final before = await all(c);
+        var told = 0;
+        c.addListener(() => told++);
+        expect(await c.checkNow(), UpdateOutcome.done);
+        expect(await all(c), before);
+        expect(told, 0);
+      });
+
+      test('nothing shown: no record closes, another server names the reason; no lock, nothing saved', () async {
+        for (final (reply, text) in [
+          (_Offers(_with(locking, foreign)), 'An update was found but refused'),
+          (_Status(404), 'No update is offered now.'),
+        ]) {
+          answer = reply;
+          final c = await controller();
+          expect(menuCheckMessage(await c.checkNow(), c), startsWith(text));
+          expect([c.isVisible, c.homeLock.value, await savedRaw()], [false, false, null]);
+        }
+      });
+
+      test('a tap on a locked card that finds no record: the block ends, the lock stays', () async {
+        final c = await confirmedCard(locking);
+        answer = _Status(404);
+        expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.notFound);
+        expect([c.blocked, c.homeLock.value, c.state, c.busy], [false, true, isA<UpdateAvailable>(), false]);
+        expect(downloader.started, isEmpty);
+      });
+
+      // The lock is not a reason to skip the space rule, and a full phone is
+      // no reason to unlock.
+      test('Home locked and not enough storage: the lock stays, and the same release downloads once space is freed',
+          () async {
+        const mb = 1024 * 1024;
+        final c = await confirmedCard(locking);
+        downloader.nextStates = [
+          const downloads.DownloadStarting(),
+          const downloads.DownloadFailed(
+              downloads.DownloadInsufficientStorage(neededBytes: 330 * mb, availableBytes: 45 * mb)),
+        ];
+        await act(c, UpdateAction.update);
+        await settle();
+        expect((c.state as UpdateFailed).reason, isA<InsufficientStorage>());
+        expect([c.homeLock.value, c.isVisible, platform.installs], [true, true, 0]);
+        downloader.nextStates = null;
+        expect((await act(c, UpdateAction.retry)).outcome, UpdateOutcome.done);
+        await settle();
+        expect([c.state, downloader.started.length], [isA<UpdateVerified>(), 2]);
+      });
+
+      test('older, retired: the lock follows our own record', () async {
+        final c = await confirmedCard(locking);
+        answer = _Offers(_release(115));
+        expect(await c.checkNow(), UpdateOutcome.older);
+        expect([c.manifest!.versionCode, c.homeLock.value, await savedVersion()], [115, false, '2.2.115']);
+        final d = await confirmedCard(locking);
+        answer = retired;
+        expect(await d.checkForUpdate(), UpdateOutcome.upToDate);
+        expect([d.isVisible, d.homeLock.value, await savedRaw()], [false, false, null]);
+      });
+
+      test('a retire is taken back with the same APK: card and lock return, the file is found', () async {
+        downloader.completeTaskIds.add(DigitInstaller.taskIdFor(locking));
+        final c = await confirmedCard(locking);
+        answer = retired;
+        await c.checkForUpdate();
+        answer = _Offers(locking);
+        expect(await c.checkForUpdate(), UpdateOutcome.newer);
+        await settle();
+        expect([c.homeLock.value, c.state, await saved('lockHome')], [isTrue, isA<UpdateVerified>(), isTrue]);
+      });
+
+      group('the same release with other content', () {
+        final edited =
+            _with(_release(116), {'releaseNotes': 'New', 'size': 7, 'downloadUrl': 'https://example.com/new.apk'});
+
+        test('a lock is added, then lifted', () async {
+          final c = await confirmedCard(_release(116));
+          for (final (next, locked) in [(locking, true), (_release(116), false)]) {
+            answer = _Offers(next);
+            expect(await c.checkNow(), UpdateOutcome.done);
+            expect([c.homeLock.value, c.requiredNow, await saved('lockHome')],
+                [locked, locked, locked ? isTrue : isNull]);
+          }
+        });
+
+        test('new notes on a required release: who said OK to the reminder is not asked again', () async {
+          final c = await confirmedCard(locking);
+          c.markReminded('user-a');
+          answer = _Offers(_with(locking, {'releaseNotes': 'New'}));
+          expect(await c.checkNow(), UpdateOutcome.done);
+          expect([c.manifest!.releaseNotes, c.reminderDue('user-a'), c.reminderDue('user-b')], ['New', false, true]);
+        });
+
+        test('saved before a restart: the first check lifts the lock, also for the next offline start', () async {
+          await saveUpdate(locking);
+          answer = _Offers(_release(116));
+          final c = await controller();
+          expect(c.homeLock.value, isTrue);
+          final looksForFile = <bool>[];
+          c.addListener(() => looksForFile.add(c.checkingExistingDownload));
+          expect(await c.checkForUpdate(), UpdateOutcome.done);
+          expect([c.homeLock.value, c.fromSaved], [false, false]);
+          expect(looksForFile, isNot(contains(true)), reason: 'there was no file at the start');
+          connected = false;
+          expect((await controller()).homeLock.value, isFalse);
+        });
+
+        test('saved before a restart, with its file: a background check goes on to Install now, with the new text',
+            () async {
+          await saveUpdate(_release(116));
+          downloader.completeTaskIds.add(DigitInstaller.taskIdFor(_release(116)));
+          answer = _Offers(edited);
+          final c = await controller();
+          expect(await c.checkForUpdate(), UpdateOutcome.done);
+          await settle();
+          expect((c.state as UpdateVerified).manifest.releaseNotes, 'New');
+        });
+
+        test('the same, confirmed by a tap that stopped: only the text changes', () async {
+          await saveUpdate(_release(116));
+          downloader.completeTaskIds.add(DigitInstaller.taskIdFor(_release(116)));
+          final c = await controller();
+          expect((await act(c, UpdateAction.update, pending: 2)).outcome, UpdateOutcome.recordsWaiting);
+          expect([c.fromSaved, c.savedFileReady], [false, true]);
+          answer = _Offers(edited);
+          expect(await c.checkNow(), UpdateOutcome.done);
+          await settle();
+          expect((c.state as UpdateAvailable).manifest.releaseNotes, 'New');
+          expect(downloader.started, isEmpty);
+        });
+
+        test('nothing asked for: the card has the new text at once, and nothing is fetched', () async {
+          final c = await confirmedCard(_release(116));
+          answer = _Offers(edited);
+          await c.checkNow();
+          await settle();
+          expect((c.state as UpdateAvailable).manifest.releaseNotes, 'New');
+          expect(downloader.started, isEmpty);
+        });
+
+        test('file ready, waits for Home: new text on the card, the file and the request stay', () async {
+          final c = await confirmedCard(_release(116));
+          expect((c.state as UpdateAvailable).manifest.releaseNotes, isNull);
+          await act(c, UpdateAction.update);
+          await settle();
+          answer = _Offers(edited);
+          await c.checkNow();
+          final state = c.state as UpdateVerified;
+          expect([state.manifest.releaseNotes, state.manifest.size, state.filePath], ['New', 7, apkPath]);
+          expect(c.readyToContinue, isTrue);
+          expect((await act(c, UpdateAction.continueUpdate)).outcome, UpdateOutcome.done);
+          expect([platform.installs, downloader.started.length], [1, 1]);
+        });
+
+        test('a restart that waits for the connection goes on, with the new address', () async {
+          final c = await confirmedCard(_release(116));
+          final feed = StreamController<downloads.DownloadState>();
+          downloader.queued.add(feed.stream);
+          await act(c, UpdateAction.update);
+          connected = false;
+          feed.add(dropped);
+          await feed.close();
+          await settle();
+          connected = true; // The phone has not told the app yet.
+          answer = _Offers(edited);
+          expect(await c.checkNow(), UpdateOutcome.done);
+          expect(c.resumingByItself, isTrue);
+          connectivity.add(true);
+          await until(() => c.readyToContinue);
+          expect(downloader.urls, [_release(116).downloadUrl, edited.downloadUrl]);
+        });
+
+        test('refused on this phone: stays refused, no lock, not saved', () async {
+          final c = await refusedCard();
+          answer = _Offers(locking);
+          await c.checkNow();
+          expect([c.isRefused, c.manifest!.lockHome, c.homeLock.value, await savedRaw()], [true, true, false, null]);
+        });
+
+        test('an answer that arrives while the file downloads changes nothing', () async {
+          final c = await confirmedCard(_release(116));
+          final hold = connectionHold = Completer<void>();
+          final check = c.checkNow();
+          await settle();
+          connectionHold = null;
+          final feed = StreamController<downloads.DownloadState>();
+          downloader.queued.add(feed.stream);
+          await tap(c, UpdateAction.download);
+          feed.add(progressAt(10));
+          await settle();
+          final before = await all(c);
+          answer = _Offers(locking);
+          hold.complete();
+          await check;
+          expect(await all(c), before);
+          await feed.close();
+        });
+      });
+
+      test('a release refused earlier is offered again: the saved one is forgotten', () async {
+        SharedPreferences.setMockInitialValues({
+          AppUpdateController.savedUpdateKey: encodeSavedUpdate(manifest: locking),
+          AppUpdateController.refusalKey: encodeRefusal(manifestKey(_release(117)),
+              const IdentityMismatch(field: IdentityField.packageName, expected: 'a', actual: 'b')),
+        });
+        answer = _Offers(_release(117));
+        final c = await controller();
+        await c.checkForUpdate();
+        expect([c.isRefused, c.homeLock.value, await savedRaw()], [true, false, null]);
+      });
+
+      group('a normal update has become required', () {
+        for (final action in UpdateAction.values.where((a) => a != UpdateAction.continueUpdate)) {
+          test('$action: stops and says so', () async {
+            await saveUpdate(_release(116));
+            answer = _Offers(release);
+            final c = await controller();
+            final blocked = <bool>[];
+            c.addListener(() => blocked.add(c.blocked));
+            expect(await act(c, action, pending: 3), required);
+            await settle();
+            expect([c.requiredNow, c.busy, c.state], [isTrue, isFalse, isA<UpdateAvailable>()]);
+            expect([downloader.started, platform.installs, blocked.contains(true)], [isEmpty, 0, false]);
+          });
+        }
+
+        test('a download of a release that was required at the tap goes on', () async {
+          final c = await card();
+          expect((await act(c, UpdateAction.download)).outcome, UpdateOutcome.done);
+          await settle();
+          expect([c.state, downloader.started.length], [isA<UpdateVerified>(), 1]);
+        });
+
+        test('a tap while the download waits to restart: that restart ends too', () async {
+          final c = await confirmedCard(_release(116));
+          final feed = StreamController<downloads.DownloadState>();
+          downloader.queued.add(feed.stream);
+          await act(c, UpdateAction.update);
+          connected = false;
+          feed.add(dropped);
+          await feed.close();
+          await settle();
+          expect(c.resumingByItself, isTrue);
+          connected = true;
+          answer = _Offers(release);
+          final started = downloader.started.length;
+          expect(await act(c, UpdateAction.retry), required);
+          connectivity.add(true);
+          await settle();
+          await settle();
+          expect([c.resumingByItself, c.updateRequested, downloader.started.length], [false, false, started]);
+        });
+
+        for (final (name, reply, online, outcome) in [
+          ('no internet', _Offers(release), false, UpdateOutcome.noInternet),
+          ('no answer', _Drops(), true, UpdateOutcome.unreachable),
+          ('no record', _Status(404), true, UpdateOutcome.notFound),
+        ]) {
+          test('the menu found it while the download waits to restart, and the tap ends with $name: '
+              'no block stays, and nothing downloads before the records are counted', () async {
+            final c = await confirmedCard(_release(116));
+            final feed = StreamController<downloads.DownloadState>();
+            downloader.queued.add(feed.stream);
+            await act(c, UpdateAction.update);
+            connected = false;
+            feed.add(dropped);
+            await feed.close();
+            await settle();
+            connected = true; // The phone has not told the app yet.
+            answer = _Offers(release);
+            expect(await c.checkNow(), UpdateOutcome.done);
+            expect([c.requiredNow, c.resumingByItself], [true, true]);
+
+            var counted = 0;
+            Future<int?> count() async {
+              counted++;
+              return 5;
+            }
+
+            answer = reply;
+            connected = online;
+            expect((await act(c, UpdateAction.retry, count: count)).outcome, outcome);
+            expect([c.blocked, c.resumingByItself], [false, false]);
+            connected = true;
+            answer = _Offers(release);
+            connectivity.add(true);
+            await settle();
+            expect([counted, downloader.started.length], [0, 1]);
+
+            expect(await act(c, UpdateAction.retry, count: count), (outcome: UpdateOutcome.recordsWaiting, pending: 5));
+            expect([counted, downloader.started.length, c.blocked], [1, 1, false]);
+          });
+        }
+
+        test('a check under way finds it during the count of the records: the Android screen is dropped', () async {
+          final c = await confirmedCard(_release(116));
+          await act(c, UpdateAction.download);
+          await settle();
+          final hold = connectionHold = Completer<void>();
+          final check = c.checkNow();
+          await settle();
+          connectionHold = null;
+          platform.installEvents = StreamController<InstallProgressEvent>();
+          final held = heldCount();
+          final step = act(c, UpdateAction.install, count: held.count);
+          await until(held.asked);
+          answer = _Offers(release);
+          hold.complete();
+          await check;
+          expect([c.requiredNow, c.blocked], [true, false]);
+          held.answer.complete(0);
+          await until(() => platform.installs == 1);
+          platform.installEvents!.add(const InstallWaitingForUser(7));
+          await until(() => platform.abandoned.isNotEmpty);
+          await step;
+          expect([platform.abandoned, platform.opened, c.state], [[7], isEmpty, isA<UpdateVerified>()]);
+        });
+
+        test('the menu found it before the install step: that step says so, and asks nothing', () async {
+          final c = await confirmedCard(_release(116));
+          await act(c, UpdateAction.update);
+          await settle();
+          answer = _Offers(release);
+          await c.checkNow();
+          final before = requests;
+          final busySeen = <bool>[];
+          c.addListener(() => busySeen.add(c.busy));
+          expect(await act(c, UpdateAction.continueUpdate), required);
+          expect(busySeen, [false], reason: 'told once, and never shown as "checking"');
+          expect([requests, platform.installs, c.updateRequested], [before, 0, false]);
+        });
+      });
+
+      group('a required update is not required any more, seen at its own tap', () {
+        test('the run keeps its rules: another user ends it, and nothing installs', () async {
+          final c = await card();
+          answer = _Offers(_release(116));
+          expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.done);
+          await settle();
+          expect([c.requiredNow, c.blocked], [false, true]);
+          final held = heldCount();
+          final step = act(c, UpdateAction.continueUpdate, count: held.count);
+          await until(held.asked);
+          c.endRequiredRunUnlessUser('user-b');
+          held.answer.complete(0);
+          expect(await step, skipped);
+          expect(platform.installs, 0);
+        });
+
+        test('records wait: "Update anyway" works with the content that is on the card now', () async {
+          final c = await card();
+          answer = _Offers(_release(116));
+          expect((await act(c, UpdateAction.update, pending: 2)).outcome, UpdateOutcome.recordsWaiting);
+          expect([c.requiredNow, c.blocked], [false, false]);
+          final anyway = await c.runAction(UpdateAction.updateAnyway,
+              pendingRecords: () async => 2, userId: 'user-a', agreedPending: 2, shownAtTap: c.manifest);
+          expect(anyway.outcome, UpdateOutcome.done);
+        });
+      });
+    });
+
+    group('the messages of the side menu and of a tap', () {
+      test('side menu: a card, a locked Home with no card, and a refused card, when our record is not there', () async {
+        const confirm = "Couldn't confirm this update. Try again in a few minutes.";
+        final foreign = _Offers(_with(_release(117), {'baseUrl': 'https://other.example.org/'}));
+        final c = await confirmedCard(_requiredRelease(116, below: 116, lockHome: true));
+        answer = _Status(404);
+        expect(menuCheckMessage(await c.checkNow(), c), confirm);
+        expect(menuToastTypeOf(UpdateOutcome.notFound, c), ToastType.error);
+        answer = foreign;
+        expect(menuCheckMessage(await c.checkNow(), c), startsWith('The update offered now is not for this app.'));
+        answer = _Offers(c.manifest!);
+        await act(c, UpdateAction.update);
+        await settle();
+        await act(c, UpdateAction.continueUpdate);
+        expect([c.isVisible, c.homeLock.value], [false, true]);
+        answer = _Status(404);
+        expect(menuCheckMessage(await c.checkNow(), c), confirm);
+        expect(menuToastTypeOf(UpdateOutcome.notFound, c), ToastType.error);
+
+        SharedPreferences.setMockInitialValues({});
+        final d = await confirmedCard(_release(116));
+        platform.apkIdentity =
+            const PackageIdentity(packageName: 'org.other.app', versionCode: 116, signingCertSha256: null);
+        await tap(d, UpdateAction.download);
+        await until(() => d.isRefused);
+        answer = _Status(404);
+        expect(menuCheckMessage(await d.checkNow(), d), 'No update is offered now.');
+        expect([d.isRefused, menuToastTypeOf(UpdateOutcome.notFound, d)], [true, ToastType.info]);
+      });
+
+      test('the colour of the message in the side menu, for every outcome', () async {
+        List<UpdateOutcome> shownAs(ToastType type, AppUpdateController c) =>
+            [for (final o in UpdateOutcome.values) if (menuToastTypeOf(o, c) == type) o];
+        const failures = [UpdateOutcome.noInternet, UpdateOutcome.unreachable, UpdateOutcome.refused];
+
+        final nothingShown = await controller();
+        expect(shownAs(ToastType.success, nothingShown), [UpdateOutcome.upToDate]);
+        expect(shownAs(ToastType.error, nothingShown), unorderedEquals(failures));
+
+        final withCard = await confirmedCard(_release(116));
+        expect(shownAs(ToastType.success, withCard), [UpdateOutcome.upToDate]);
+        expect(shownAs(ToastType.error, withCard), unorderedEquals([...failures, UpdateOutcome.notFound]));
+
+        platform.apkIdentity =
+            const PackageIdentity(packageName: 'org.other.app', versionCode: 116, signingCertSha256: null);
+        await tap(withCard, UpdateAction.download);
+        await until(() => withCard.isRefused);
+        expect(menuToastTypeOf(await withCard.checkNow(), withCard), ToastType.error, reason: 'the refusal is shown');
+      });
+
+      test('the colour of the message after a tap', () {
+        final info = [for (final o in UpdateOutcome.values) if (toastTypeOf(o) == ToastType.info) o];
+        expect(
+          info,
+          unorderedEquals([
+            UpdateOutcome.newer,
+            UpdateOutcome.replaced,
+            UpdateOutcome.older,
+            UpdateOutcome.upToDate,
+            UpdateOutcome.becameRequired,
+          ]),
+        );
+        final error = [for (final o in UpdateOutcome.values) if (toastTypeOf(o) == ToastType.error) o];
+        expect(info.length + error.length, UpdateOutcome.values.length);
+      });
+    });
+
     group('a download that throws', () {
       test('during a required run: the run ends with a failure, and nothing is left busy', () async {
         final c = await card();
@@ -2899,7 +4120,7 @@ void main() {
         expect((failed as UpdateFailed).reason, isA<UnknownFailure>());
       });
 
-      test('during a normal update: the state is left as before', () async {
+      test('during a normal update: the failure is shown', () async {
         final c = await confirmedCard(_release(116));
         final errors = <Object>[];
         await runZonedGuarded(() async {
@@ -2907,8 +4128,11 @@ void main() {
           await tap(c, UpdateAction.update);
           await settle();
         }, (e, _) => errors.add(e));
-        expect(c.state, isNot(isA<UpdateFailed>()), reason: 'normal updates keep their behaviour (D1)');
-        expect(errors, isNotEmpty, reason: 'the error still goes where it went before');
+        final failed = c.state;
+        expect(failed, isA<UpdateFailed>());
+        expect((failed as UpdateFailed).reason, isA<UnknownFailure>());
+        expect(errors, isEmpty);
+        expect(await c.checkForUpdate(), isNot(UpdateOutcome.busy), reason: 'the card can be used again');
       });
     });
 
@@ -3470,41 +4694,47 @@ void main() {
         await settle();
       });
 
-      test('with no run, "Open install screen" of a required release does not reach Android, '
-          'even when the installer still waits (rule 6)', () async {
-        SharedPreferences.setMockInitialValues({});
-        answer = _Offers(release);
-        final c = unstarted(newInstaller: _CancelNotLandedInstaller.new);
-        await c.start();
-        expect(await c.checkForUpdate(), UpdateOutcome.newer);
-        await settle();
-        expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.done);
-        await until(() => c.readyToContinue);
-        platform.installEvents = StreamController<InstallProgressEvent>();
-        final step = act(c, UpdateAction.continueUpdate);
-        await until(() => platform.installs == 1);
-        platform.installEvents!
-          ..add(const InstallProgress(0.5))
-          ..add(const InstallWaitingForUser(7));
-        await until(() => c.requiredPhase == RequiredPhase.confirm);
+      for (final (name, atTap) in [
+        ('a required release', release),
+        ('a release that was required until its own tap', _release(116)),
+      ]) {
+        test('with no run, "Open install screen" of $name does not reach Android, '
+            'even when the installer still waits (rule 6)', () async {
+          SharedPreferences.setMockInitialValues({});
+          answer = _Offers(release);
+          final c = unstarted(newInstaller: _CancelNotLandedInstaller.new);
+          await c.start();
+          expect(await c.checkForUpdate(), UpdateOutcome.newer);
+          await settle();
+          answer = _Offers(atTap);
+          expect((await act(c, UpdateAction.update)).outcome, UpdateOutcome.done);
+          await until(() => c.readyToContinue);
+          platform.installEvents = StreamController<InstallProgressEvent>();
+          final step = act(c, UpdateAction.continueUpdate);
+          await until(() => platform.installs == 1);
+          platform.installEvents!
+            ..add(const InstallProgress(0.5))
+            ..add(const InstallWaitingForUser(7));
+          await until(() => c.requiredPhase == RequiredPhase.confirm);
 
-        // Under the block the screen opens.
-        await c.openInstallConfirmation();
-        expect(platform.opened, [7]);
+          // Under the block the screen opens.
+          await c.openInstallConfirmation();
+          expect(platform.opened, [7]);
 
-        // Another user logs in: the run ends, and this installer's cancel
-        // has not landed, so it still waits on Android's screen.
-        c.endRequiredRunUnlessUser('user-b');
-        expect(c.blocked, isFalse);
-        expect(c.installer!.waitingForInstallConfirmation, isTrue, reason: 'what this test needs');
+          // Another user logs in: the run ends, and this installer's cancel
+          // has not landed, so it still waits on Android's screen.
+          c.endRequiredRunUnlessUser('user-b');
+          expect(c.blocked, isFalse);
+          expect(c.installer!.waitingForInstallConfirmation, isTrue, reason: 'what this test needs');
 
-        await c.openInstallConfirmation();
-        expect(platform.opened, [7], reason: 'not opened again over records saved since');
+          await c.openInstallConfirmation();
+          expect(platform.opened, [7], reason: 'not opened again over records saved since');
 
-        platform.installEvents!.add(const InstallFailed(userCancelled: true, nativeStatusCode: 3, message: 'aborted'));
-        await platform.installEvents!.close();
-        await step;
-      });
+          platform.installEvents!.add(const InstallFailed(userCancelled: true, nativeStatusCode: 3, message: 'aborted'));
+          await platform.installEvents!.close();
+          await step;
+        });
+      }
     });
 
     group('the card on Home', () {
@@ -3651,6 +4881,62 @@ void main() {
         expect(button('Update anyway'), findsOneWidget);
         expect(popup('Sync first'), findsNothing);
         expect(downloader.started, isEmpty);
+      });
+
+      testWidgets('new notes appear on the open card; an older release says so, with its capitals', (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => c = await confirmedCard(_release(116)));
+        await pumpCard(tester, c);
+        answer = _Offers(_with(_release(116), {'releaseNotes': 'Text of today'}));
+        await tester.runAsync(c.checkNow);
+        await tester.pump();
+        expect(find.textContaining('Text of today', findRichText: true), findsWidgets);
+        // The card grows to its new size first: the button is not there before.
+        await tester.pump(const Duration(milliseconds: 500));
+
+        answer = _Offers(_release(115));
+        await tester.tap(button('Update now'));
+        await bothClocks(tester, () => c.manifest!.versionCode == 115 && !c.busy);
+        await tester.pump(const Duration(milliseconds: 500));
+        final message = find.text('Version 2.2.115 is offered now. Tap Update now to continue.');
+        expect(message, findsOneWidget);
+        expect(tester.widget<Text>(message).maxLines, 4);
+        expect(find.byIcon(Icons.info), findsOneWidget, reason: 'information, not an error');
+        await tester.pump(const Duration(seconds: 5));
+      });
+
+      testWidgets('the requirement is lifted at the tap and records wait: "Update anyway" goes on', (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => c = await card());
+        c.markReminded('user-a');
+        await pumpCard(tester, c, pending: 2);
+        answer = _Offers(_release(116));
+        await tester.tap(button('Update now'));
+        await bothClocks(tester, () => popups.opened == 1, what: 'the popup');
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(popup('Records not synced'), findsOneWidget);
+        await tester.tap(button('Update anyway'));
+        await bothClocks(tester, () => platform.installs == 1 && !c.busy, what: 'the install');
+      });
+
+      testWidgets('another release arrives while "Records not synced" is open: "Update anyway" does not take it',
+          (tester) async {
+        late AppUpdateController c;
+        await tester.runAsync(() async => c = await confirmedCard(_release(116)));
+        await pumpCard(tester, c, pending: 2);
+        await tester.tap(button('Update now'));
+        await bothClocks(tester, () => popups.opened == 1, what: 'the popup');
+        await tester.pump(const Duration(milliseconds: 500));
+
+        answer = _Offers(_release(117));
+        await tester.runAsync(c.checkNow);
+        expect(c.manifest!.versionCode, 117);
+        await tester.tap(button('Update anyway'));
+        final message = find.text('A newer version (2.2.117) is available. Tap Update now to continue.');
+        await bothClocks(tester, () => message.evaluate().isNotEmpty, what: 'the message');
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(downloader.started, isEmpty);
+        await tester.pump(const Duration(seconds: 5));
       });
 
       testWidgets('the install step of a required update starts under a popup that covers Home', (tester) async {

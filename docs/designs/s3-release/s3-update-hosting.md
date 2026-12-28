@@ -1,7 +1,7 @@
 # In-app update hosting on a public-read S3 bucket per state
 
 *   **Author:** amitverma-egov
-*   **Status:** Proposed. All sections approved by the author on 2026-12-21; waiting for DevOps and team-lead review.
+*   **Status:** Replaced on 2026-12-23 by [updates through the file service](../app-updates.md). Nothing of it was built.
 *   **Date:** 2026-12-21
 *   **Readers:** DevOps, team lead. For review before planning and implementation.
 *   **Decisions needed:**

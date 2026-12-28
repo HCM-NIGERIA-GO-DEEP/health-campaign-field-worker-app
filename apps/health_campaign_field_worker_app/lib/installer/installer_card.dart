@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:digit_installer/digit_installer.dart';
 import 'package:digit_ui_components/digit_components.dart';
+import 'package:digit_ui_components/theme/ComponentTheme/toast_theme_data.dart';
 import 'package:digit_ui_components/theme/digit_extended_theme.dart';
 import 'package:digit_ui_components/widgets/atoms/digit_tag.dart';
 import 'package:digit_ui_components/widgets/atoms/pop_up_card.dart';
@@ -185,6 +186,11 @@ class _InstallerCardState extends State<InstallerCard> {
       agreedPending: agreedPending,
       mayInstallNow: mayInstallNow,
     );
+    // For the popup below. Not [shown]: this check can have lifted the
+    // requirement, and "Update anyway" does nothing for a required release.
+    // Not read after the popup: a release that arrives meanwhile is not the
+    // one that the worker agreed to.
+    final shownInPopup = _controller.manifest;
     if (!mounted) return;
     if (result.outcome == UpdateOutcome.recordsWaiting &&
         _controller.requiredNow) {
@@ -202,7 +208,7 @@ class _InstallerCardState extends State<InstallerCard> {
       if (goOn && mounted) {
         await _run(
           verified ? UpdateAction.installAnyway : UpdateAction.updateAnyway,
-          shownAtTap: shown,
+          shownAtTap: shownInPopup,
           agreedPending: result.pending,
         );
       }
@@ -214,15 +220,9 @@ class _InstallerCardState extends State<InstallerCard> {
     Toast.showToast(
       context,
       message: message,
-      type: switch (result.outcome) {
-        UpdateOutcome.newer ||
-        UpdateOutcome.replaced ||
-        UpdateOutcome.upToDate ||
-        UpdateOutcome.notFound ||
-        UpdateOutcome.becameRequired =>
-          ToastType.info,
-        _ => ToastType.error,
-      },
+      type: toastTypeOf(result.outcome),
+      sentenceCaseEnabled: false,
+      digitToastThemeData: const DigitToastThemeData(maxLine: 4),
     );
   }
 
@@ -453,17 +453,42 @@ Future<void> checkForUpdateFromMenu(BuildContext context) async {
   Toast.showToast(
     context,
     message: menuCheckMessage(outcome, controller),
-    type: switch (outcome) {
+    type: menuToastTypeOf(outcome, controller),
+    sentenceCaseEnabled: false,
+    digitToastThemeData: const DigitToastThemeData(maxLine: 4),
+  );
+}
+
+/// The colour of the message after a tap on the card: an error when the tap
+/// could not go on.
+@visibleForTesting
+ToastType toastTypeOf(UpdateOutcome outcome) => switch (outcome) {
+      UpdateOutcome.newer ||
+      UpdateOutcome.replaced ||
+      UpdateOutcome.older ||
+      UpdateOutcome.upToDate ||
+      UpdateOutcome.becameRequired =>
+        ToastType.info,
+      _ => ToastType.error,
+    };
+
+/// The colour of [menuCheckMessage].
+@visibleForTesting
+ToastType menuToastTypeOf(
+  UpdateOutcome outcome,
+  AppUpdateController controller,
+) =>
+    switch (outcome) {
       _ when _menuShowsRefusal(outcome, controller) => ToastType.error,
       UpdateOutcome.upToDate => ToastType.success,
       UpdateOutcome.noInternet ||
       UpdateOutcome.unreachable ||
       UpdateOutcome.refused =>
         ToastType.error,
+      UpdateOutcome.notFound when _menuCountsCard(controller) =>
+        ToastType.error,
       _ => ToastType.info,
-    },
-  );
-}
+    };
 
 /// The side-menu toast after a check that ended in [outcome]. A refused
 /// update on the card is named as refused: the check finds the same
@@ -478,19 +503,27 @@ String menuCheckMessage(UpdateOutcome outcome, AppUpdateController controller) {
   }
   return menuMessage(
     outcome,
-    // A refused card offers nothing to update to.
-    cardShown: controller.isVisible && !controller.isRefused,
+    cardShown: _menuCountsCard(controller),
     version: controller.manifest?.version,
     currentVersion: controller.packageInfo?.version ?? '',
   );
 }
 
+/// Home shows an update to act on. While Home is locked its card is there
+/// also after an install, when [AppUpdateController.isVisible] is false. A
+/// refused card offers nothing to update to.
+bool _menuCountsCard(AppUpdateController controller) =>
+    (controller.isVisible || controller.homeLock.value) &&
+    !controller.isRefused;
+
 /// No answer (offline, server not reached) says nothing new: it is shown
-/// as such, even over a refused card.
+/// as such, even over a refused card. So does no record: the refused update
+/// is not offered any more.
 bool _menuShowsRefusal(UpdateOutcome outcome, AppUpdateController controller) =>
     controller.isRefused &&
     outcome != UpdateOutcome.noInternet &&
-    outcome != UpdateOutcome.unreachable;
+    outcome != UpdateOutcome.unreachable &&
+    outcome != UpdateOutcome.notFound;
 
 class _Header extends StatelessWidget {
   const _Header({required this.currentVersion, required this.required});
@@ -749,7 +782,7 @@ String _identityMessage(IdentityMismatch reason) => switch (reason.field) {
           ? 'The downloaded file could not be read as an app.'
           : 'It is for another app.',
       IdentityField.signingCert =>
-        'It is signed with another key than this app.',
+        'It is signed with another key than expected.',
       IdentityField.versionCode =>
         'The file is version code ${reason.actual}, not ${reason.expected} as announced.',
       IdentityField.installRefused => reason.actual.isEmpty
@@ -974,17 +1007,26 @@ String updateFailureTitle(UpdateFailure reason) => switch (reason) {
       _ => 'Update failed',
     };
 
+const _noFileMessage =
+    'The update file cannot be reached on the server. Try again later. '
+    'If this happens again, tell the team that publishes updates.';
+
 /// The failure card's text for [reason] — pattern-matched exhaustively so
 /// a new [UpdateFailure] variant fails to compile here instead of silently
 /// falling back to a raw `toString()`.
 String updateFailureMessage(UpdateFailure reason) => switch (reason) {
+      // The server did answer, but not with the file: it is gone, nobody may
+      // have it, or its size is not named.
+      ManifestParseFailure() => _noFileMessage,
+      NetworkFailure(:final statusCode, :final message)
+          when (statusCode ?? downloadStatusIn(message)) != null ||
+              message.contains('no usable file size') =>
+        _noFileMessage,
       // Only downloads show failures on the card; the download keeps
       // what it has and continues from there.
       NetworkFailure() =>
         'The internet connection was lost. Tap Try again to continue the '
             'download from where it stopped.',
-      ManifestParseFailure() =>
-        'The update information from the server was malformed.',
       // The downloader deletes the file before reporting this.
       ChecksumMismatch() =>
         'The downloaded file does not match the published update, so it was '

@@ -5,7 +5,7 @@
 # You added tests? Raise the number by as many. You removed tests on purpose?
 # Lower it. Do it in the same commit.
 CONFIG-RULES 114
-TESTS-APP 366
-TESTS-PACKAGES 310
+TESTS-APP 566
+TESTS-PACKAGES 455
 # The Kotlin tests of all packages, for tools/ci/android.sh.
-TESTS-KOTLIN 11
+TESTS-KOTLIN 40

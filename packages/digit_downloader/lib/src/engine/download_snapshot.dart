@@ -21,6 +21,18 @@ class DownloadSnapshot {
   /// Bytes already written for each entry in [ranges], same index order.
   final List<int> chunkReceivedBytes;
 
+  /// Whether a download of a file with this size and [etag] can continue from
+  /// here. A count outside its part cannot be right: an earlier build could
+  /// count a byte twice.
+  bool matches({required int totalBytes, required String? etag}) =>
+      this.totalBytes == totalBytes &&
+      this.etag == etag &&
+      chunkReceivedBytes.length == ranges.length &&
+      [
+        for (var i = 0; i < ranges.length; i++)
+          chunkReceivedBytes[i] >= 0 && chunkReceivedBytes[i] <= ranges[i].length,
+      ].every((inside) => inside);
+
   Map<String, dynamic> toJson() => {
     'taskId': taskId,
     'totalBytes': totalBytes,

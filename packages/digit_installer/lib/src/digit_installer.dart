@@ -41,6 +41,18 @@ class DigitInstaller {
   UpdateManifest? _lastManifest;
   String? _lastFilePath;
 
+  /// Counts the releases that [adopt] brought, so a running [download] sees
+  /// that its own is no longer the one on screen.
+  int _releases = 0;
+
+  /// Counts the [download] calls; [_cancelledDownload] is the number of the
+  /// call that [cancelDownload] stopped last.
+  int _downloads = 0;
+  int? _cancelledDownload;
+
+  /// The newest [download] call that listens to the downloader.
+  int? _reporting;
+
   /// The running [install]'s events, and the end of that [install] call.
   StreamSubscription<InstallProgressEvent>? _installEvents;
   Completer<void>? _installDone;
@@ -69,12 +81,14 @@ class DigitInstaller {
   String _taskIdFor(UpdateManifest manifest) => taskIdFor(manifest);
 
   /// Makes [manifest] the update that [download] and [install] act on. A
-  /// file verified for another release is forgotten, so [install] can never
-  /// put an old file in under a new release's name.
+  /// file verified for another release is forgotten, also one whose download
+  /// still runs, so [install] can never put an old file in under a new
+  /// release's name.
   void adopt(UpdateManifest manifest) {
     final previous = _lastManifest;
     if (previous == null || _taskIdFor(previous) != _taskIdFor(manifest)) {
       _lastFilePath = null;
+      _releases++;
     }
     _lastManifest = manifest;
   }
@@ -105,27 +119,17 @@ class DigitInstaller {
   /// [UpdateUpToDate] or [UpdateFailed] — without emitting anything or
   /// changing what [download] and [install] act on. A host that must decide
   /// before acting (is it still the release on screen?) calls this, then
-  /// [adopt]. Gives up after [DigitInstallerConfig.checkTimeout].
+  /// [adopt]. Gives up after [DigitInstallerConfig.checkTimeout]. When no
+  /// release is published, it is a [NetworkFailure] with status 404.
   Future<UpdateState> fetchLatest({required int currentVersionCode, required String currentVersion}) async {
     try {
-      final headers = await config.headersBuilder?.call() ?? <String, String>{};
-      final response = await _httpClient.get(config.manifestUrl, headers: headers).timeout(config.checkTimeout);
-      if (response.statusCode != 200) {
-        return UpdateFailed(
-          NetworkFailure('Unexpected status ${response.statusCode} fetching manifest', null, response.statusCode),
-        );
-      }
+      final loader = config.manifestLoader;
+      final record = await (loader == null ? _getManifest() : loader(_httpClient).timeout(config.checkTimeout));
+      if (record == null) return const UpdateFailed(NetworkFailure('No release is published', null, 404));
+      final manifest = _read(() => UpdateManifest.fromJson(record));
 
-      final UpdateManifest manifest;
-      try {
-        manifest = UpdateManifest.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
-      } catch (e) {
-        return UpdateFailed(ManifestParseFailure(e.toString()));
-      }
-
-      // Nothing newer is offered, so an older manifest is never "refused".
-      if (manifest.versionCode <= currentVersionCode) return UpdateUpToDate(currentVersion);
-
+      // Before the version: an older release of another server says nothing
+      // about this app, so it must not read as "up to date".
       final mismatch = targetMismatch(
         expectedBaseUrl: config.expectedBaseUrl,
         expectedTenantId: config.expectedTenantId,
@@ -133,12 +137,32 @@ class DigitInstaller {
         tenantId: manifest.tenantId,
       );
       if (mismatch != null) return UpdateFailed(mismatch);
+      if (manifest.versionCode <= currentVersionCode) return UpdateUpToDate(currentVersion);
       return UpdateAvailable(manifest);
     } catch (e, st) {
       return UpdateFailed(_mapNetworkError(e, st));
     }
   }
 
+  Future<Map<String, dynamic>> _getManifest() async {
+    final headers = await config.headersBuilder?.call() ?? <String, String>{};
+    final response = await _httpClient.get(config.manifestUrl!, headers: headers).timeout(config.checkTimeout);
+    if (response.statusCode != 200) {
+      throw NetworkFailure('Unexpected status ${response.statusCode} fetching manifest', null, response.statusCode);
+    }
+    return _read(() => jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  static T _read<T>(T Function() read) {
+    try {
+      return read();
+    } catch (e) {
+      throw ManifestParseFailure(_textOf(e));
+    }
+  }
+
+  /// Downloads and verifies the adopted release. Emits [UpdateInitializing]
+  /// at once. From then on it always ends in a state, never in an exception.
   Future<void> download() async {
     final manifest = _lastManifest;
     if (manifest == null) {
@@ -153,8 +177,32 @@ class DigitInstaller {
     // A file verified for an earlier manifest must not be installed for this one.
     _lastFilePath = null;
 
+    final call = ++_downloads;
+    final release = _releases;
+    bool replaced() => _releases != release;
+    _emit(const UpdateInitializing());
+
+    var url = manifest.downloadUrl;
+    UpdateFailure? failure;
+    final resolver = config.downloadUrlResolver;
+    if (resolver != null) {
+      try {
+        url = await resolver(_httpClient, url).timeout(config.checkTimeout);
+      } catch (e, st) {
+        failure = _mapNetworkError(e, st);
+      }
+    }
+    // Disposed, or a later call that owns the stream now: say nothing.
+    if (_stateController.isClosed || _downloads != call) return;
+    // A cancel wins over the failure that came with it.
+    if (_cancelledDownload == call || replaced()) failure = const UserCancelled();
+    if (failure != null) {
+      _emit(UpdateFailed(failure));
+      return;
+    }
+
     final request = downloads.DownloadRequest(
-      url: manifest.downloadUrl,
+      url: url,
       taskId: _taskIdFor(manifest),
       headersBuilder: config.headersBuilder,
       chunkCount: config.chunkCount,
@@ -166,25 +214,40 @@ class DigitInstaller {
       freeSpaceRule: config.freeSpaceRule,
     );
 
-    await for (final state in _downloader.start(request)) {
-      switch (state) {
-        case downloads.DownloadIdle():
-          break;
-        case downloads.DownloadStarting():
-          _emit(const UpdateInitializing());
-        case downloads.DownloadInProgress(:final progress):
-          _emit(UpdateDownloading(progress));
-        case downloads.DownloadPaused(:final progress):
-          _emit(UpdatePaused(progress));
-        case downloads.DownloadCompleted(:final filePath):
-          await _verify(filePath, manifest);
-        case downloads.DownloadFailed(:final reason):
-          _emit(UpdateFailed(_mapDownloadFailure(reason)));
+    // From here on this call reports. An older one that still runs falls
+    // silent: Android keeps one download of a release, and both hear of it.
+    _reporting = call;
+    bool silent() => replaced() || _reporting != call;
+
+    try {
+      await for (final state in _downloader.start(request)) {
+        // Read on to the end: the file may stay for later, but nothing about
+        // it belongs to the release that is on screen now.
+        if (silent()) continue;
+        switch (state) {
+          case downloads.DownloadIdle():
+            break;
+          case downloads.DownloadStarting():
+            _emit(const UpdateInitializing());
+          case downloads.DownloadInProgress(:final progress):
+            _emit(UpdateDownloading(progress));
+          case downloads.DownloadPaused(:final progress):
+            _emit(UpdatePaused(progress));
+          case downloads.DownloadCompleted(:final filePath):
+            await _verify(filePath, manifest, silent);
+          case downloads.DownloadFailed(:final reason):
+            _emit(UpdateFailed(_mapDownloadFailure(reason)));
+        }
       }
+    } catch (e, st) {
+      if (!silent()) _emit(UpdateFailed(_mapNetworkError(e, st)));
     }
+    if (replaced() && _downloads == call) _emit(const UpdateFailed(UserCancelled()));
   }
 
-  Future<void> _verify(String filePath, UpdateManifest manifest) async {
+  /// [silent] says whether another release was adopted, or a newer call
+  /// reports, meanwhile: then the file is not kept and nothing is emitted.
+  Future<void> _verify(String filePath, UpdateManifest manifest, bool Function() silent) async {
     _emit(UpdateVerifying(filePath));
     final platform = DigitInstallerPlatform.instance;
 
@@ -193,11 +256,12 @@ class DigitInstaller {
       failure = await _verifyFailure(platform, filePath, manifest);
     } catch (e, st) {
       // Not a refusal: the file may be fine, so keep it for the next try.
-      _emit(UpdateFailed(UnknownFailure(e, st)));
+      if (!silent()) _emit(UpdateFailed(UnknownFailure(e, st)));
       return;
     }
+    if (failure != null) await _deleteRejected(filePath);
+    if (silent()) return;
     if (failure != null) {
-      await _deleteRejected(filePath);
       _emit(UpdateFailed(failure));
       return;
     }
@@ -226,10 +290,12 @@ class DigitInstaller {
     );
     if (mismatch != null) return mismatch;
 
-    if (manifest.signingCertSha256 != null) {
+    final expected = manifest.signingCertSha256;
+    if (expected != null) {
       final actual = await platform.getApkSigningCertSha256(filePath);
-      if (actual == null || actual != manifest.signingCertSha256) {
-        return SignatureMismatch(expectedSha256: manifest.signingCertSha256, actualSha256: actual ?? '');
+      // A record can be written by hand: tools print a key as "AB:CD:…" too.
+      if (actual == null || actual != expected.replaceAll(RegExp(r'[:\s]'), '').toLowerCase()) {
+        return SignatureMismatch(expectedSha256: expected, actualSha256: actual ?? '');
       }
     }
     return null;
@@ -251,9 +317,13 @@ class DigitInstaller {
     await _downloader.pause(_taskIdFor(manifest));
   }
 
+  /// Stops the newest [download] call, also while it still waits for its
+  /// address: it then ends with [UserCancelled] once that wait is over (at
+  /// most [DigitInstallerConfig.checkTimeout]). A later call is not touched.
   Future<void> cancelDownload() async {
     final manifest = _lastManifest;
     if (manifest == null) return;
+    _cancelledDownload = _downloads;
     await _downloader.cancel(_taskIdFor(manifest));
   }
 
@@ -459,7 +529,10 @@ class DigitInstaller {
     _stateController.close();
   }
 
-  void _emit(UpdateState state) => _stateController.add(state);
+  /// After [dispose], what still runs has nobody to tell.
+  void _emit(UpdateState state) {
+    if (!_stateController.isClosed) _stateController.add(state);
+  }
 
   String _currentPlatformName() {
     if (kIsWeb) return 'web';
@@ -470,16 +543,31 @@ class DigitInstaller {
     return Platform.operatingSystem;
   }
 
-  UpdateFailure _mapNetworkError(Object e, StackTrace st) {
-    if (e is http.ClientException || e is SocketException || e is TimeoutException) {
-      return NetworkFailure(e.toString(), e);
-    }
-    return UnknownFailure(e, st);
-  }
+  /// The failure for [e]. It carries only a text, never [e] itself: many
+  /// errors print the address, and a signed address must not be shown or
+  /// logged. A failure that the host threw goes out as it is.
+  UpdateFailure _mapNetworkError(Object e, StackTrace st) => switch (e) {
+    UpdateFailure() => e,
+    // TlsException: no secure connection, for example a wrong clock.
+    http.ClientException() || SocketException() || TimeoutException() || TlsException() => NetworkFailure(_textOf(e)),
+    _ => UnknownFailure(_textOf(e), st),
+  };
+
+  /// What [e] says, without an address. The first three add it to their own
+  /// text, after a redirect also without its "https://".
+  static String _textOf(Object e) => _withoutAddress(switch (e) {
+    http.ClientException(:final message) => message,
+    HttpException(:final message) => message,
+    FormatException(:final message) => message,
+    _ => '$e',
+  });
+
+  static String _withoutAddress(String text) =>
+      text.replaceAll(RegExp(r'https?://\S+', caseSensitive: false), '<address>');
 
   UpdateFailure _mapDownloadFailure(downloads.DownloadFailure reason) {
     return switch (reason) {
-      downloads.DownloadNetworkFailure(:final message, :final cause) => NetworkFailure(message, cause),
+      downloads.DownloadNetworkFailure(:final message) => NetworkFailure(_withoutAddress(message)),
       downloads.DownloadChecksumMismatch(:final expectedSha256, :final actualSha256) => ChecksumMismatch(
         expectedSha256: expectedSha256,
         actualSha256: actualSha256,
@@ -494,7 +582,7 @@ class DigitInstaller {
         neededBytes: neededBytes,
         availableBytes: availableBytes,
       ),
-      downloads.DownloadUnknownFailure(:final error, :final stackTrace) => UnknownFailure(error, stackTrace),
+      downloads.DownloadUnknownFailure(:final error, :final stackTrace) => UnknownFailure(_textOf(error), stackTrace),
     };
   }
 }

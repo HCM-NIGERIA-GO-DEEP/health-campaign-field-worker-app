@@ -2,6 +2,7 @@
 
 * **Author:** amitverma-egov
 * **Status:** Final design, 2026-12-18 (draft 6). The first build (draft 5) is commit 76d7b33f4 (section 14). The change of 2026-12-18, the Home lock (D8) and no Cancel in the app (D9), is not built; section 15 gives its build order and tests.
+* **Changed on 2026-12-28:** updates come from the DIGIT server, not from GitHub. See [the new design](app-updates.md). It replaces ruling P4 and the rule for a release of another server or tenant (section 6.9, "End"). It also replaces "only a newer release ends a lock": the publisher can now also unlock and stop a release. And it replaces "an older answer is ignored while a confirmed card is shown": a phone now also follows a record that offers an older release. `tools/github_publish.sh` is now `tools/release/filestore_publish.sh`. The rest of this document still holds; file names and line numbers are those of its commit.
 * **Base:** branch `smc-mc-base-push-apk-updates`, commit 76d7b33f4.
 * **Records (repo root):** briefs `concepts_brief_required_update.md`, `concepts_brief_home_lock.md`, `concepts_brief_lock_no_cancel.md`; review reports `goldfish_review_report.draft5.md` (draft 5), `zoom_out_report.md`, `comprehension_report.md`, `goldfish_review_report.md` (draft 6); draft 5 itself is `docs/designs/required-update.draft5.md`.
 
@@ -480,7 +481,7 @@ The popup has no update button. The worker taps the card, so every rule above ha
 - the phone is updated: the new build is not below N, and `usableSavedUpdate` drops the saved copy at start;
 - a newer release without the switch is shown and saved in place of the old one;
 - a release is refused: the lock-on release itself, or a newer release that a check finds for another app, key, server or tenant (the check forgets the saved copy; fail open, like ruling P4);
-- a 404 or "up to date" answer clears the saved update and sets `UpdateIdle` (ruling P4).
+- a 404 or "up to date" answer clears the saved update and sets `UpdateIdle` (ruling P4). (Changed, see P4.)
 
 A failure (checksum wrong, file missing, no space, install permission blocked) does not end it (ruling P5). The publisher undoes a lock only by publishing a newer release with the switch off. A lock-on release is never deleted or unpublished: deleting it leaves phones that confirmed it locked, because an "older" answer is ignored while a confirmed card is shown, and their next download fails as "file missing".
 
@@ -727,7 +728,7 @@ The rulings are fixed, like the decisions of section 3.
 | P1 | Which Home tiles stay usable while locked? | The main Sync tile (`syncDataLabel`) only. Stock sync, beneficiary ID download and Data Share are locked. |
 | P2 | Texts for a locked tile and for the card | Tile: "Update required. Sync your records, then use the update card at the top of Home." Card: "Work on this phone is paused until it is updated. Sync your records, then use this card to update. To look for a newer release, open the menu and tap Check for updates." |
 | P3 | A form open when the lock starts | Not closed; it can be finished and saved. |
-| P4 | A 404 or "up to date" answer | Ends the lock (fail open), as it clears the saved update. |
+| P4 | A 404 or "up to date" answer | Ends the lock (fail open), as it clears the saved update. **Changed on 2026-12-28:** a 404 or no record changes nothing on a phone that shows a release. "Up to date" still ends the lock. See [the table of the new design](app-updates.md#when-the-card-and-the-home-lock-change). |
 | P5 | A release that can never install (checksum wrong, file missing, no space, install permission blocked) | The lock stays until a newer release reaches the phone. A lock-on release is never deleted; it is replaced by a newer release with the switch off. |
 | P6 | A warning before the tap | "Once you start, the app stays on the update screen until the update installs. If the connection drops, you can go back to Home." on the card's required view and in the reminder. |
 | P7 | A record that never syncs on a locked phone | First another user with zero unsynced records logs in on that phone (a connection is needed) and installs; the stuck record survives the update. Clear storage only as a last step, on the supervisor's decision. Ruling 2 is confirmed again. |

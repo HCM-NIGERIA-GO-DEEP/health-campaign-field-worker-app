@@ -27,7 +27,8 @@ class _FakeJsonKeyValueStore implements JsonKeyValueStore {
     T value,
     Map<String, dynamic> Function(T value) encoder,
   ) async {
-    _values[key] = encoder(value);
+    // As the real store does: text, not the engine's live objects.
+    _values[key] = jsonDecode(jsonEncode(encoder(value))) as Map<String, dynamic>;
   }
 
   @override
@@ -58,16 +59,19 @@ void main() {
     test('downloads, reassembles chunks in order, and reports Completed', () async {
       final bytes = List<int>.generate(4096, (i) => i % 256);
       final client = MockClient((request) async {
-        if (request.method == 'HEAD') {
-          return http.Response('', 200, headers: {
-            'content-length': '${bytes.length}',
+        if (request.headers['Range'] == 'bytes=0-0') {
+          return http.Response.bytes(bytes.sublist(0, 1), 206, headers: {
+            'content-length': '1',
+            'content-range': 'bytes 0-0/${bytes.length}',
             'etag': 'etag-1',
-            'accept-ranges': 'bytes',
           });
         }
         final range = _parseRange(request.headers['Range']!);
         final slice = bytes.sublist(range.start, range.end + 1);
-        return http.Response.bytes(slice, 206, headers: {'content-length': '${slice.length}'});
+        return http.Response.bytes(slice, 206, headers: {
+          'content-length': '${slice.length}',
+          'content-range': 'bytes ${range.start}-${range.end}/${bytes.length}',
+        });
       });
 
       final downloader = DigitDownloader(store: fakeStore, clientFactory: (_) => client);
@@ -93,15 +97,18 @@ void main() {
     test('fails with ChecksumMismatch when the downloaded content does not match', () async {
       final bytes = List<int>.generate(1000, (i) => i % 256);
       final client = MockClient((request) async {
-        if (request.method == 'HEAD') {
-          return http.Response('', 200, headers: {
-            'content-length': '${bytes.length}',
-            'accept-ranges': 'bytes',
+        if (request.headers['Range'] == 'bytes=0-0') {
+          return http.Response.bytes(bytes.sublist(0, 1), 206, headers: {
+            'content-length': '1',
+            'content-range': 'bytes 0-0/${bytes.length}',
           });
         }
         final range = _parseRange(request.headers['Range']!);
         final slice = bytes.sublist(range.start, range.end + 1);
-        return http.Response.bytes(slice, 206, headers: {'content-length': '${slice.length}'});
+        return http.Response.bytes(slice, 206, headers: {
+          'content-length': '${slice.length}',
+          'content-range': 'bytes ${range.start}-${range.end}/${bytes.length}',
+        });
       });
 
       final downloader = DigitDownloader(store: fakeStore, clientFactory: (_) => client);
@@ -127,8 +134,8 @@ void main() {
       final bytes = List<int>.generate(2000, (i) => i % 256);
       var getRequestCount = 0;
       final client = MockClient((request) async {
-        if (request.method == 'HEAD') {
-          return http.Response('', 200, headers: {'content-length': '${bytes.length}'});
+        if (request.headers['Range'] == 'bytes=0-0') {
+          return http.Response.bytes(bytes, 200, headers: {'content-length': '${bytes.length}'});
         }
         getRequestCount++;
         return http.Response.bytes(bytes, 200);
@@ -146,16 +153,17 @@ void main() {
       final states = await downloader.start(request).toList();
       expect(states.last, isA<DownloadCompleted>());
       expect(getRequestCount, 1);
+      expect(await File('${tempDir.path}/out.bin').readAsBytes(), bytes);
     });
   });
 
   group('DigitDownloader retry', () {
     test('retries a failing chunk and then reports NetworkFailure once exhausted', () async {
       final client = MockClient((request) async {
-        if (request.method == 'HEAD') {
-          return http.Response('', 200, headers: {
-            'content-length': '1000',
-            'accept-ranges': 'bytes',
+        if (request.headers['Range'] == 'bytes=0-0') {
+          return http.Response.bytes([0], 206, headers: {
+            'content-length': '1',
+            'content-range': 'bytes 0-0/1000',
           });
         }
         throw const SocketException('connection reset');
@@ -192,11 +200,11 @@ void main() {
       }
 
       final client = MockClient.streaming((request, _) async {
-        if (request.method == 'HEAD') {
-          return http.StreamedResponse(Stream.value(utf8.encode('')), 200, headers: {
-            'content-length': '${bytes.length}',
+        if (request.headers['Range'] == 'bytes=0-0') {
+          return http.StreamedResponse(Stream.value(bytes.sublist(0, 1)), 206, headers: {
+            'content-length': '1',
+            'content-range': 'bytes 0-0/${bytes.length}',
             'etag': 'etag-1',
-            'accept-ranges': 'bytes',
           });
         }
         final range = _parseRange(request.headers['Range']!);
@@ -208,10 +216,16 @@ void main() {
           return http.StreamedResponse(
             slowStream(slice),
             206,
-            headers: {'content-length': '${slice.length}'},
+            headers: {
+              'content-length': '${slice.length}',
+              'content-range': 'bytes ${range.start}-${range.end}/${bytes.length}',
+            },
           );
         }
-        return http.StreamedResponse(Stream.value(slice), 206, headers: {'content-length': '${slice.length}'});
+        return http.StreamedResponse(Stream.value(slice), 206, headers: {
+          'content-length': '${slice.length}',
+          'content-range': 'bytes ${range.start}-${range.end}/${bytes.length}',
+        });
       });
 
       final downloader = DigitDownloader(store: fakeStore, clientFactory: (_) => client);

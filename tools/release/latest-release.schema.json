@@ -1,0 +1,28 @@
+{
+  "code": "HCM-APP-RELEASE.LatestRelease",
+  "description": "The latest release of one app. Phones read it. Changed only by tools/release/filestore_publish.sh",
+  "isActive": true,
+  "definition": {
+    "title": "LatestRelease",
+    "type": "object",
+    "x-unique": ["packageName"],
+    "required": ["packageName", "version", "versionCode", "downloadUrl", "sha256", "baseUrl", "tenantId"],
+    "additionalProperties": true,
+    "properties": {
+      "packageName": { "type": "string", "minLength": 1 },
+      "version": { "type": "string", "minLength": 1 },
+      "versionCode": { "type": "integer", "minimum": 0 },
+      "highestVersionCode": { "type": "integer", "minimum": 0 },
+      "downloadUrl": { "type": "string", "minLength": 1 },
+      "sha256": { "type": "string", "minLength": 1 },
+      "size": { "type": "integer", "minimum": 0 },
+      "baseUrl": { "type": "string", "minLength": 1 },
+      "tenantId": { "type": "string", "minLength": 1 },
+      "publishedCertSha256": { "type": "string" },
+      "releaseNotes": { "type": "string" },
+      "requiredBelowVersionCode": { "type": "integer", "minimum": 0 },
+      "lockHome": { "type": "boolean" },
+      "checkIntervalMinutes": { "type": "integer" }
+    }
+  }
+}

@@ -1,3 +1,5 @@
+import java.time.Duration
+
 group = "com.egov.digit_downloader"
 version = "1.0-SNAPSHOT"
 
@@ -59,11 +61,15 @@ android {
             all {
                 it.useJUnitPlatform()
 
+                // A download that never ends must end the run, not hang it.
+                it.timeout.set(Duration.ofMinutes(5))
+
                 it.outputs.upToDateWhen { false }
 
                 it.testLogging {
                     events("passed", "skipped", "failed", "standardOut", "standardError")
                     showStandardStreams = true
+                    exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
                 }
             }
         }

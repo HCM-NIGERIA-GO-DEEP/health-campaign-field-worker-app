@@ -29,11 +29,12 @@ final class UpdateUpToDate extends UpdateState {
 }
 
 /// Between [DigitInstaller.download] being called and the first real
-/// progress update — permission checks, a method-channel round trip,
-/// native service startup, and the initial HEAD request all take real
-/// time before any bytes move. Without this, hosts have nothing to show
-/// during that gap; [UpdateAvailable]'s "Download" affordance would look
-/// unresponsive until [UpdateDownloading] finally arrives.
+/// progress update — asking for the download address, permission checks, a
+/// method-channel round trip, native service startup, and the first request
+/// all take real time before any bytes move. Without this, hosts have
+/// nothing to show during that gap; [UpdateAvailable]'s "Download"
+/// affordance would look unresponsive until [UpdateDownloading] finally
+/// arrives. It can come twice: at once, and when the downloader starts.
 final class UpdateInitializing extends UpdateState {
   const UpdateInitializing();
 }

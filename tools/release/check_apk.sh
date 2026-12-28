@@ -32,9 +32,9 @@ IN_APK=assets/flutter_assets
 # Not from "origin": that can be a fork, or a folder.
 ON_GITHUB=HCM-NIGERIA-GO-DEEP/health-campaign-field-worker-app
 CHECKS=9
-source "$REPO/tools/github_publish.sh" || stop "There is no tools/github_publish.sh"
-set +e # that file switches it on, but a check that fails must not end this script
+API=https://api.github.com
 source "$REPO/tools/release/read_zip.sh" || stop "There is no tools/release/read_zip.sh"
+source "$REPO/tools/release/read_apk.sh" || stop "There is no tools/release/read_apk.sh"
 
 save=no
 if [[ "${1:-}" == --save ]]; then
@@ -80,24 +80,21 @@ no_apk="This file is not an APK, or it cannot be read"
 can_read_zip || stop "There is no 'unzip' here"
 cp "$apk" app.apk && zip_names app.apk >names && grep -qxF AndroidManifest.xml names || stop "$no_apk"
 
-if [[ -z "${BUILD_TOOLS:-}${ANDROID_HOME:-}${ANDROID_SDK_ROOT:-}" ]]; then
-  ANDROID_HOME="$(sed -nE 's/^sdk\.dir=(.*[^[:space:]])[[:space:]]*$/\1/p' "$REPO/$APP/android/local.properties" |
-    sed -e 's/\\\\/\//g' -e 's/\\:/:/g')"
-fi
+default_sdk "$REPO/$APP"
 tools="$(find_build_tools)" && AAPT2="$(tool_path "$tools" aapt2)" && APKSIGNER="$(tool_path "$tools" apksigner)" ||
   stop "No Android build tools. Set ANDROID_HOME"
-"$APKSIGNER" --version || stop "$NO_JAVA"
+"$APKSIGNER" --version || stop "$(no_java)"
 
 # --- Read the APK ---
 
 # Prints package, version name, version number and fingerprint of the key, one in
-# each line. read_apk_identity stops at the first problem, and then does not say
+# each line. read_apk stops at the first problem, and then does not say
 # what it has read. So the values are printed when it stops.
 WORK_DIR=. APK_PATH=app.apk
 identity() (
   APK_PACKAGE="" APK_VERSION="" APK_VERSION_CODE="" APK_CERT=""
   trap 'printf "%s\n" "$APK_PACKAGE" "$APK_VERSION" "$APK_VERSION_CODE" "$APK_CERT"' EXIT
-  read_apk_identity
+  read_apk
 )
 read_package() { # sets package, name and number. Empty: not readable
   { read -r package; read -r name; read -r number; } < <(APKSIGNER=false identity)
@@ -142,12 +139,12 @@ if [[ "$save" == yes ]]; then
   read_dotenv
   saved=0 missing=""
   put() { # key, value. In quotes, because env_value ends other values at a #
-    if [[ -n "$2" ]]; then saved=$((saved + 1)); else missing+=", $1"; [[ "$1" == UPDATE_RELEASE_REPO ]] || return; fi
-    printf '%s="%s"\n' "$1" "$2" >>new_part # an empty one says: no updates in the app
+    if [[ -n "$2" ]]; then saved=$((saved + 1)); else missing+=", $1"; return; fi
+    printf '%s="%s"\n' "$1" "$2" >>new_part
   }
   put PACKAGE "$package"
   put KEY_SHA256 "$fingerprint"
-  for key in BASE_URL TENANT_ID ENV_NAME UPDATE_RELEASE_REPO; do put "$key" "$(env_value "$key" dotenv)"; done
+  for key in BASE_URL TENANT_ID ENV_NAME; do put "$key" "$(env_value "$key" dotenv)"; done
   put FIREBASE_PROJECT "$project"
   put FIREBASE_APP_ID "$app_id"
   put FIREBASE_API_KEY "$api_key"
@@ -183,8 +180,7 @@ compare() { # ID, text of a PASS, text of a FAIL, then for each value: key in th
     want="$(env_value "$1" part)" have="$3"
     # Other tools write a fingerprint with colons and capital letters.
     [[ "$1" != KEY_SHA256 ]] || want="${want//[: ]/}" want="${want,,}"
-    # UPDATE_RELEASE_REPO can be empty on purpose, if its line is there: the app then has no updates.
-    if [[ -z "$want" ]] && ! { [[ "$1" == UPDATE_RELEASE_REPO ]] && grep -q "^$1=" part; }; then empty+=", $1 is empty"
+    if [[ -z "$want" ]]; then empty+=", $1 is empty"
     elif [[ "$want" != "$have" ]]; then differs+=", $2"; fi
     shift 3
   done
@@ -215,21 +211,29 @@ check_key() {
 }
 
 check_server() {
-  local key values=() more="" good="fits $state"
+  local key values=() more=""
   read_dotenv || { result SERVER FAIL "no .env in the APK"; return; }
   # The app packs each file of its folder, so also the .env-prod of a developer.
   ! grep -q "^$IN_APK/\.env." names || more="the APK has other .env files too"
-  for key in BASE_URL TENANT_ID ENV_NAME UPDATE_RELEASE_REPO; do
+  for key in BASE_URL TENANT_ID ENV_NAME; do
     values+=("$key" "$key" "$(env_value "$key" dotenv)")
   done
-  [[ -n "$(env_value UPDATE_RELEASE_REPO dotenv)" ]] || good+=", no updates in the app"
-  compare SERVER "$good" "differs in: " "${values[@]}"
+  compare SERVER "fits $state" "differs in: " "${values[@]}"
 }
 
 check_firebase() {
   read_firebase || { result FIREBASE FAIL "$problem"; return; }
   compare FIREBASE "fits $state" "differs in: " FIREBASE_APP_ID "app ID" "$app_id" \
     FIREBASE_API_KEY "API key" "$api_key" FIREBASE_PROJECT project "$project"
+}
+
+# KEY, JSON file: the values in the first line that has one. Not every computer has jq.
+json_string() {
+  grep -m1 -oE "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" "$2" | sed -E 's/.*:[[:space:]]*"([^"]*)"$/\1/' || true
+}
+
+json_number() {
+  grep -m1 -oE "\"$1\"[[:space:]]*:[[:space:]]*[0-9]+" "$2" | grep -oE '[0-9]+$' || true
 }
 
 # The answer goes into a file. It is untrusted text: nothing of it may be shown as it is.

@@ -85,6 +85,7 @@ dependencies:
   jailbreak_root_detection: ^1.1.6
   digit_installer:
     path: ../../packages/digit_installer
+  http: ^1.2.0
 
 dev_dependencies:
   flutter_test:

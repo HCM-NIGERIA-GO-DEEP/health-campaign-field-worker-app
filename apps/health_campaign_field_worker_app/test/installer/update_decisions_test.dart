@@ -1,8 +1,10 @@
 // ignore_for_file: depend_on_referenced_packages
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:digit_downloader/digit_downloader.dart' show DownloadProgress;
 import 'package:digit_installer/digit_installer.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:health_campaign_field_worker_app/installer/update_decisions.dart';
 
@@ -16,6 +18,19 @@ UpdateManifest _release(int versionCode,
       baseUrl: baseUrl,
       tenantId: tenantId,
     );
+
+UpdateManifest _with(UpdateManifest m, Map<String, Object?> changes) =>
+    UpdateManifest.fromJson({...m.toJson(), ...changes});
+
+/// A folder that is there and cannot be deleted.
+class _LockedFolder extends Fake implements Directory {
+  @override
+  Future<bool> exists() async => true;
+
+  @override
+  Future<FileSystemEntity> delete({bool recursive = false}) async =>
+      throw const FileSystemException('in use');
+}
 
 void main() {
   group('recheckDecision', () {
@@ -63,43 +78,128 @@ void main() {
     });
   });
 
+  group('cardChangeFor: the whole table', () {
+    // Shown means: on the card, or locks Home.
+    const table = {
+      // decision: (nothing shown, shown, shown with other content)
+      RecheckDecision.newer: (CardChange.show, CardChange.show, CardChange.show),
+      RecheckDecision.replaced: (CardChange.show, CardChange.show, CardChange.show),
+      RecheckDecision.older: (CardChange.show, CardChange.show, CardChange.show),
+      RecheckDecision.same: (CardChange.confirm, CardChange.confirm, CardChange.takeOver),
+      RecheckDecision.upToDate: (CardChange.close, CardChange.close, CardChange.close),
+      RecheckDecision.notFound: (CardChange.close, CardChange.keep, CardChange.keep),
+      RecheckDecision.refused: (CardChange.refuse, CardChange.keep, CardChange.keep),
+      RecheckDecision.unreachable: (CardChange.keep, CardChange.keep, CardChange.keep),
+    };
+
+    test('has a row for every decision', () => expect(table.keys, unorderedEquals(RecheckDecision.values)));
+
+    for (final MapEntry(key: decision, value: row) in table.entries) {
+      test('$decision', () {
+        expect(cardChangeFor(decision, releaseShown: false, contentChanged: false), row.$1);
+        expect(cardChangeFor(decision, releaseShown: true, contentChanged: false), row.$2);
+        expect(cardChangeFor(decision, releaseShown: true, contentChanged: true), row.$3);
+      });
+    }
+  });
+
+  test('sameContent: every field that the phone uses counts', () {
+    final shown = _with(_release(116), {'requiredBelowVersionCode': 116, 'releaseNotes': 'a', 'size': 5});
+    expect(sameContent(shown, _with(shown, {})), isTrue);
+    for (final change in <Map<String, Object?>>[
+      {'lockHome': true},
+      {'requiredBelowVersionCode': 115},
+      {'requiredBelowVersionCode': null},
+      {'downloadUrl': 'filestore:other'},
+      {'releaseNotes': 'b'},
+      {'size': 6},
+      {'version': '2.2.116-b'},
+    ]) {
+      expect(sameContent(shown, _with(shown, change)), isFalse, reason: '$change');
+    }
+  });
+
+  test('checkIntervalFrom: a whole number from 10 to 120, anything else is 10', () {
+    for (final (raw, minutes) in <(Object?, int)>[
+      (10, 10),
+      (11, 11),
+      (60, 60),
+      (119, 119),
+      (120, 120),
+      (121, 120),
+      (100000, 120),
+      (9, 10),
+      (0, 10),
+      (-5, 10),
+      (null, 10),
+      ('60', 10),
+      (60.0, 10),
+      (true, 10),
+      ([60], 10),
+    ]) {
+      expect(checkIntervalFrom(raw), Duration(minutes: minutes), reason: '$raw');
+    }
+  });
+
   group('saved update (offline start)', () {
-    const repo = 'owner/repo';
-    UpdateManifest? usable(String? raw, {int build = 113, String? refusedKey, String expectedRepo = repo}) =>
+    UpdateManifest? usable(String? raw, {int build = 113, String? refusedKey}) =>
         usableSavedUpdate(
           raw,
-          repo: expectedRepo,
           currentVersionCode: build,
           expectedBaseUrl: 'https://uat.example.org/',
           expectedTenantId: 'BA',
           refusedKey: refusedKey,
         );
 
-    test('a newer release from this repo, server and tenant is shown', () {
-      final raw = encodeSavedUpdate(repo: repo, manifest: _release(116));
+    test('a newer release from this server and tenant is shown', () {
+      final raw = encodeSavedUpdate(manifest: _release(116));
       expect(manifestKey(usable(raw)!), manifestKey(_release(116)));
     });
 
+    test('a copy from the GitHub updater (it names a repo) is dropped, also when the rest is right', () {
+      final now = jsonDecode(encodeSavedUpdate(manifest: _release(116))) as Map<String, dynamic>;
+      expect(now.keys, ['manifest']);
+      expect(usable(jsonEncode(now)), isNotNull);
+      for (final repo in ['owner/repo', '', null]) {
+        expect(usable(jsonEncode({'repo': repo, ...now})), isNull, reason: 'repo: $repo');
+      }
+    });
+
     test('dropped once that build (or a newer one) is installed', () {
-      final raw = encodeSavedUpdate(repo: repo, manifest: _release(116));
+      final raw = encodeSavedUpdate(manifest: _release(116));
       expect(usable(raw, build: 116), isNull);
       expect(usable(raw, build: 117), isNull);
     });
 
-    test('dropped for another repo, server or tenant (.env changed between builds)', () {
-      expect(usable(encodeSavedUpdate(repo: repo, manifest: _release(116)), expectedRepo: 'owner/other'), isNull);
-      expect(usable(encodeSavedUpdate(repo: repo, manifest: _release(116, baseUrl: 'https://prod.example.org'))),
+    test('dropped for another server or tenant (.env changed between builds)', () {
+      expect(usable(encodeSavedUpdate(manifest: _release(116, baseUrl: 'https://prod.example.org'))),
           isNull);
-      expect(usable(encodeSavedUpdate(repo: repo, manifest: _release(116, tenantId: 'kb'))), isNull);
+      expect(usable(encodeSavedUpdate(manifest: _release(116, tenantId: 'kb'))), isNull);
     });
 
     test('dropped when refused', () {
-      final raw = encodeSavedUpdate(repo: repo, manifest: _release(116));
+      final raw = encodeSavedUpdate(manifest: _release(116));
+      expect(usable(raw, refusedKey: manifestKey(_release(116))), isNull);
+    });
+
+    test('refused for the signing key in the record: dropped only while the record names that key', () {
+      UpdateManifest named(String key) =>
+          UpdateManifest.fromJson({..._release(116).toJson(), 'signingCertSha256': key});
+      final refused = wrongKeyRefusal(named('aa'));
+      expect(usable(encodeSavedUpdate(manifest: named('aa')), refusedKey: refused), isNull);
+      for (final corrected in [named('bb'), _release(116)]) {
+        expect(usable(encodeSavedUpdate(manifest: corrected), refusedKey: refused), isNotNull);
+      }
+    });
+
+    test('refused for the file itself: dropped with any signing key in the record', () {
+      final raw = encodeSavedUpdate(
+          manifest: UpdateManifest.fromJson({..._release(116).toJson(), 'signingCertSha256': 'aa'}));
       expect(usable(raw, refusedKey: manifestKey(_release(116))), isNull);
     });
 
     test('nothing saved, unreadable or an old shape gives null, not a crash', () {
-      for (final raw in [null, '', 'not json', '[]', '{"repo":"owner/repo"}', '{"repo":"owner/repo","manifest":{}}']) {
+      for (final raw in [null, '', 'not json', '[]', '{}', '{"manifest":{}}']) {
         expect(usable(raw), isNull, reason: '$raw');
       }
     });
@@ -175,6 +275,40 @@ void main() {
     });
   });
 
+  group('old download folder', () {
+    late List<String?> logged;
+    setUp(() {
+      logged = [];
+      final before = debugPrint;
+      debugPrint = (message, {wrapWidth}) => logged.add(message);
+      addTearDown(() => debugPrint = before);
+    });
+
+    test('deleteOldDownloadFolder deletes that one folder and nothing beside it', () async {
+      final support = await Directory.systemTemp.createTemp('old_download_folder');
+      addTearDown(() => support.delete(recursive: true));
+      File at(String path) => File('${support.path}/$path')..createSync(recursive: true);
+      final old = at('app_flutter/digit_downloader/digit_installer.116.a');
+      final oldState = at('app_flutter/digit_downloader/state/x.json');
+      final neighbour = at('app_flutter/db.sqlite');
+      final current = at('digit_downloader/digit_installer.117.b');
+      await deleteOldDownloadFolder(support);
+      expect([old.existsSync(), oldState.existsSync(), old.parent.existsSync()], [false, false, false]);
+      expect([neighbour.existsSync(), current.existsSync()], [true, true]);
+      await deleteOldDownloadFolder(support); // The folder is gone: fine.
+      expect(logged, isEmpty);
+    });
+
+    test('a folder that cannot be deleted is logged and stops nothing', () async {
+      final support = Directory('support');
+      await IOOverrides.runZoned(
+        () => deleteOldDownloadFolder(support),
+        createDirectory: (_) => _LockedFolder(),
+      );
+      expect(logged, [contains('in use')]);
+    });
+  });
+
   group('messages', () {
     test('a tap offline says internet is needed', () {
       expect(actionMessage(UpdateOutcome.noInternet), startsWith('Internet needed'));
@@ -184,10 +318,10 @@ void main() {
       expect(actionMessage(UpdateOutcome.newer, version: '2.2.117'), contains('2.2.117'));
     });
 
-    test('a release that turned required says so, names its version and the button to tap', () {
+    test('a release that turned required says so, names its version and what to tap', () {
       expect(
         actionMessage(UpdateOutcome.becameRequired, version: '2.2.116'),
-        'Version 2.2.116 is now required. Tap Install now to continue.',
+        'Version 2.2.116 is now required. Tap the update card again to continue.',
       );
     });
 
@@ -211,6 +345,34 @@ void main() {
     test('side menu up to date names the installed version', () {
       expect(menuMessage(UpdateOutcome.upToDate, cardShown: false, currentVersion: '2.2.113'), contains('2.2.113'));
     });
+
+    test('each answer of the server has its own text after a tap', () {
+      String? text(UpdateOutcome o) => actionMessage(o, version: '2.2.116');
+      expect(text(UpdateOutcome.notFound), "Couldn't confirm this update. Try again in a few minutes.");
+      expect(text(UpdateOutcome.upToDate), 'This update is no longer offered.');
+      expect(text(UpdateOutcome.older), 'Version 2.2.116 is offered now. Tap Update now to continue.');
+      expect(text(UpdateOutcome.refused),
+          'The update offered now is not for this app. Tell the team that publishes updates.');
+    });
+
+    test('side menu: no record and a foreign record, with and without a card', () {
+      String text(UpdateOutcome o, bool card) =>
+          menuMessage(o, cardShown: card, version: '2.2.116', currentVersion: '2.2.113');
+      expect(text(UpdateOutcome.notFound, true), "Couldn't confirm this update. Try again in a few minutes.");
+      expect(text(UpdateOutcome.notFound, false), 'No update is offered now.');
+      for (final card in [true, false]) {
+        expect(text(UpdateOutcome.refused, card),
+            'The update offered now is not for this app. Tell the team that publishes updates.');
+      }
+      expect(text(UpdateOutcome.unreachable, true),
+          "Couldn't reach the update server. Version 2.2.116, found earlier, is shown on Home. Try again later.");
+      expect(text(UpdateOutcome.unreachable, false), "Couldn't reach the update server. Try again later.");
+      // These three did reach it.
+      for (final o in [UpdateOutcome.skipped, UpdateOutcome.recordsWaiting, UpdateOutcome.permissionNeeded]) {
+        expect(text(o, true), 'Version 2.2.116 is available. Open Home to update.', reason: '$o');
+      }
+      expect(text(UpdateOutcome.older, true), 'Version 2.2.116 is available. Open Home to update.');
+    });
   });
 
   group('one tap: a dropped download continues by itself only when that can help', () {
@@ -220,6 +382,8 @@ void main() {
       expect(resumesByItself(const NetworkFailure('server error', null, 500)), isTrue);
       expect(resumesByItself(const NetworkFailure('timeout', null, 408)), isTrue);
       expect(resumesByItself(const NetworkFailure('slow down', null, 429)), isTrue);
+      // An expired link answers 403: a restart asks for a new one.
+      expect(resumesByItself(const NetworkFailure('forbidden', null, 403)), isTrue);
       expect(resumesByItself(const DownloadIncomplete(bytesReceived: 5, totalBytes: 10)), isTrue);
     });
 
@@ -229,14 +393,15 @@ void main() {
       expect(downloadStatusIn('java.io.IOException: Unexpected status 503 for ranged request'), 503);
       expect(downloadStatusIn('Connection reset'), isNull);
       expect(resumesByItself(const NetworkFailure('Unexpected status 404 for ranged request')), isFalse);
-      expect(resumesByItself(const NetworkFailure('Unexpected status 403 for ranged request')), isFalse);
+      expect(resumesByItself(const NetworkFailure('Unexpected status 403 for ranged request')), isTrue);
+      expect(resumesByItself(const NetworkFailure('Unexpected status 401 for ranged request')), isFalse);
       expect(resumesByItself(const NetworkFailure('Unexpected status 503 for ranged request')), isTrue);
       expect(resumesByItself(const NetworkFailure('Unexpected status 429 for ranged request')), isTrue);
     });
 
     test('a missing file, a bad file, a refusal or a full disk: no', () {
       expect(resumesByItself(const NetworkFailure('gone', null, 404)), isFalse);
-      expect(resumesByItself(const NetworkFailure('forbidden', null, 403)), isFalse);
+      expect(resumesByItself(const NetworkFailure('login', null, 401)), isFalse);
       expect(resumesByItself(const NetworkFailure('client error', null, 499)), isFalse);
       expect(resumesByItself(const ChecksumMismatch(expectedSha256: 'a', actualSha256: 'b')), isFalse);
       expect(
@@ -321,8 +486,7 @@ void main() {
 
     test('a saved update written without the key reads as not required', () {
       final saved = usableSavedUpdate(
-        encodeSavedUpdate(repo: 'o/r', manifest: _release(116)),
-        repo: 'o/r',
+        encodeSavedUpdate(manifest: _release(116)),
         currentVersionCode: 113,
       );
       expect(isRequired(saved!, 113), isFalse);
@@ -330,8 +494,7 @@ void main() {
 
     test('a saved required update is still required after a restart', () {
       final saved = usableSavedUpdate(
-        encodeSavedUpdate(repo: 'o/r', manifest: required(125)),
-        repo: 'o/r',
+        encodeSavedUpdate(manifest: required(125)),
         currentVersionCode: 113,
       );
       expect(isRequired(saved!, 113), isTrue);

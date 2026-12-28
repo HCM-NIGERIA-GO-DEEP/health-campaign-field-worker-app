@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs tools/release/check_apk.sh on small APKs, with a fake aapt2, apksigner
+# Runs tools/release/check_apk.sh and read_apk.sh on small APKs, with a fake aapt2, apksigner
 # and curl. Needs no Android tools, Java, key or network. All values are made up.
 #   bash tools/test/check_apk_test.sh
 set -uo pipefail
@@ -9,6 +9,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/../release/read_zip.sh"
 can_read_zip || { echo "This needs unzip" >&2; exit 2; }
 SCRIPT="${CHECK_APK:-$HERE/../release/check_apk.sh}"
+READER="${READ_APK:-$HERE/../release/read_apk.sh}"
 APP=apps/health_campaign_field_worker_app
 ONLINE=HCM-NIGERIA-GO-DEEP/health-campaign-field-worker-app
 unset $(git rev-parse --local-env-vars) # set in a git hook: these tests would then write to that repo
@@ -33,7 +34,7 @@ CERT="$(repeat a1 32)" CERT_2="$(repeat b2 32)"
 URL=https://server-one.example.invalid/ URL_2=https://server-two.example.invalid/
 TENANT=tenantone TENANT_2=tenanttwo
 ENVIRONMENT=ENVONE ENVIRONMENT_2=ENVTWO
-UPDATES=owner-one/updates-one UPDATES_2=owner-two/updates-two
+UPDATES=owner-one/updates-one UPDATES_2=owner-two/updates-two # a setting that older APKs and values files still have
 PROJECT=project-one PROJECT_2=project-two
 SENDER=111111111111 SENDER_2=222222222222
 APP_ID="1:$SENDER:android:$(repeat c3 11)" APP_ID_2="1:$SENDER_2:android:$(repeat d4 11)"
@@ -45,7 +46,8 @@ PRIVATE=("$CERT" "$CERT_2" server-one server-two "$TENANT" "$TENANT_2" "$ENVIRON
   "$PERSON" "$ADDRESS" hcm-private-folder)
 
 # Each fake also says private things on both channels, as the real ones do.
-mkdir -p "$ROOT/bin" "$ROOT/sdk/build-tools/9.0.0" "$ROOT/sdk/build-tools/34.0.0" "$ROOT/tmp" "$ROOT/apk"
+mkdir -p "$ROOT/bin" "$ROOT/sdk/build-tools/9.0.0" "$ROOT/sdk/build-tools/34.0.0" "$ROOT/sdk/build-tools/old-copy" "$ROOT/tmp" "$ROOT/apk"
+echo x >"$ROOT/sdk/build-tools/zzz.apk" # people leave other files there
 TOOLS="$ROOT/sdk/build-tools/34.0.0"
 export CERT PACKAGE VERSION NUMBER NOISE="${PRIVATE[*]}"
 cat >"$TOOLS/aapt2" <<'EOF'
@@ -53,6 +55,7 @@ cat >"$TOOLS/aapt2" <<'EOF'
 echo "$0 $PWD $NOISE" >&2
 [[ "$*" == "dump badging app.apk" && -f app.apk ]] || exit 9
 [[ "${FAKE_AAPT2:-}" != fails && ! ("${FAKE_AAPT2:-}" == fails_later && -f badging) ]] || { echo "app.apk: error in $PWD"; exit 1; }
+[[ -z "${FAKE_NEW_BUILD:-}" ]] || echo "another APK" >"$FAKE_NEW_BUILD" # a build that ends while the APK is read
 echo "package: name='${FAKE_PACKAGE:-$PACKAGE}' versionCode='${FAKE_NUMBER:-$NUMBER}' versionName='${FAKE_VERSION:-$VERSION}' platformBuildVersionName='14'"
 p="uses-permission: name='android.permission"
 grep -vF -- "${FAKE_WITHOUT:-no line has this}" <<END
@@ -176,7 +179,7 @@ PIN="$(git -C "$ROOT/config" rev-parse HEAD)"
 BASE="$ROOT/my repo"
 mkdir -p "$BASE/tools/release" "$BASE/$APP/android"
 git init -q "$BASE"
-cp "$HERE/../github_publish.sh" "$BASE/tools/"
+cp "$READER" "$BASE/tools/release/read_apk.sh"
 cp "$SCRIPT" "$BASE/tools/release/check_apk.sh"
 cp "$HERE/../release/read_zip.sh" "$BASE/tools/release/"
 printf '%s\n' "$APP/assets/configs/" tools/apk-values.env build/ local.properties >"$BASE/.gitignore"
@@ -208,7 +211,7 @@ part() { # name of the part, [line that is different]
   local line
   echo "[$1]"
   for line in "PACKAGE=\"$PACKAGE\"" "KEY_SHA256=\"$CERT\"" "BASE_URL=\"$URL\"" "TENANT_ID=\"$TENANT\"" \
-    "ENV_NAME=\"$ENVIRONMENT\"" "UPDATE_RELEASE_REPO=\"$UPDATES\"" "FIREBASE_PROJECT=\"$PROJECT\"" \
+    "ENV_NAME=\"$ENVIRONMENT\"" "FIREBASE_PROJECT=\"$PROJECT\"" \
     "FIREBASE_APP_ID=\"$APP_ID\"" "FIREBASE_API_KEY=\"$API_KEY\""; do
     [[ "${line%%=*}" != "${2%%=*}" ]] || line="$2"
     echo "$line"
@@ -223,9 +226,9 @@ part() { # name of the part, [line that is different]
   part url-differs "BASE_URL=$URL_2"
   part tenant-differs "TENANT_ID=$TENANT_2"
   part env-differs "ENV_NAME=${ENVIRONMENT,,}"
-  part updates-differ "UPDATE_RELEASE_REPO=$UPDATES_2"
-  part updates-off 'UPDATE_RELEASE_REPO=""'
-  part empty-lines x | sed -E 's/^(BASE_URL|TENANT_ID|ENV_NAME|UPDATE_RELEASE_REPO)=.*/\1=""/'
+  part old-line x; echo "UPDATE_RELEASE_REPO=\"$UPDATES_2\""
+  part old-empty-line x; echo 'UPDATE_RELEASE_REPO=""'
+  part empty-lines x | sed -E 's/^(BASE_URL|TENANT_ID|ENV_NAME)=.*/\1=""/'
   part project-differs "FIREBASE_PROJECT=$PROJECT_2"
   part app-id-differs "FIREBASE_APP_ID=$APP_ID_2"
   part api-key-differs "FIREBASE_API_KEY=$API_KEY_2"
@@ -244,11 +247,11 @@ mkdir -p "$ROOT/apk/$IN_APK/assets/configs" "$ROOT/apk/lib/arm64-v8a" "$ROOT/apk
 echo x >"$ROOT/apk/AndroidManifest.xml"
 cp -r "$ROOT/config/json" "$ROOT/apk/$IN_APK/assets/configs/"
 printf 'start=%s 0\nend=%s 0\n' "$COMMIT" "$COMMIT" >"$ROOT/apk/assets/build_stamp.txt"
-dotenv() { # url, tenant, environment, update repo
-  printf '# Server\r\n#BASE_URL="%s"\r\nBASE_URL="%s"\r\nTENANT_ID="%s"\r\nENV_NAME="%s"\r\nUPDATE_RELEASE_REPO="%s" \r\n' \
-    "$URL_2" "$@"
+dotenv() { # url, tenant, environment
+  printf '# Server\r\n#BASE_URL="%s"\r\nBASE_URL="%s"\r\nTENANT_ID="%s"\r\nENV_NAME="%s" \r\n' "$URL_2" "$@"
 }
-dotenv "$URL" "$TENANT" "$ENVIRONMENT" "$UPDATES" >"$ROOT/apk/$IN_APK/.env"
+old_dotenv() { dotenv "$URL" "$TENANT" "$ENVIRONMENT"; printf 'UPDATE_RELEASE_REPO="%s"\r\n' "$UPDATES"; }
+dotenv "$URL" "$TENANT" "$ENVIRONMENT" >"$ROOT/apk/$IN_APK/.env"
 echo x >"$ROOT/apk/$IN_APK/_env.json" # not an .env file
 code() { # app ID, sender ID, API key, project, bucket: the texts in compiled code
   local text n
@@ -333,7 +336,6 @@ asked_about() { # commit: GitHub got these two questions, and no other
 https://api.github.com/repos/$ONLINE/actions/workflows/source-checks.yml/runs?head_sha=$1&status=completed&per_page=10"
 }
 TOO_MANY="GitHub takes no more questions from this network for now. Try again in an hour"
-publish_takes_it() { (source "$HERE/../github_publish.sh"; APK_PATH="$APK"; require_checked_apk) >/dev/null 2>&1; }
 
 IDS="PACKAGE VERSION KEY SERVER FIREBASE COMMIT CONTENTS CONFIG SOURCE"
 only() { # the IDs that do not pass; all others pass
@@ -355,7 +357,7 @@ all_good() {
   result PACKAGE PASS "$PACKAGE"
   result VERSION PASS "2.2.130 (130)"
   result KEY PASS "the key of demo-uat"
-  result SERVER PASS "fits demo-uat"; never_says "no updates"
+  result SERVER PASS "fits demo-uat"
   result FIREBASE PASS "fits demo-uat"
   result COMMIT PASS "${COMMIT:0:9}, nothing uncommitted"; never_says "Your folder"
   result CONTENTS PASS "4 permissions, Android 21 and newer, code for arm64-v8a, armeabi-v7a"
@@ -370,7 +372,6 @@ all_good() {
   check "what is not checked" has "$REPORT" \
     "Not checked: other lines of .env, the Flutter version, and the config on the server. Phones use that config first."
   asked_about "$COMMIT"
-  check "github_publish.sh can read this report" publish_takes_it
 }
 
 wrong_options() {
@@ -421,8 +422,8 @@ no_apk() {
 }
 
 no_tools() {
-  start no_publish_script own; rm "$R/tools/github_publish.sh"; apk
-  could_not_start "There is no tools/github_publish.sh"
+  start no_reader own; rm "$R/tools/release/read_apk.sh"; apk
+  could_not_start "There is no tools/release/read_apk.sh"
   start no_zip_script own; rm "$R/tools/release/read_zip.sh"; apk
   could_not_start "There is no tools/release/read_zip.sh"
   start no_sdk own; old_report; apk ANDROID_HOME=
@@ -579,7 +580,7 @@ version() {
   result VERSION FAIL "the APK has 2.2.13 (130)."
   start another_number; apk FAKE_NUMBER=13; only VERSION
   result VERSION FAIL "the APK has 2.2.130 (13)."
-  # The publish script stops at such a name, before it looks at the key.
+  # read_apk stops at such a name, before it looks at the key.
   start strange_name; apk "FAKE_VERSION=2.2 $ROOT" "FAKE_PACKAGE=$ROOT"; only PACKAGE VERSION CONTENTS
   result PACKAGE FAIL "the package in the APK is not readable"
   result VERSION FAIL "the version in the APK is not readable"
@@ -606,11 +607,11 @@ server() {
   start environment; run FAKE_RUN=403 env-differs "$VERSION+$NUMBER" "$APK"; only SERVER SOURCE
   result SOURCE "NOT RUN" "$TOO_MANY (HTTP 403)"
   result SERVER FAIL "differs in: ENV_NAME" # the app reads prod and PROD as different
-  start updates; run FAKE_RUN=500 updates-differ "$VERSION+$NUMBER" "$APK"; only SERVER SOURCE
+  start old_line; run FAKE_RUN=500 old-line "$VERSION+$NUMBER" "$APK"; only SOURCE
   result SOURCE "NOT RUN" "GitHub did not answer (HTTP 500)"
-  result SERVER FAIL "differs in: UPDATE_RELEASE_REPO"
+  result SERVER PASS "fits old-line"
   start nearly_the_same # the app puts address and path together, so it needs the last /
-  dotenv "${URL%/}" "${TENANT^}" "$ENVIRONMENT" "$UPDATES" >"$T/env"
+  dotenv "${URL%/}" "${TENANT^}" "$ENVIRONMENT" >"$T/env"
   change_apk cp "$T/env" "$IN_APK/.env"; apk; only SERVER
   result SERVER FAIL "differs in: BASE_URL, TENANT_ID"
   start no_env; change_apk rm "$IN_APK/.env"; apk; only SERVER
@@ -621,7 +622,7 @@ server() {
   run url-differs "$VERSION+$NUMBER" "$APK"; only SERVER
   result SERVER FAIL "the APK has other .env files too; differs in: BASE_URL"; never_says .env.example
   start env_of_another_state
-  dotenv "$URL_2" "$TENANT_2" "$ENVIRONMENT" "$UPDATES" >"$T/env"
+  dotenv "$URL_2" "$TENANT_2" "$ENVIRONMENT" >"$T/env"
   change_apk cp "$T/env" "$IN_APK/.env"; apk; only SERVER
   result SERVER FAIL "differs in: BASE_URL, TENANT_ID"
 }
@@ -630,25 +631,24 @@ empty_in_the_file() {
   start empty; run empty-uat "$VERSION+$NUMBER" "$APK"; only PACKAGE KEY SERVER FIREBASE
   result PACKAGE FAIL "PACKAGE is empty in tools/apk-values.env"
   result KEY FAIL "KEY_SHA256 is empty in tools/apk-values.env"
-  result SERVER FAIL "BASE_URL is empty, TENANT_ID is empty, ENV_NAME is empty, UPDATE_RELEASE_REPO is empty in tools/apk-values.env"
+  result SERVER FAIL "BASE_URL is empty, TENANT_ID is empty, ENV_NAME is empty in tools/apk-values.env"
   result FIREBASE FAIL "FIREBASE_APP_ID is empty, FIREBASE_API_KEY is empty, FIREBASE_PROJECT is empty in tools/apk-values.env"
   says "Not passed. Failed: PACKAGE, KEY, SERVER, FIREBASE. Do not publish this APK."
   start empty_on_both_sides; echo x >"$T/env"; change_apk cp "$T/env" "$IN_APK/.env"
   run empty-uat "$VERSION+$NUMBER" "$APK"
-  result SERVER FAIL "BASE_URL is empty, TENANT_ID is empty, ENV_NAME is empty, UPDATE_RELEASE_REPO is empty in tools/apk-values.env"
+  result SERVER FAIL "BASE_URL is empty, TENANT_ID is empty, ENV_NAME is empty in tools/apk-values.env"
   run empty-lines "$VERSION+$NUMBER" "$APK"; only SERVER
   result SERVER FAIL "BASE_URL is empty, TENANT_ID is empty, ENV_NAME is empty in tools/apk-values.env"
 }
 
-updates_off() { # the app has no updates when UPDATE_RELEASE_REPO is empty, so there empty can be right
-  start updates_off; dotenv "$URL" "$TENANT" "$ENVIRONMENT" "" >"$T/env"; change_apk cp "$T/env" "$IN_APK/.env"
-  run updates-off "$VERSION+$NUMBER" "$APK"
-  check "exit 0" test "$CODE" -eq 0
-  result SERVER PASS "fits updates-off, no updates in the app"
-  apk; only SERVER
-  result SERVER FAIL "differs in: UPDATE_RELEASE_REPO"
-  start off_only_in_the_file; run updates-off "$VERSION+$NUMBER" "$APK"; only SERVER
-  result SERVER FAIL "differs in: UPDATE_RELEASE_REPO"
+old_update_setting() { # APKs and values files from before the file service have it. Nothing reads it now
+  local state
+  for state in demo-uat old-line old-empty-line; do
+    start "old_apk_$state"; old_dotenv >"$T/env"; change_apk cp "$T/env" "$IN_APK/.env"
+    run "$state" "$VERSION+$NUMBER" "$APK"
+    check "exit 0" test "$CODE" -eq 0
+    result SERVER PASS "fits $state"; never_says UPDATE_
+  done
 }
 
 firebase() {
@@ -933,7 +933,7 @@ save() {
   start first_time own; local file="$R/tools/apk-values.env"
   rm "$file"; run --save new-uat "$APK"
   check "exit 0" test "$CODE" -eq 0
-  says "Saved 9 values for [new-uat] in tools/apk-values.env, from version 2.2.130 (130)"
+  says "Saved 8 values for [new-uat] in tools/apk-values.env, from version 2.2.130 (130)"
   windows || check "only you can read it" test "$(ls -l "$file" | cut -c1-10)" = "-rw-------"
   check "no report" test ! -e "$APK.report.md"
   check "asked nothing" test ! -s "$CALLS"
@@ -948,7 +948,7 @@ save_next_to_others() {
   start no_line_end own; local file="$R/tools/apk-values.env"
   printf '[old-uat]\nPACKAGE="x"' >"$file"; cp "$file" "$T/before"
   # Without quotes, the text after a # would be lost.
-  dotenv "$URL#/one" "$TENANT" "$ENVIRONMENT" "$UPDATES" >"$T/env"; change_apk cp "$T/env" "$IN_APK/.env"
+  dotenv "$URL#/one" "$TENANT" "$ENVIRONMENT" >"$T/env"; change_apk cp "$T/env" "$IN_APK/.env"
   run --save new-uat "$APK"
   check "exit 0" test "$CODE" -eq 0
   check "keeps the other part" cmp -s <(head -c "$(wc -c <"$T/before")" "$file") "$T/before"
@@ -960,17 +960,16 @@ save_next_to_others() {
   check "changes nothing" cmp -s "$R/tools/apk-values.env" "$T/before"
 }
 
-save_without_update_repo() {
-  start old_apk own; grep -v UPDATE_ "$ROOT/apk/$IN_APK/.env" >"$T/env"; change_apk cp "$T/env" "$IN_APK/.env"
-  run --save old-uat "$APK"
+save_what_is_there() {
+  start old_apk own; local file="$R/tools/apk-values.env"
+  old_dotenv >"$T/env"; change_apk cp "$T/env" "$IN_APK/.env"; run --save old-uat "$APK"
   check "exit 0" test "$CODE" -eq 0
-  says "Saved 8 values"; says "Not in this APK: UPDATE_RELEASE_REPO"
-  run old-uat "$VERSION+$NUMBER" "$APK"
-  check "the APK fits its own values" test "$CODE" -eq 0
-  start no_env own; change_apk rm "$IN_APK/.env"; run --save no-env "$APK"
+  says "Saved 8 values"; never_says "Not in this APK"
+  check "does not save the old setting" test -z "$(sed '1,/old-uat/d' "$file" | grep UPDATE_)"
+  start no_env own; file="$R/tools/apk-values.env"; change_apk rm "$IN_APK/.env"; run --save no-env "$APK"
   check "exit 0" test "$CODE" -eq 0
-  says "Saved 5 values"; says "Not in this APK: BASE_URL, TENANT_ID, ENV_NAME, UPDATE_RELEASE_REPO"
-  check "only that one can be empty" test "$(sed '1,/no-env/d' "$R/tools/apk-values.env" | grep '=""')" = 'UPDATE_RELEASE_REPO=""'
+  says "Saved 5 values"; says "Not in this APK: BASE_URL, TENANT_ID, ENV_NAME"
+  check "no empty line" test -z "$(sed '1,/no-env/d' "$file" | grep '=""')"
 }
 
 save_refused() {
@@ -1010,13 +1009,204 @@ the_search_for_private_values() { # finds each of them, also in capital letters
   check "finds nothing in a good text" test -z "$(private_in "PASS KEY the key of demo-uat")"
 }
 
+# --- tools/release/read_apk.sh, started by itself ---
+
+reader() { # variables, then the arguments. Sets OUT, ERR and CODE
+  local vars=("BUILD_TOOLS=$TOOLS")
+  while [[ "${1:-}" == [A-Z]*=* ]]; do vars+=("$1"); shift; done
+  OUT="$(cd "$T" && env "${vars[@]}" bash "$R/tools/release/read_apk.sh" "$@" 2>"$T/err")"; CODE=$?
+  ERR="$(cat "$T/err")"
+  check "leaves no temporary folder" test -z "$(ls -A "$TMPDIR" 2>/dev/null)"
+}
+lines() { # url, tenant, path of MDMS or nothing: what the reader prints for the APK of this test
+  printf '%s\n' "PACKAGE=$PACKAGE" "VERSION=$VERSION" "VERSION_CODE=$NUMBER" "CERT_SHA256=$CERT" "BASE_URL=$1" "TENANT_ID=$2" \
+    "MDMS_API_PATH=${3:-}" "SHA256=$(sha256sum <"$APK" | cut -d' ' -f1)" "SIZE=$(wc -c <"$APK" | tr -d ' ')"
+}
+prints() { # url, tenant, path of MDMS or nothing
+  check "exit 0" test "$CODE" -eq 0
+  check "prints the nine lines, and no other" test "$OUT" = "$(lines "$@")"
+}
+stops() { # reason
+  check "exit 1" test "$CODE" -eq 1
+  check "prints no value" test -z "$OUT"
+  check "says why: '$1' (says '${ERR##*$'\n'}')" test "${ERR##*$'\n'}" = "STOP: $1"
+}
+env_file() { # lines of a .env: puts it into the APK
+  printf '%s\r\n' "$@" >"$T/env"; change_apk cp "$T/env" "$IN_APK/.env"
+}
+
+reader_reads() {
+  start reader_good; reader "$APK"; prints "$URL" "$TENANT"
+  start reader_short_path; mv "$APK" "$T/-a b.apk"; APK="$T/-a b.apk"; reader "-a b.apk"; prints "$URL" "$TENANT"
+  start reader_old_apk; old_dotenv >"$T/env"; change_apk cp "$T/env" "$IN_APK/.env"
+  reader "$APK"; prints "$URL" "$TENANT"
+  start reader_new_build; local want; want="$(lines "$URL" "$TENANT")"; reader "FAKE_NEW_BUILD=$APK" "$APK"
+  check "size and checksum are of the file that was read" test "$CODE$OUT" = "0$want"
+  start reader_relative_folder; reader TMPDIR=tmp "$APK"; prints "$URL" "$TENANT"
+  start reader_colons; reader "FAKE_CERT=$(sed 's/../&:/g; s/:$//' <<<"${CERT^^}")" "$APK"; prints "$URL" "$TENANT"
+  windows || return 0
+  start reader_windows_path; reader "$(cygpath -w "$APK")"; prints "$URL" "$TENANT"
+  start reader_without_unzip; reader "$NO_UNZIP" "$APK"; prints "$URL" "$TENANT"
+  check "no Windows line ends" lacks "$(bash "$R/tools/release/read_apk.sh" "$APK" 2>/dev/null | od -c)" '\r'
+}
+
+reader_values() { # as the app reads them, and to the end of the line
+  local odd="${URL}a=b?c=d&e=\$HOME#f \"g"
+  start reader_odd; env_file "BASE_URL='$odd'" 'TENANT_ID=ten=ant  # a remark'; reader "$APK"; prints "$odd" "ten=ant"
+  start reader_first_wins; env_file "#BASE_URL=$URL_2" "BASE_URL=$URL" "BASE_URL=$URL_2" "export TENANT_ID=\"$TENANT\""
+  reader "$APK"; prints "$URL" "$TENANT"
+  start reader_byte_order_mark; env_file $'\xef\xbb\xbf'"BASE_URL=$URL" "TENANT_ID=$TENANT"
+  reader "$APK"; prints "$URL" "$TENANT"
+  start reader_mdms_path; env_file "BASE_URL=$URL" "TENANT_ID=$TENANT" 'MDMS_API_PATH="other/v1/_search"'
+  reader "$APK"; prints "$URL" "$TENANT" "other/v1/_search"
+  start reader_no_mdms_path; env_file "BASE_URL=$URL" "TENANT_ID=$TENANT" "#MDMS_API_PATH=other/v1/_search"
+  reader "$APK"; prints "$URL" "$TENANT" ""
+}
+
+reader_stops() {
+  start reader_aapt2_fails; reader FAKE_AAPT2=fails "$APK"; stops "aapt2 could not read app.apk."
+  start reader_package; reader "FAKE_PACKAGE=org.example one" "$APK"; stops "Unexpected package name in the APK."
+  start reader_number; reader FAKE_NUMBER=13a "$APK"; stops "No numeric versionCode in the APK."
+  start reader_version; reader FAKE_VERSION=2.2.130+5 "$APK"; stops "Unexpected versionName '2.2.130+5'."
+  start reader_control_in_version; reader $'FAKE_VERSION=2.2\e]0;x\a\xc2\x9b' "$APK"; stops "Unexpected versionName '2.2]0;x'."
+  start reader_words_of_tools # a name in the APK must not change the terminal of the person who reads it
+  reader $'NOISE=one\e[31m\xc2\x9btwo' FAKE_AAPT2=fails "$APK"; stops "aapt2 could not read app.apk."
+  check "shows what aapt2 says, as plain text" has "$ERR" "one[31mtwo"
+  reader $'NOISE=one\e[31m\xc2\x9btwo' FAKE_SIGNER=broken "$APK"; stops "apksigner: the APK signature is not valid."
+  check "shows what both say, as plain text" test "$(grep -c 'one\[31mtwo$' <<<"$ERR")" -eq 2
+  start reader_two_signers; reader FAKE_SIGNER=two "$APK"; stops "Expected exactly one signer."
+  start reader_broken; reader FAKE_SIGNER=broken "$APK"; stops "apksigner: the APK signature is not valid."
+  start reader_short_key; reader FAKE_CERT=a1 "$APK"; stops "Could not read the signing certificate digest."
+  start reader_no_env; change_apk rm "$IN_APK/.env"; reader "$APK"; stops "The APK has no bundled .env."
+  start reader_no_url; env_file 'BASE_URL=""' "TENANT_ID=$TENANT"; reader "$APK"; stops "BASE_URL is empty in the APK's .env."
+  start reader_no_tenant; env_file "BASE_URL=$URL" "#TENANT_ID=$TENANT"; reader "$APK"; stops "TENANT_ID is empty in the APK's .env."
+  start reader_control_character; env_file "BASE_URL=\"$URL"$'\e'"\"" "TENANT_ID=$TENANT"; reader "$APK"
+  stops "A server value in the APK's .env has a control character."
+  start reader_control_in_tenant; env_file "BASE_URL=$URL" "TENANT_ID=ten"$'\e'"ant"; reader "$APK"
+  stops "A server value in the APK's .env has a control character."
+  start reader_zero_byte # grep then does not print the line. An older one says "Binary file ... matches", a newer one nothing
+  printf 'BASE_URL=%s\0x\r\nTENANT_ID=%s\r\n' "$URL" "$TENANT" >"$T/env"; change_apk cp "$T/env" "$IN_APK/.env"; reader "$APK"
+  check "exit 1" test "$CODE" -eq 1
+  check "prints no value" test -z "$OUT"
+  check "says why (says '${ERR##*$'\n'}')" has "${ERR##*$'\n'}" "STOP: "
+  start reader_empty_mdms_path; env_file "BASE_URL=$URL" "TENANT_ID=$TENANT" "MDMS_API_PATH="; reader "$APK"
+  stops "MDMS_API_PATH has no value in the APK's .env. Give it one, or take the line out."
+  start reader_control_in_path; env_file "BASE_URL=$URL" "TENANT_ID=$TENANT" "MDMS_API_PATH=other"$'\e'"/v1"; reader "$APK"
+  stops "A server value in the APK's .env has a control character."
+}
+
+reader_does_not_guess() { # lines that env_value reads in another way than the app. Then no value is better than a wrong one
+  local key line n=0
+  while read -r key line; do
+    n=$((n + 1)); start "reader_unclear_$n"
+    # The line comes first, so it wins over the good one of the same key.
+    env_file "$key=$line" "BASE_URL=$URL" "TENANT_ID=$TENANT"; reader "$APK"
+    stops "$key in the APK's .env is not clear. Write it in single quotes, with no remark behind it."
+  done <<'LINES'
+TENANT_ID 'ng' # don't change
+TENANT_ID "ng" # "old"
+TENANT_ID a$B
+TENANT_ID "a${B}"
+TENANT_ID "a\nb"
+TENANT_ID 'a\'b'
+TENANT_ID 'ng\'
+BASE_URL "https://server.example.invalid/$PART"
+MDMS_API_PATH 'other/v1/_search' # it's new
+LINES
+  # The app reads these as env_value does.
+  start reader_clear; env_file "BASE_URL=${URL}?a=\"b\"" "TENANT_ID=\"$TENANT\" # it's \$5" "MDMS_API_PATH='a\$b\\c\"d' # new"
+  reader "$APK"; prints "${URL}?a=\"b\"" "$TENANT" "a\$b\\c\"d"
+}
+
+reader_files() {
+  local broken="This file is not an APK, or a part of it is missing."
+  start reader_no_option; reader; stops "Use: read_apk.sh <APK>"
+  start reader_two_options; reader "$APK" "$APK"; stops "Use: read_apk.sh <APK>"
+  start reader_no_such_file; reader "$T/none.apk"; stops "There is no such APK."
+  start reader_a_folder; reader "$T"; stops "There is no such APK."
+  start reader_a_text; echo x >"$APK"; reader "$APK"; stops "$broken"
+  start reader_another_zip; change_apk rm AndroidManifest.xml; reader "$APK"; stops "$broken"
+  start reader_no_temporary_folder; TMPDIR="$T/none" reader "$APK"; stops "There is no temporary folder, or no space in it."
+  windows || return 0 # for tar.exe alone, these two are good files
+  start reader_no_last_byte; head -c -1 "$ROOT/good.apk" >"$APK"; reader "$NO_UNZIP" "$APK"; stops "$broken"
+  start reader_no_middle; { head -c 300 "$ROOT/good.apk"; tail -c +401 "$ROOT/good.apk"; } >"$APK"
+  reader "$NO_UNZIP" "$APK"; stops "$broken"
+}
+
+reader_tools() {
+  start reader_no_unzip; reader "$NO_UNZIP" SYSTEMROOT= "$APK"; stops "Nothing here can read a zip file. Install unzip."
+  start reader_no_zip_script own; rm "$R/tools/release/read_zip.sh"; reader "$APK"; stops "There is no tools/release/read_zip.sh."
+  start reader_no_java; reader FAKE_SIGNER=no_java "$APK"
+  stops "apksigner does not start. It needs Java: set JAVA_HOME to your JDK folder (flutter doctor -v shows it)."
+  start reader_no_sdk; reader BUILD_TOOLS= "$APK"; stops "Set BUILD_TOOLS, or ANDROID_HOME to the Android SDK."
+  start reader_newest_tools; reader BUILD_TOOLS= "ANDROID_HOME=$ROOT/sdk" "$APK"; prints "$URL" "$TENANT"
+  start reader_sdk_of_flutter own; echo "sdk.dir=$ROOT/sdk" >"$R/$APP/android/local.properties"
+  reader BUILD_TOOLS= "$APK"; prints "$URL" "$TENANT"
+}
+
+reader_is_quiet() { # the publisher asks for a password after it
+  local left
+  start reader_keyboard
+  left="$({ BUILD_TOOLS="$TOOLS" bash "$R/tools/release/read_apk.sh" "$APK" >/dev/null 2>&1; read -r l; echo "$l"; } <<<"for the publisher")"
+  check "takes nothing from the keyboard (left: '$left')" test "$left" = "for the publisher"
+}
+
+reader_is_a_library() { # loaded with source: only functions
+  start library
+  # Into files: a subshell does not show the EXIT trap.
+  OUT="$(cd "$T" && bash -c 'now() { set +o; shopt -p; trap; pwd; compgen -v | grep -vE "^(BASH_|PIPESTATUS|_$|RANDOM|SRANDOM|EPOCH|SECONDS|LINENO)"; }
+    source "$1/read_zip.sh"; now >"$3/before"; source "$1/read_apk.sh" "$2"; now >"$3/after"; diff "$3/before" "$3/after"
+    read -r line; [[ "$line" == "for the caller" ]] || echo "took the keyboard"' x "$R/tools/release" "$APK" "$T" 2>&1 <<<"for the caller")"; CODE=$?
+  check "prints nothing, and changes no option, trap, folder, variable or keyboard" test "$CODE$OUT" = 0
+}
+
+env_value_as_the_app() {
+  local want="x # y|plain|c1|spaced||quoted"
+  start env_value
+  printf 'A="x # y"\r\nB=plain # note\r\nexport C=c1\r\nC=c2\r\n D = spaced \r\nE='\''quoted'\'' \r\n' >"$T/env"
+  OUT="$(source "$R/tools/release/read_apk.sh"
+    for key in A B C D MISSING E; do env_value "$key" "$T/env"; printf '|'; done)"
+  check "quotes, remarks, spaces, export, the first of two" test "$OUT" = "$want|"
+}
+
+# --- tools/release/filestore_publish.sh, with the report that check_apk.sh wrote ---
+
+publisher() { # with the real reader, and a dart that only writes down how it was started
+  rm -f "$T/started"
+  OUT="$(PATH="$T/dart:$PATH" BUILD_TOOLS="$TOOLS" PUBLISHER_USER=u PUBLISHER_PASSWORD=p \
+    bash "$HERE/../release/filestore_publish.sh" publish "$1" 2>&1)"; CODE=$?
+}
+publisher_starts() {
+  check "exit 0" test "$CODE" -eq 0
+  says "Checked: demo-uat 2.2.130 (130): 9 of 9 checks. ("
+  check "when it was checked" grep -qE 'checks\. \([0-9]{4}(-[0-9]{2}){2} [0-9]{2}:[0-9]{2}\)' <<<"$OUT"
+  check "starts the tool" grep -q 'app_release\.dart publish$' "$T/started"
+}
+publisher_stops() { # text
+  check "exit 1" test "$CODE" -eq 1
+  says "STOP: $1 Run: "; says "Nothing was changed on the server."
+  check "does not start the tool" lacks "$(cat "$T/started")" app_release.dart
+}
+publisher_reads_the_report() {
+  start publisher; mkdir "$T/dart"
+  printf '#!/usr/bin/env bash\necho "$*" >>"%s"\n' "$T/started" >"$T/dart/dart"; chmod +x "$T/dart/dart"
+  publisher "$APK"; publisher_stops "Nobody checked this APK."
+  apk; publisher "$APK"; publisher_starts
+  if windows; then publisher "$(cygpath -w "$APK")"; publisher_starts; fi
+  change_apk rm "$IN_APK/_env.json"; publisher "$APK"; publisher_stops "This APK is not the one that was checked."
+  run url-differs "$VERSION+$NUMBER" "$APK"; publisher "$APK"
+  publisher_stops "The check of this APK did not pass. Look at the report next to it."
+}
+
 # Each test has its own folder, so some can run side by side.
 TESTS=(all_good wrong_options no_values no_apk no_tools finds_the_sdk finds_the_apk on_windows windows_line_ends
   byte_order_mark from_a_git_hook git_config_is_broken temporary_folder asks_nothing without_unzip
-  package version key server empty_in_the_file updates_off firebase firebase_of_two_projects
+  package version key server empty_in_the_file old_update_setting firebase firebase_of_two_projects
   firebase_not_one_of_each commit contents the_list_of_this_repo uncommitted commit_on_github config config_commit_not_known
   config_commit_without_files source_checks strange_answers report stopped_by_hand save
-  save_next_to_others save_without_update_repo save_refused kept_out_of_git the_search_for_private_values)
+  save_next_to_others save_what_is_there save_refused kept_out_of_git the_search_for_private_values
+  reader_reads reader_values reader_stops reader_does_not_guess reader_files reader_tools reader_is_quiet reader_is_a_library env_value_as_the_app
+  publisher_reads_the_report)
 T="$ROOT" && make_apk "$ROOT/apk" "$ROOT/good.apk"
 mkdir "$ROOT/results"
 for t in "${TESTS[@]}"; do

@@ -75,9 +75,10 @@ final request = DownloadRequest(
 ```
 
 The `Stream<DownloadState>` returned by `start()` is exactly the same
-either way — the native engine is a Kotlin/Swift port of the same
-HEAD-then-Range-chunk-then-verify logic, reporting through the same
-`DownloadState` events.
+either way. The native engine is a Kotlin/Swift port of the same logic:
+first the size, then ranged chunks, then the checksum. On Android and in
+Dart the first request is a `GET` for one byte, so a signed link that allows
+only `GET` works. iOS still starts with `HEAD`.
 
 ### Customizing the notification
 

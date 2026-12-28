@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform, kIsWeb;
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform, kIsWeb, visibleForTesting;
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
@@ -12,6 +12,7 @@ import 'engine/download_snapshot.dart';
 import 'engine/json_key_value_store.dart';
 import 'engine/file_json_key_value_store.dart';
 import 'engine/native_background_bridge.dart';
+import 'engine/ranged_answer.dart';
 import 'engine/resumable_download_store.dart';
 import 'models/background_download_mode.dart';
 import 'models/byte_range.dart';
@@ -30,12 +31,19 @@ import 'state/download_state.dart';
 /// "resume" method: calling [start] again with the same `taskId` resumes
 /// automatically whenever matching resume state exists on disk.
 class DigitDownloader implements Downloader {
-  DigitDownloader({JsonKeyValueStore? store, http.Client Function(CertificatePinSet?)? clientFactory})
-    : _injectedStore = store,
-      _clientFactory = clientFactory ?? createPinnedClient;
+  DigitDownloader({
+    JsonKeyValueStore? store,
+    http.Client Function(CertificatePinSet?)? clientFactory,
+    @visibleForTesting Duration stallTimeout = stallLimit,
+  }) : _injectedStore = store,
+       _clientFactory = clientFactory ?? createPinnedClient,
+       _stallTimeout = stallTimeout;
 
   final JsonKeyValueStore? _injectedStore;
   final http.Client Function(CertificatePinSet?) _clientFactory;
+
+  /// The longest wait for an answer, and between two pieces of one.
+  final Duration _stallTimeout;
   JsonKeyValueStore? _resolvedStore;
 
   final _pauseFlags = <String, bool>{};
@@ -119,9 +127,11 @@ class DigitDownloader implements Downloader {
   Future<bool> isComplete(DownloadRequest request) async {
     final expectedSha256 = request.expectedSha256;
     if (expectedSha256 == null) return false;
-    final destinationPath = request.destinationPath ?? await _defaultDestinationPath(request.taskId);
-    final file = File(destinationPath);
+    final file = await _fileOf(request);
     if (!await file.exists()) return false;
+    // A partial file has its full length from the start, so reading it would
+    // only cost time.
+    if (await hasResumableDownload(request.taskId)) return false;
     return await ChecksumVerifier.sha256OfFile(file) == expectedSha256;
   }
 
@@ -129,16 +139,38 @@ class DigitDownloader implements Downloader {
     controller.add(const DownloadStarting());
     final client = _clientFactory(request.certificatePins);
     final store = ResumableDownloadStore(await _store());
+    bool isPaused() => _pauseFlags[request.taskId] ?? false;
+    bool isCancelled() => _cancelFlags[request.taskId] ?? false;
 
     try {
-      final headers = await request.headersBuilder?.call() ?? <String, String>{};
-      final headResponse = await client.send(http.Request('HEAD', request.url)..headers.addAll(headers));
-      final totalBytes = int.tryParse(headResponse.headers['content-length'] ?? '') ?? 0;
-      final etag = headResponse.headers['etag'];
-      final acceptsRanges = headResponse.headers['accept-ranges'] == 'bytes';
+      // One byte, with GET: a link can be signed for GET only, and then the
+      // storage refuses HEAD. Everything that can be wrong with the answer
+      // ends the download here, before a file or snapshot is touched.
+      final answer = await sendForBytes(
+        client,
+        request.url,
+        await request.headersBuilder?.call(),
+        'bytes=0-0',
+        _stallTimeout,
+      );
+      await closeUnread(answer);
+      if (isCancelled()) throw const DownloadCancelled();
+      final (:totalBytes, :supportsParts) = readFirstAnswer(answer.statusCode, answer.headers);
+      final etag = answer.headers['etag'];
 
-      final destinationPath = request.destinationPath ?? await _defaultDestinationPath(request.taskId);
-      final file = File(destinationPath);
+      final file = await _fileOf(request);
+      var snapshot = await store.read(request.taskId);
+      final canResume = supportsParts &&
+          snapshot != null &&
+          snapshot.matches(totalBytes: totalBytes, etag: etag) &&
+          await file.exists() &&
+          await file.length() == totalBytes;
+
+      if (isPaused()) {
+        controller.add(_paused(totalBytes, canResume ? snapshot.chunkReceivedBytes : const [0]));
+        return;
+      }
+
       await file.parent.create(recursive: true);
 
       // A prior [start] for this exact request may have already completed
@@ -154,26 +186,21 @@ class DigitDownloader implements Downloader {
         }
       }
 
-      var snapshot = await store.read(request.taskId);
-      final canResume = snapshot != null &&
-          snapshot.totalBytes == totalBytes &&
-          snapshot.etag == etag &&
-          await file.exists() &&
-          await file.length() == totalBytes;
-
       List<ByteRange> ranges;
       List<int> receivedPerChunk;
       if (canResume) {
         ranges = snapshot.ranges;
         receivedPerChunk = List.of(snapshot.chunkReceivedBytes);
       } else {
-        final effectiveChunkCount = acceptsRanges ? request.chunkCount : 1;
+        final effectiveChunkCount = supportsParts ? request.chunkCount : 1;
         ranges = ChunkPlanner.plan(
           totalBytes: totalBytes,
           chunkCount: effectiveChunkCount,
           minChunkSize: request.minChunkSize,
         );
         receivedPerChunk = List.filled(ranges.length, 0);
+        // The old counts go first: they must never describe an emptied file.
+        await store.delete(request.taskId);
         final raf = await file.open(mode: FileMode.write);
         await raf.truncate(totalBytes);
         await raf.close();
@@ -185,6 +212,13 @@ class DigitDownloader implements Downloader {
           chunkReceivedBytes: receivedPerChunk,
         );
         await store.write(snapshot);
+      }
+
+      // Best effort: counts that are not saved only cost bytes, later.
+      Future<void> saveCounts() async {
+        try {
+          await store.write(snapshot!.copyWith(chunkReceivedBytes: receivedPerChunk));
+        } catch (_) {}
       }
 
       var lastPersist = DateTime.now();
@@ -208,62 +242,55 @@ class DigitDownloader implements Downloader {
         final now = DateTime.now();
         if (now.difference(lastPersist).inMilliseconds > 250) {
           lastPersist = now;
-          unawaited(store.write(snapshot!.copyWith(chunkReceivedBytes: receivedPerChunk)));
+          unawaited(saveCounts());
+        }
+      }
+
+      // Set when the server refuses one part for good: the link is dead for
+      // the other parts too.
+      var refused = false;
+      Future<void> download(int i, RandomAccessFile workerFile) async {
+        try {
+          await ChunkWorker(
+            client: client,
+            url: request.url,
+            range: ranges[i],
+            file: workerFile,
+            wholeFile: !supportsParts,
+            headersBuilder: request.headersBuilder,
+            maxRetries: request.maxRetriesPerChunk,
+            stallTimeout: _stallTimeout,
+            onReceived: (count) {
+              receivedPerChunk[i] = count;
+              reportProgress();
+            },
+            isPaused: isPaused,
+            isCancelled: () => refused || isCancelled(),
+          ).run(startFromByte: receivedPerChunk[i]);
+        } on UnexpectedStatusException catch (e) {
+          if (e.isFinal) refused = true;
+          rethrow;
         }
       }
 
       final openFiles = <RandomAccessFile>[];
-      final futures = <Future<void>>[];
-      for (var i = 0; i < ranges.length; i++) {
-        final workerFile = await file.open(mode: FileMode.append);
-        openFiles.add(workerFile);
-        final worker = ChunkWorker(
-          client: client,
-          url: request.url,
-          range: ranges[i],
-          file: workerFile,
-          headersBuilder: request.headersBuilder,
-          maxRetries: request.maxRetriesPerChunk,
-          onBytes: (delta) {
-            receivedPerChunk[i] += delta;
-            reportProgress();
-          },
-          isPaused: () => _pauseFlags[request.taskId] ?? false,
-          isCancelled: () => _cancelFlags[request.taskId] ?? false,
-        );
-        futures.add(worker.run(startFromByte: receivedPerChunk[i]));
-      }
-
       try {
-        await Future.wait(futures);
+        for (var i = 0; i < ranges.length; i++) {
+          openFiles.add(await file.open(mode: FileMode.append));
+        }
+        await Future.wait([for (var i = 0; i < ranges.length; i++) download(i, openFiles[i])]);
       } finally {
         for (final f in openFiles) {
           await f.close();
         }
+        // Also after a failure: the next start continues from these counts.
+        await saveCounts();
       }
 
-      await store.write(snapshot.copyWith(chunkReceivedBytes: receivedPerChunk));
+      if (isCancelled()) throw const DownloadCancelled();
 
-      if (_cancelFlags[request.taskId] == true) {
-        if (await file.exists()) await file.delete();
-        await store.delete(request.taskId);
-        controller.add(const DownloadFailed(DownloadCancelled()));
-        return;
-      }
-
-      if (_pauseFlags[request.taskId] == true) {
-        final received = receivedPerChunk.fold<int>(0, (a, b) => a + b);
-        controller.add(
-          DownloadPaused(
-            DownloadProgress(
-              bytesReceived: received,
-              totalBytes: totalBytes,
-              bytesPerSecond: 0,
-              chunksTotal: ranges.length,
-              chunksCompleted: 0,
-            ),
-          ),
-        );
+      if (isPaused()) {
+        controller.add(_paused(totalBytes, receivedPerChunk));
         return;
       }
 
@@ -289,17 +316,49 @@ class DigitDownloader implements Downloader {
       await store.delete(request.taskId);
       controller.add(DownloadCompleted(file.path));
     } catch (e, st) {
-      controller.add(DownloadFailed(_mapError(e, st)));
+      // A cancel wins over the failure that came with it.
+      if (isCancelled()) {
+        try {
+          await _deleteQuietly(await _fileOf(request));
+          await store.delete(request.taskId);
+        } catch (_) {}
+        controller.add(const DownloadFailed(DownloadCancelled()));
+      } else {
+        controller.add(DownloadFailed(_mapError(e, st)));
+      }
     } finally {
+      client.close();
       await controller.close();
     }
   }
 
-  DownloadFailure _mapError(Object e, StackTrace st) {
-    if (e is SocketException || e is HttpException || e is TimeoutException || e is http.ClientException) {
-      return DownloadNetworkFailure(e.toString(), e);
-    }
-    return DownloadUnknownFailure(e, st);
+  static DownloadPaused _paused(int totalBytes, List<int> receivedPerChunk) => DownloadPaused(
+        DownloadProgress(
+          bytesReceived: receivedPerChunk.fold<int>(0, (a, b) => a + b),
+          totalBytes: totalBytes,
+          bytesPerSecond: 0,
+          chunksTotal: receivedPerChunk.length,
+          chunksCompleted: 0,
+        ),
+      );
+
+  /// The failure for [e], without the download address: it can hold a
+  /// signature. So there is no `cause`, and no `toString()` of the errors that
+  /// add the address to it.
+  static DownloadFailure _mapError(Object e, StackTrace st) {
+    final network = switch (e) {
+      http.ClientException(:final message) => message,
+      HttpException(:final message) => message,
+      // A redirect to an address that cannot be read.
+      FormatException(:final message) => message,
+      UnexpectedStatusException() || SocketException() || TimeoutException() || TlsException() => '$e',
+      _ => null,
+    };
+    if (network != null) return DownloadNetworkFailure(withoutAddress(network));
+    final text = '$e';
+    // dart:io refuses another scheme, or no host, with "... in URI <address>".
+    final clean = withoutAddress(text.replaceAll(RegExp(r'(?<= in URI )\S+'), '<address>'));
+    return DownloadUnknownFailure(clean == text ? e : clean, st);
   }
 
   /// Best effort: a file that cannot be deleted is overwritten by the next try.
@@ -308,6 +367,9 @@ class DigitDownloader implements Downloader {
       if (await file.exists()) await file.delete();
     } catch (_) {}
   }
+
+  Future<File> _fileOf(DownloadRequest request) async =>
+      File(request.destinationPath ?? await _defaultDestinationPath(request.taskId));
 
   Future<String> _defaultDestinationPath(String taskId) async {
     final dir = await getApplicationSupportDirectory();

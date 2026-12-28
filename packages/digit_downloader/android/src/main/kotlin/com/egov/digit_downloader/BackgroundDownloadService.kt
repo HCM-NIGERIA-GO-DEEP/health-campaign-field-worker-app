@@ -14,6 +14,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
@@ -30,8 +31,8 @@ import java.util.concurrent.atomic.AtomicLong
  * what lets a download survive the app process being killed outright,
  * unlike the pure-Dart engine in `DigitDownloader`.
  *
- * A Kotlin port of `DigitDownloader._run` — same HEAD-then-Range-chunk-then-
- * verify shape, same [SnapshotStore]-backed resumability, same
+ * A Kotlin port of `DigitDownloader._run` — same first-byte-then-Range-chunk-
+ * then-verify shape, same [SnapshotStore]-backed resumability, same
  * already-complete fast path — so the two engines behave identically from
  * the caller's point of view, just with different survival guarantees.
  */
@@ -104,7 +105,7 @@ class BackgroundDownloadService : Service() {
         )
         primaryTaskId = taskId
 
-        val job = DownloadJob(applicationContext, spec, snapshotStore, ::onJobProgress, ::onJobTerminal)
+        val job = DownloadJob(applicationContext.filesDir, spec, snapshotStore, ::onJobProgress, ::onJobTerminal)
         activeJobs[taskId] = job
         jobExecutor.execute(job::run)
     }
@@ -384,41 +385,67 @@ data class DownloadSpec(
 }
 
 /**
+ * A failure in our own words: only these texts go out. [isFinal]: asking
+ * again does not help, so the whole download ends.
+ */
+private class DownloadProblem(message: String, val isFinal: Boolean = false) : IOException(message)
+
+/** The longest wait for the next byte. The Dart engine has the same number (`stallLimit`), and a Dart test compares them. */
+internal const val STALL_MILLIS = 30_000
+
+/** The longest wait for a connection. */
+internal const val CONNECT_MILLIS = 15_000
+
+/**
  * Runs one download to completion — a Kotlin port of `DigitDownloader._run`.
  * Created fresh per [BackgroundDownloadService.handleStart] call; not
  * reused across downloads.
  */
 class DownloadJob(
-    private val context: Context,
+    private val filesDir: File,
     val spec: DownloadSpec,
-    private val snapshotStore: SnapshotStore,
+    private val snapshotStore: SnapshotStorage,
     private val onProgress: (taskId: String, bytesReceived: Long, totalBytes: Long, chunksTotal: Int, chunksCompleted: Int) -> Unit,
     private val onTerminal: (taskId: String, event: Map<String, Any?>) -> Unit,
+    /** The longest wait for the next byte; then the connection counts as dropped. */
+    private val stallMillis: Int = STALL_MILLIS,
 ) {
     private val pauseRequested = AtomicBoolean(false)
     private val cancelRequested = AtomicBoolean(false)
+
+    /** Set by a part that got a final status: the other parts stop, nothing is deleted. */
+    private val partRefused = AtomicBoolean(false)
 
     fun requestPause() = pauseRequested.set(true)
 
     fun requestCancel() = cancelRequested.set(true)
 
     fun run() {
-        var partialFile: File? = null
+        val file = File(spec.destinationPath ?: defaultDestinationPath(filesDir, spec.taskId))
         var totalBytesSeen = -1L
         try {
             val url = URL(spec.url)
-            val destinationPath = spec.destinationPath ?: defaultDestinationPath(context, spec.taskId)
-            val file = File(destinationPath)
-            partialFile = file
-            file.parentFile?.mkdirs()
-
-            val head = openConnection(url, "HEAD")
-            // Parsed by hand: URLConnection.getHeaderFieldLong() is API 24+.
-            val totalBytes = head.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
+            val first = firstAnswer(url)
+            if (cancelRequested.get()) {
+                endCancelled(file)
+                return
+            }
+            val totalBytes = first.totalBytes
             totalBytesSeen = totalBytes
-            val etag = head.getHeaderField("ETag")
-            val acceptsRanges = head.getHeaderField("Accept-Ranges") == "bytes"
-            head.disconnect()
+            val etag = first.etag
+
+            val existingSnapshot = snapshotStore.read(spec.taskId)
+            val canResume =
+                first.partsSupported &&
+                    existingSnapshot != null &&
+                    existingSnapshot.fits(totalBytes, etag) &&
+                    file.length() == totalBytes
+            if (pauseRequested.get()) {
+                val saved = existingSnapshot.takeIf { canResume }
+                endPaused(saved?.chunkReceivedBytes?.sum() ?: 0, totalBytes, saved?.ranges?.size ?: 1)
+                return
+            }
+            file.parentFile?.mkdirs()
 
             // Already downloaded and verified by a previous run that was
             // never consumed (mirrors the same fast path in
@@ -431,16 +458,12 @@ class DownloadJob(
                 }
             }
 
-            val existingSnapshot = snapshotStore.read(spec.taskId)
-            val canResume =
-                existingSnapshot != null &&
-                    existingSnapshot.totalBytes == totalBytes &&
-                    existingSnapshot.etag == etag &&
-                    file.exists() &&
-                    file.length() == totalBytes
-
-            // Starting clean: the old file's space counts as free.
-            if (!canResume && file.exists()) file.delete()
+            // Starting clean: first the counts, then the file. The old file's
+            // space counts as free.
+            if (!canResume) {
+                snapshotStore.delete(spec.taskId)
+                file.delete()
+            }
             val bytesOnDisk = if (canResume) existingSnapshot!!.chunkReceivedBytes.sum() else 0L
             val neededBytes = StorageCheck.neededBytes(totalBytes, bytesOnDisk, spec.freeSpaceCopies, spec.freeSpaceExtraBytes)
             if (neededBytes > 0 && freeBytes(file) < neededBytes) {
@@ -454,10 +477,10 @@ class DownloadJob(
                 ranges = existingSnapshot!!.ranges
                 received = existingSnapshot.chunkReceivedBytes.copyOf()
             } else {
-                val effectiveChunkCount = if (acceptsRanges) spec.chunkCount else 1
+                val effectiveChunkCount = if (first.partsSupported) spec.chunkCount else 1
                 ranges = ChunkPlanner.plan(totalBytes, effectiveChunkCount, spec.minChunkSize)
                 received = LongArray(ranges.size)
-                RandomAccessFile(file, "rw").use { it.setLength(if (totalBytes > 0) totalBytes else 0) }
+                RandomAccessFile(file, "rw").use { it.setLength(totalBytes) }
                 snapshotStore.write(DownloadSnapshot(spec.taskId, totalBytes, etag, ranges, received))
             }
 
@@ -488,7 +511,7 @@ class DownloadJob(
                     ranges.mapIndexed { index, range ->
                         chunkExecutor.submit {
                             try {
-                                downloadChunk(url, range, file, received[index], index, receivedAtomics, ::reportProgress)
+                                downloadRange(url, range, first.partsSupported, file, receivedAtomics[index], ::reportProgress)
                             } catch (e: Exception) {
                                 failures.add(e)
                             }
@@ -504,9 +527,7 @@ class DownloadJob(
             )
 
             if (cancelRequested.get()) {
-                if (file.exists()) file.delete()
-                snapshotStore.delete(spec.taskId)
-                onTerminal(spec.taskId, mapOf("taskId" to spec.taskId, "kind" to "failed", "failureKind" to "cancelled"))
+                endCancelled(file)
                 return
             }
 
@@ -522,25 +543,14 @@ class DownloadJob(
                         "taskId" to spec.taskId,
                         "kind" to "failed",
                         "failureKind" to "network",
-                        "message" to (failures.first().message ?: failures.first().toString()),
+                        "message" to failureText(failures.first()),
                     ),
                 )
                 return
             }
 
             if (pauseRequested.get()) {
-                val totalReceived = receivedAtomics.sumOf { it.get() }
-                onTerminal(
-                    spec.taskId,
-                    mapOf(
-                        "taskId" to spec.taskId,
-                        "kind" to "paused",
-                        "bytesReceived" to totalReceived,
-                        "totalBytes" to totalBytes,
-                        "chunksTotal" to ranges.size,
-                        "chunksCompleted" to 0,
-                    ),
-                )
+                endPaused(receivedAtomics.sumOf { it.get() }, totalBytes, ranges.size)
                 return
             }
 
@@ -568,17 +578,84 @@ class DownloadJob(
             snapshotStore.delete(spec.taskId)
             onTerminal(spec.taskId, mapOf("taskId" to spec.taskId, "kind" to "completed", "filePath" to file.path))
         } catch (e: Exception) {
-            val partial = partialFile
-            if (partial != null && StorageCheck.isOutOfSpace(e)) {
-                failForStorage(partial, totalBytesSeen)
+            if (cancelRequested.get()) {
+                endCancelled(file)
+                return
+            }
+            if (StorageCheck.isOutOfSpace(e)) {
+                failForStorage(file, totalBytesSeen)
                 return
             }
             onTerminal(
                 spec.taskId,
-                mapOf("taskId" to spec.taskId, "kind" to "failed", "failureKind" to "network", "message" to (e.message ?: e.toString())),
+                mapOf("taskId" to spec.taskId, "kind" to "failed", "failureKind" to "network", "message" to failureText(e)),
             )
         }
     }
+
+    private fun endCancelled(file: File) {
+        snapshotStore.delete(spec.taskId)
+        file.delete()
+        onTerminal(spec.taskId, mapOf("taskId" to spec.taskId, "kind" to "failed", "failureKind" to "cancelled"))
+    }
+
+    private fun endPaused(
+        bytesReceived: Long,
+        totalBytes: Long,
+        chunksTotal: Int,
+    ) = onTerminal(
+        spec.taskId,
+        mapOf(
+            "taskId" to spec.taskId,
+            "kind" to "paused",
+            "bytesReceived" to bytesReceived,
+            "totalBytes" to totalBytes,
+            "chunksTotal" to chunksTotal,
+            "chunksCompleted" to 0,
+        ),
+    )
+
+    /** What the first answer says about the file. */
+    private class FirstAnswer(val totalBytes: Long, val etag: String?, val partsSupported: Boolean)
+
+    /**
+     * Asks for one byte, not with HEAD: a signed link can allow only GET.
+     * Throws when the answer is not one about a file of a known size.
+     */
+    private fun firstAnswer(url: URL): FirstAnswer {
+        val connection = openConnection(url, "bytes=0-0")
+        // Its input stream stays untouched: closing that may read the whole
+        // file. disconnect() ends the answer unread.
+        try {
+            val status = connection.responseCode
+            val totalBytes =
+                when (status) {
+                    HttpURLConnection.HTTP_PARTIAL -> contentRange(connection).takeIf { it.first == 0L }?.second
+                    HttpURLConnection.HTTP_OK -> connection.getHeaderField("Content-Length")?.trim()?.toLongOrNull()
+                    else -> throw unexpectedStatus(status)
+                }
+            if (connection.contentType.orEmpty().trim().startsWith("text/html", ignoreCase = true)) {
+                throw DownloadProblem("The server sent a web page instead of the file")
+            }
+            val packed = connection.contentEncoding.equals("gzip", ignoreCase = true)
+            if (totalBytes == null || totalBytes <= 0 || packed) throw DownloadProblem("The answer names no usable file size")
+            return FirstAnswer(totalBytes, connection.getHeaderField("ETag"), status == HttpURLConnection.HTTP_PARTIAL)
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    /** Start and file size of a `Content-Range`; each null when missing or unreadable (`*`). */
+    private fun contentRange(connection: HttpURLConnection): Pair<Long?, Long?> {
+        val match = CONTENT_RANGE.matchEntire(connection.getHeaderField("Content-Range")?.trim().orEmpty())
+        return match?.groupValues?.get(1)?.toLongOrNull() to match?.groupValues?.get(2)?.toLongOrNull()
+    }
+
+    private fun unexpectedStatus(status: Int) =
+        DownloadProblem("Unexpected status $status for ranged request", isFinal = status in 400..499 && status != 408 && status != 429)
+
+    /** The text that leaves this class. Texts of other exceptions can hold the link or the server's name. */
+    private fun failureText(e: Exception): String = (e as? DownloadProblem)?.message ?: "Network error (${e.javaClass.simpleName})"
 
     /** Free bytes where [file] is written. */
     private fun freeBytes(file: File): Long = (file.parentFile ?: file).usableSpace
@@ -607,104 +684,103 @@ class DownloadJob(
         )
     }
 
-    private fun downloadChunk(
+    /** Loads what is missing of [range]. [received] belongs to this thread: no other one changes it. */
+    private fun downloadRange(
         url: URL,
         range: ByteRange,
+        inParts: Boolean,
         file: File,
-        alreadyReceivedForChunk: Long,
-        chunkIndex: Int,
-        receivedAtomics: Array<AtomicLong>,
+        received: AtomicLong,
         reportProgress: () -> Unit,
     ) {
-        var position = range.start + alreadyReceivedForChunk
-        var attempt = 0
+        var failedAttempts = 0
         RandomAccessFile(file, "rw").use { raf ->
-            while (position <= range.endInclusive || range.endInclusive < 0) {
-                if (pauseRequested.get() || cancelRequested.get()) return
-                try {
-                    position = fetchFrom(url, range, position, raf, chunkIndex, receivedAtomics, reportProgress)
-                    return
-                } catch (e: Exception) {
-                    attempt++
-                    if (StorageCheck.isOutOfSpace(e) || attempt > spec.maxRetriesPerChunk) throw e
-                    Thread.sleep(300L * attempt)
+            while (received.get() < range.length && !stopRequested()) {
+                if (!inParts && received.get() > 0) {
+                    received.set(0)
+                    reportProgress()
                 }
+                val before = received.get()
+                val problem =
+                    try {
+                        fetch(url, range, inParts, raf, received, reportProgress)
+                        if (received.get() >= range.length || stopRequested()) return
+                        DownloadProblem("The download ended early")
+                    } catch (e: Exception) {
+                        e
+                    }
+                val isFinal = problem is DownloadProblem && problem.isFinal
+                if (isFinal) partRefused.set(true)
+                if (inParts && received.get() > before) failedAttempts = 0 else failedAttempts++
+                if (isFinal || StorageCheck.isOutOfSpace(problem) || failedAttempts > spec.maxRetriesPerChunk) throw problem
+                Thread.sleep(300L * failedAttempts.coerceAtLeast(1))
             }
         }
     }
 
-    /** Returns the position reached — used only to detect completion; retries restart from the last confirmed byte. */
-    private fun fetchFrom(
+    /** One request, from the first missing byte. Returns when the answer ends, also when it ends too early. */
+    private fun fetch(
         url: URL,
         range: ByteRange,
-        startPosition: Long,
+        inParts: Boolean,
         raf: RandomAccessFile,
-        chunkIndex: Int,
-        receivedAtomics: Array<AtomicLong>,
+        received: AtomicLong,
         reportProgress: () -> Unit,
-    ): Long {
-        val connection = openConnection(url, "GET")
-        val rangeHeader = if (range.endInclusive < 0) "bytes=$startPosition-" else "bytes=$startPosition-${range.endInclusive}"
-        connection.setRequestProperty("Range", rangeHeader)
-        spec.headers.forEach { (key, value) -> connection.setRequestProperty(key, value) }
-        if (connection is javax.net.ssl.HttpsURLConnection) {
-            PinningTrustManager.applyIfConfigured(connection, spec.pinsByHost)
-        }
-
-        val responseCode = connection.responseCode
-        if (responseCode != HttpURLConnection.HTTP_PARTIAL && responseCode != HttpURLConnection.HTTP_OK) {
-            connection.disconnect()
-            throw java.io.IOException("Unexpected status $responseCode for ranged request")
-        }
-
-        var position = startPosition
-        connection.inputStream.use { input ->
+    ) {
+        val start = range.start + received.get()
+        val connection = openConnection(url, if (inParts) "bytes=$start-${range.endInclusive}" else null)
+        try {
+            val status = connection.responseCode
+            if (status != (if (inParts) HttpURLConnection.HTTP_PARTIAL else HttpURLConnection.HTTP_OK)) throw unexpectedStatus(status)
+            if (inParts && contentRange(connection).first != start) throw DownloadProblem("The server sent another part of the file")
+            val input = connection.inputStream
             val buffer = ByteArray(64 * 1024)
-            while (true) {
-                if (pauseRequested.get() || cancelRequested.get()) return position
-                val read = input.read(buffer)
-                if (read == -1) break
-                raf.seek(position)
+            raf.seek(start)
+            while (received.get() < range.length && !stopRequested()) {
+                val read = input.read(buffer, 0, minOf(buffer.size.toLong(), range.length - received.get()).toInt())
+                if (read == -1) return
                 raf.write(buffer, 0, read)
-                position += read
-                receivedAtomics[chunkIndex].addAndGet(read.toLong())
+                received.addAndGet(read.toLong())
                 reportProgress()
             }
+        } finally {
+            connection.disconnect()
         }
-        connection.disconnect()
-        return position
     }
 
+    private fun stopRequested() = pauseRequested.get() || cancelRequested.get() || partRefused.get()
+
+    /** The only place that opens a connection. [range] is null for the whole file. */
     private fun openConnection(
         url: URL,
-        method: String,
+        range: String?,
     ): HttpURLConnection {
         val connection = url.openConnection() as HttpURLConnection
-        connection.requestMethod = method
-        connection.connectTimeout = 15_000
-        connection.readTimeout = 30_000
-        if (method == "HEAD") {
-            spec.headers.forEach { (key, value) -> connection.setRequestProperty(key, value) }
-            if (connection is javax.net.ssl.HttpsURLConnection) {
-                PinningTrustManager.applyIfConfigured(connection, spec.pinsByHost)
-            }
+        connection.connectTimeout = CONNECT_MILLIS
+        connection.readTimeout = stallMillis
+        spec.headers.filterKeys { !it.equals("Range", ignoreCase = true) }.forEach { (key, value) -> connection.setRequestProperty(key, value) }
+        // Android asks for gzip by itself, and then hides Content-Length.
+        connection.setRequestProperty("Accept-Encoding", "identity")
+        if (range != null) connection.setRequestProperty("Range", range)
+        if (connection is javax.net.ssl.HttpsURLConnection) {
+            PinningTrustManager.applyIfConfigured(connection, spec.pinsByHost)
         }
         return connection
     }
 
     companion object {
+        private val CONTENT_RANGE = Regex("""bytes (\d+)-\d+/(\d+|\*)""", RegexOption.IGNORE_CASE)
+
         /**
          * Must match `path_provider`'s Android `getApplicationSupportDirectory()`
-         * exactly (`<filesDir>/app_flutter`) — the Dart engine's default
+         * exactly (`<filesDir>`, `PathProviderPlugin.java:85-87` in
+         * path_provider_android 2.2.10) — the Dart engine's default
          * destination path is built from that same call, and both engines
          * need to agree on where a given taskId's file lives.
          */
         fun defaultDestinationPath(
-            context: Context,
+            filesDir: File,
             taskId: String,
-        ): String {
-            val appSupportDir = File(context.filesDir, "app_flutter")
-            return File(File(appSupportDir, "digit_downloader"), taskId).path
-        }
+        ): String = File(File(filesDir, "digit_downloader"), taskId).path
     }
 }

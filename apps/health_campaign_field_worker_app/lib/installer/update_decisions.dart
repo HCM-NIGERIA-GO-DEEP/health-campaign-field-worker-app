@@ -2,10 +2,23 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:digit_installer/digit_installer.dart';
+import 'package:flutter/foundation.dart';
 
 /// Identifies one release: a check that finds the same key found nothing new.
 String manifestKey(UpdateManifest manifest) =>
     '${manifest.versionCode}:${manifest.sha256}';
+
+/// What a refusal is saved under when the record names another signing key
+/// than the file has. Every other refusal is about the file itself, and is
+/// saved under its [manifestKey].
+String wrongKeyRefusal(UpdateManifest manifest) =>
+    '${manifestKey(manifest)}:${manifest.signingCertSha256}';
+
+/// Whether [refusedKey] is a refusal of [manifest]. A corrected signing key
+/// in the record ends a [wrongKeyRefusal].
+bool isRefusalOf(UpdateManifest manifest, String? refusedKey) =>
+    refusedKey == manifestKey(manifest) ||
+    refusedKey == wrongKeyRefusal(manifest);
 
 /// What a fresh server answer says about the release on the card.
 enum RecheckDecision {
@@ -18,15 +31,16 @@ enum RecheckDecision {
   /// The same version code with another file: the release was published again.
   replaced,
 
-  /// A lower version code, still above the installed build: GitHub's
-  /// "latest" can lag a publish, or a release was rolled back.
+  /// A lower version code, still above the installed build: a release was
+  /// rolled back.
   older,
 
   /// Nothing newer than the installed build is offered.
   upToDate,
 
-  /// No release found (404). Also a renamed or private repo, so this hides
-  /// the card but is not proof enough to delete a downloaded file.
+  /// The server names no release for this app (reported as 404). It can also
+  /// be a mistake on the server, so it is no proof that a release was
+  /// taken back.
   notFound,
 
   /// No answer (offline, timeout, server error, a captive portal's page).
@@ -57,6 +71,66 @@ RecheckDecision recheckDecision(UpdateState result, {UpdateManifest? shown}) =>
       _ => RecheckDecision.unreachable,
     };
 
+/// What a server answer changes on the phone. Card, Home lock and the saved
+/// copy change together.
+enum CardChange {
+  /// Nothing changes.
+  keep,
+
+  /// The release shown is confirmed by the server.
+  confirm,
+
+  /// The release shown stays and gets its new content.
+  takeOver,
+
+  /// The offered release is shown.
+  show,
+
+  /// The card closes and the lock ends.
+  close,
+
+  /// No card and no lock; the side menu can name the reason.
+  refuse,
+}
+
+/// [releaseShown]: a release is on the card or locks Home. [contentChanged]:
+/// the answer is not [sameContent] as the release shown.
+CardChange cardChangeFor(
+  RecheckDecision decision, {
+  required bool releaseShown,
+  required bool contentChanged,
+}) =>
+    switch (decision) {
+      RecheckDecision.newer ||
+      RecheckDecision.replaced ||
+      RecheckDecision.older =>
+        CardChange.show,
+      RecheckDecision.same =>
+        contentChanged ? CardChange.takeOver : CardChange.confirm,
+      RecheckDecision.upToDate => CardChange.close,
+      // Neither is this app's record, so it never takes a release away.
+      RecheckDecision.notFound =>
+        releaseShown ? CardChange.keep : CardChange.close,
+      RecheckDecision.refused =>
+        releaseShown ? CardChange.keep : CardChange.refuse,
+      RecheckDecision.unreachable => CardChange.keep,
+    };
+
+/// Whether two manifests say the same in every field, not only in the key.
+bool sameContent(UpdateManifest a, UpdateManifest b) =>
+    jsonEncode(a.toJson()) == jsonEncode(b.toJson());
+
+const minCheckInterval = Duration(minutes: 10);
+const maxCheckInterval = Duration(minutes: 120);
+
+/// The time between background checks from the release record. Anything but
+/// a whole number is the shortest one.
+Duration checkIntervalFrom(Object? minutes) => minutes is int
+    ? Duration(
+        minutes: minutes.clamp(
+            minCheckInterval.inMinutes, maxCheckInterval.inMinutes))
+    : minCheckInterval;
+
 /// A required update: the manifest's number is above this phone's build.
 /// Unknown on either side means not required.
 bool isRequired(UpdateManifest manifest, int? installedVersionCode) {
@@ -66,34 +140,32 @@ bool isRequired(UpdateManifest manifest, int? installedVersionCode) {
       installedVersionCode < below;
 }
 
-/// The update info saved for an offline start: the release repo it came
-/// from and the manifest.
+/// The update info saved for an offline start: the manifest.
 String encodeSavedUpdate({
-  required String repo,
   required UpdateManifest manifest,
 }) =>
-    jsonEncode({'repo': repo, 'manifest': manifest.toJson()});
+    jsonEncode({'manifest': manifest.toJson()});
 
-/// The saved manifest in [raw] when this build may still offer it: saved
-/// from the same release repo, newer than the installed build, for this
-/// server and tenant, and not the release refused as [refusedKey]. Null
-/// for anything else, including unreadable data.
+/// The saved manifest in [raw] when this build may still offer it: newer
+/// than the installed build, for this server and tenant, and not the
+/// release refused as [refusedKey]. Null for anything else, including
+/// unreadable data and a copy that names a `repo`: an earlier updater wrote
+/// it, and no answer of today's server would ever take its release away.
 UpdateManifest? usableSavedUpdate(
   String? raw, {
-  required String repo,
   required int currentVersionCode,
   String? expectedBaseUrl,
   String? expectedTenantId,
   String? refusedKey,
 }) {
-  if (raw == null || repo.isEmpty) return null;
+  if (raw == null) return null;
   try {
     final saved = jsonDecode(raw) as Map<String, dynamic>;
-    if (saved['repo'] != repo) return null;
+    if (saved.containsKey('repo')) return null;
     final manifest =
         UpdateManifest.fromJson(saved['manifest'] as Map<String, dynamic>);
     if (manifest.versionCode <= currentVersionCode) return null;
-    if (manifestKey(manifest) == refusedKey) return null;
+    if (isRefusalOf(manifest, refusedKey)) return null;
     final mismatch = targetMismatch(
       expectedBaseUrl: expectedBaseUrl,
       expectedTenantId: expectedTenantId,
@@ -154,13 +226,15 @@ enum UpdateAction {
 
 /// Whether a download that stopped with [failure] can continue by itself
 /// when the connection is back: no answer came, the server had a passing
-/// problem, or the transfer ended early. A missing file (404/403), a bad
-/// checksum, a refusal or a full disk does not get better by trying again.
+/// problem, the link expired (403; a restart asks for a new one), or the
+/// transfer ended early. A missing file (404), a bad checksum, a refusal or
+/// a full disk does not get better by trying again.
 bool resumesByItself(UpdateFailure failure) => switch (failure) {
       NetworkFailure(:final statusCode, :final message) => switch (
             statusCode ?? downloadStatusIn(message)) {
           null => true,
-          final code => code >= 500 || code == 408 || code == 429,
+          final code =>
+            code >= 500 || code == 403 || code == 408 || code == 429,
         },
       DownloadIncomplete() => true,
       _ => false,
@@ -344,6 +418,15 @@ UpdateOutcome outcomeOf(RecheckDecision decision) => switch (decision) {
       RecheckDecision.refused => UpdateOutcome.refused,
     };
 
+/// No record, while a release is on the card.
+const _notConfirmedMessage =
+    "Couldn't confirm this update. Try again in a few minutes.";
+
+/// A record for another server or tenant.
+const _notForThisAppMessage =
+    'The update offered now is not for this app. Tell the team that '
+    'publishes updates.';
+
 /// The toast after a tap on the card, or null when the card itself shows
 /// the result. [version] is the version on the card after the tap.
 String? actionMessage(UpdateOutcome outcome, {String? version}) =>
@@ -362,17 +445,15 @@ String? actionMessage(UpdateOutcome outcome, {String? version}) =>
       UpdateOutcome.replaced =>
         'Version $version was published again. Tap Update now to continue.',
       UpdateOutcome.older =>
-        "Couldn't confirm this update. Try again in a few minutes.",
-      UpdateOutcome.upToDate ||
-      UpdateOutcome.notFound =>
-        'This update is no longer offered.',
+        'Version $version is offered now. Tap Update now to continue.',
+      UpdateOutcome.upToDate => 'This update is no longer offered.',
+      UpdateOutcome.notFound => _notConfirmedMessage,
       UpdateOutcome.unreachable =>
         "Couldn't reach the update server. Try again later.",
-      UpdateOutcome.refused =>
-        'The update offered now is not for this app. Tell the team that '
-            'publishes updates.',
+      UpdateOutcome.refused => _notForThisAppMessage,
+      // The card can say "Update now" or "Install now": no button is named.
       UpdateOutcome.becameRequired =>
-        'Version $version is now required. Tap Install now to continue.',
+        'Version $version is now required. Tap the update card again to continue.',
     };
 
 /// The toast after "Check for updates" in the side menu. [cardShown]: the
@@ -392,9 +473,14 @@ String menuMessage(
       UpdateOutcome.busy => 'An update is in progress. See Home.',
       UpdateOutcome.upToDate =>
         "You're on the latest version ($currentVersion)",
-      UpdateOutcome.notFound => 'No update is offered now.',
+      UpdateOutcome.notFound =>
+        cardShown ? _notConfirmedMessage : 'No update is offered now.',
+      UpdateOutcome.refused => _notForThisAppMessage,
+      // The card is from an earlier check: say that this one failed.
+      UpdateOutcome.unreachable when cardShown =>
+        "Couldn't reach the update server. Version $version, found earlier, "
+            'is shown on Home. Try again later.',
       UpdateOutcome.unreachable ||
-      UpdateOutcome.refused ||
       UpdateOutcome.skipped ||
       UpdateOutcome.recordsWaiting ||
       UpdateOutcome.permissionNeeded =>
@@ -434,6 +520,18 @@ Future<void> deleteStaleUpdateFiles(
     } catch (_) {
       // Best effort: the next start tries again.
     }
+  }
+}
+
+/// Deletes the folder in which Android's download service of earlier builds
+/// kept its files. Only that folder: `app_flutter` can hold other data.
+Future<void> deleteOldDownloadFolder(Directory support) async {
+  final old = Directory(
+      [support.path, 'app_flutter', 'digit_downloader'].join(Platform.pathSeparator));
+  try {
+    if (await old.exists()) await old.delete(recursive: true);
+  } catch (e) {
+    debugPrint('Could not delete the old download folder: $e');
   }
 }
 

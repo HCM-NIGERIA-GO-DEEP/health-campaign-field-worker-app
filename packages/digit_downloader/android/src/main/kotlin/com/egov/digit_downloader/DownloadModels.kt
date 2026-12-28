@@ -65,6 +65,16 @@ data class DownloadSnapshot(
     val ranges: List<ByteRange>,
     val chunkReceivedBytes: LongArray,
 ) {
+    /** Whether a download of [totalBytes] with [etag] can go on from here. */
+    fun fits(
+        totalBytes: Long,
+        etag: String?,
+    ): Boolean =
+        this.totalBytes == totalBytes &&
+            this.etag == etag &&
+            chunkReceivedBytes.size == ranges.size &&
+            ranges.indices.all { chunkReceivedBytes[it] in 0..ranges[it].length }
+
     fun toJson(): JSONObject =
         JSONObject().apply {
             put("taskId", taskId)
@@ -155,6 +165,15 @@ data class NotificationConfig(
     }
 }
 
+/** Where a [DownloadJob] keeps its counts. An interface, so that a test needs no phone. */
+interface SnapshotStorage {
+    fun read(taskId: String): DownloadSnapshot?
+
+    fun write(snapshot: DownloadSnapshot)
+
+    fun delete(taskId: String)
+}
+
 /**
  * Persists [DownloadSnapshot]s in SharedPreferences — deliberately separate
  * from the Dart engine's `just_storage`-backed store, since this needs to
@@ -162,20 +181,22 @@ data class NotificationConfig(
  * engine) attached, which is the whole point of
  * `BackgroundDownloadMode.systemManaged`.
  */
-class SnapshotStore(context: Context) {
+class SnapshotStore(context: Context) : SnapshotStorage {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun read(taskId: String): DownloadSnapshot? {
+    override fun read(taskId: String): DownloadSnapshot? {
         val raw = prefs.getString(keyFor(taskId), null) ?: return null
         return runCatching { DownloadSnapshot.fromJson(JSONObject(raw)) }.getOrNull()
     }
 
-    fun write(snapshot: DownloadSnapshot) {
+    override fun write(snapshot: DownloadSnapshot) {
         prefs.edit().putString(keyFor(snapshot.taskId), snapshot.toJson().toString()).apply()
     }
 
-    fun delete(taskId: String) {
-        prefs.edit().remove(keyFor(taskId)).apply()
+    override fun delete(taskId: String) {
+        // commit(), not apply(): if Android ends the process in between, old
+        // counts would come back for a new, empty file.
+        prefs.edit().remove(keyFor(taskId)).commit()
     }
 
     private fun keyFor(taskId: String) = "snapshot.$taskId"

@@ -58,6 +58,8 @@ Phones accept an update only when it has the same key as the installed app. A wr
 is lost, nobody can update these phones any more. So keep a second copy of the key file and its passwords in a safe place
 outside of this repo, and let a second person know where it is.
 
+To publish you need an account of your own, see [Publish an update](PUBLISH.md).
+
 ## 4. Install and build
 
 ```bash
@@ -69,10 +71,9 @@ flutter build apk --release --build-name 2.2.130 --build-number 130
 - Does the install say `Unable to satisfy pubspec.yaml using pubspec.lock`? Do not leave out `--enforce-lockfile`, as the
   message suggests: the APK would get other package versions than the tested ones. Look for an old
   `pubspec_overrides.yaml` and check your Flutter version.
-- Give the version in the command. Do not change it in `pubspec.yaml`. The number must be higher than the one of the
-  live app, or phones refuse the update. The live number is `versionCode` in this file:
-  `https://github.com/<update repo>/releases/latest/download/manifest.json`. The update repo is `UPDATE_RELEASE_REPO` in
-  `.env`.
+- Give the version in the command. Do not change it in `pubspec.yaml`. The number must be higher than every number that
+  was published before on that server, also of a release that was stopped. The publish command checks this. To see the
+  live number, use its `check`, see [Check a server](PUBLISH.md#check-a-server).
 - The APK is `build/app/outputs/flutter-apk/app-release.apk`.
 
 ## 5. Check your machine
@@ -106,7 +107,7 @@ so you can send it with the APK.
 
 | Result | What to do |
 | --- | --- |
-| `Passed.` | Nothing. The last line of the report says what was not checked |
+| `Passed.` | Nothing. You can publish it, see [Publish an update](PUBLISH.md). The last line of the report says what was not checked |
 | `Not passed.` | Do not publish this APK. Look at the lines with `FAIL`, correct the problem and build again. If the only problem is `not on GitHub, push it`, you do not need a new build: push the commit to this branch or to `ci-demo/<name>`, wait for the green run, and run the command again |
 | `Not passed yet.` | A check could not run. Look at the lines with `NOT RUN`, do what they say, and run the command again. You do not need a new build |
 
@@ -133,9 +134,8 @@ bash tools/release/check_apk.sh --save bauchi-uat <APK that phones already run>
 ```
 
 This writes them to `tools/apk-values.env`. That file is private: do not send it by chat or email. Git ignores it. It has
-one part for each state and environment, and you can change a value there by hand. Does the command say
-`Not in this APK: UPDATE_RELEASE_REPO`? Then that APK has no updates inside the app. If your new APKs have them, write the
-repo into that line.
+one part for each state and environment, and you can change a value there by hand. An old line
+`UPDATE_RELEASE_REPO` does no harm. Nothing reads it.
 
 **No phone has an APK of this state yet?** Then use `--save` with the new APK. Before the first check, the person who
 makes the releases compares each value in `tools/apk-values.env` with its source: the key with the signing key, the
@@ -150,43 +150,11 @@ command compares the APK with itself, and a wrong value passes.
 3. **Publish** it. Phones of this state then offer the update:
 
 ```bash
-bash tools/github_publish.sh
+bash tools/release/filestore_publish.sh publish apps/health_campaign_field_worker_app/build/app/outputs/flutter-apk/app-release.apk
 ```
 
-The last command does not build. It takes the APK of the last release build, and it stops if this file was not checked or
-did not pass. So after a new build, check again.
-
-It needs the file `tools/secrets.env` with the line `GITHUB_TOKEN=...`. That file is private: do not send it by chat or
-email. It also needs `ANDROID_HOME`, the folder of your Android SDK, and Java. If it does not find Java, set `JAVA_HOME`
-to your JDK folder. `flutter doctor -v` shows that folder.
-
-| It asks | Your answer |
-| --- | --- |
-| `Is this release required for every older build?` | `y`: all older apps must take this update. Enter: nothing changes, and an earlier requirement stays |
-| `Lock Home on older builds until they update?` | It asks this only if an update is required. `y`: older apps cannot start work from Home before the update. Enter: no lock |
-| `Type the repo name to publish:` | First compare the version, server and tenant above the question, and look at the size: is the APK much bigger than the live one? Then type the name after `Repo`. With another answer it publishes nothing |
-
-Is this the first release in the update repo? Then the repo needs at least one commit, for example a README. Use
-`FIRST_RELEASE=yes bash tools/github_publish.sh`. All went well when it ends with `Live: phones now get v2.2.130.`
-
-## After a bad release
-
-Phones cannot go back to an older version. So the repair is always a new release with a higher number.
-
-1. **Stop it.** Delete the bad release on the releases page of the update repo. Then open
-   `https://github.com/<update repo>/releases/latest`. It must show the last good version. If not, edit that release and
-   select "Set as the latest release". Phones that have not downloaded the bad version yet do not get it any more.
-2. **Choose the code.** Correct the fault on the branch. Or go back: the text of the last good release names its commit. Use
-   `git checkout <that commit>` and then `bash tools/release/get_settings.sh`. Phones use the config on the server first,
-   and that one does not go back by itself: see "Compare the config on the server".
-   Did the bad release change `schemaVersion` in `packages/digit_data_model/lib/data/local_store/sql_store/sql_store.dart`?
-   Then do not go back, because phones that have it already changed their database.
-3. **Build, check and publish** as above. The number must be higher than the one of the **bad** release. The publish command
-   compares it only with the release that is live now.
-4. Answer `y` to `Is this release required for every older build?` if the bad version can damage data.
-
-Does the bad version not even start? Then it cannot offer the update. Send the new APK to these phones and install it over
-the app. Do not remove the app first: that deletes the records that are not on the server yet.
+The last command does not build, and it stops if this file was not checked or did not pass. So after a new build, check
+again. [Publish an update](PUBLISH.md) says what it needs, what it asks, and how you stop a bad release.
 
 ## Check before you push
 
@@ -205,7 +173,8 @@ GitHub runs the same command after each push to this branch. It also runs these 
 
 - `bash tools/ci/android.sh` compiles the Kotlin and Java code, looks for new permissions and runs the Kotlin tests. Run it
   after a change in Kotlin, Gradle, a manifest or the plugins. It needs no `.env` and no key, and it makes no APK.
-- The tests of our scripts. After a change in `tools/`, run its test, for example `bash tools/test/ci_check_test.sh`.
+- The tests of our scripts. After a change in `tools/`, run its test, for example `bash tools/test/ci_check_test.sh`. For
+  `tools/app_release`: `cd tools/app_release && dart pub get --enforce-lockfile && dart analyze && dart test`.
 
 The result is on the [Actions page](https://github.com/HCM-NIGERIA-GO-DEEP/health-campaign-field-worker-app/actions) and next
 to the commit: green is good, red shows the check that failed. GitHub does not stop a push with a problem. Is it red? The person who

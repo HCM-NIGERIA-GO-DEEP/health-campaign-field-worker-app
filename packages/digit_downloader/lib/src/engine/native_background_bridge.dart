@@ -38,7 +38,7 @@ class NativeBackgroundBridge {
       onListen: () async {
         // Emitted immediately, before any of the setup below — permission
         // checks, the method-channel round trip, native service startup,
-        // and the HEAD request all take real time, and the caller should
+        // and the first request all take real time, and the caller should
         // see *something* the instant start() is called rather than
         // silence until the first real progress event. Matches
         // DigitDownloader._run's pure-Dart path, which does the same as its

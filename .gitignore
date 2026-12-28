@@ -66,7 +66,7 @@ apps/health_campaign_field_worker_app/libisar.dylib
 # Ignore any variations (e.g., .env.name, .env-name)
 .env.*
 .env-*
-# GitHub release publish token (tools/github_publish.sh)
+# Private file of a script that is gone. Nothing reads it any more
 tools/secrets.env
 # Private values of each state (tools/release/check_apk.sh), and copies that an editor makes
 tools/*apk-values*

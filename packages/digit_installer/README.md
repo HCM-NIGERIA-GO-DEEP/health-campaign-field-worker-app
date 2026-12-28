@@ -59,6 +59,53 @@ installer.updates.listen((state) {
 await installer.checkForUpdate(currentVersionCode: 3, currentVersion: '1.2.0');
 ```
 
+## Where the release comes from
+
+Give the config exactly one of these two:
+
+- `manifestUrl`: the package fetches the manifest with one GET.
+- `manifestLoader`: your function reads it from anywhere and returns the same
+  JSON shape, or `null` when no release is published (a `NetworkFailure` with
+  status 404).
+
+`downloadUrlResolver` is optional. It turns the release's `downloadUrl` into
+the address to download now, for example a signed link that works for a short
+time only:
+
+```dart
+DigitInstallerConfig(
+  manifestLoader: (client) async {
+    final response = await client.get(Uri.parse('YOUR_RELEASE_API'));
+    if (response.statusCode != 200) {
+      throw NetworkFailure('The release API said ${response.statusCode}', null, response.statusCode);
+    }
+    return (jsonDecode(response.body) as Map<String, dynamic>)['latest'] as Map<String, dynamic>?;
+  },
+  downloadUrlResolver: (client, downloadUrl) async =>
+      Uri.parse(await client.read(Uri.parse('YOUR_LINK_API?file=$downloadUrl'))),
+  expectedBaseUrl: 'YOUR_SERVER',
+  expectedTenantId: 'YOUR_TENANT',
+)
+```
+
+- **Order of the checks:** server and tenant first, then the version. A
+  release for another server is refused, also when its version is not newer.
+- **Every start asks for a new address**, also when the file is already
+  complete. The part that is on the phone is found by version and checksum,
+  not by address, so a new link continues it.
+- **Time limit:** each function gets `checkTimeout` (15 seconds). That ends the
+  waiting, not the request: a late answer is dropped, and its connection stays
+  open until the server, the system or `dispose()` closes it.
+- **Cancel:** `cancelDownload()` also stops a download that still waits for its
+  address. The state follows when that wait is over, so after `checkTimeout`
+  at the latest.
+- **Failures:** an `UpdateFailure` that your function throws goes out as it
+  is, so keep addresses out of its text. In the text of any other error the
+  package replaces every `http(s)://` address.
+- **Headers:** `headersBuilder` is not used for the two functions, only for
+  `manifestUrl` and the download itself. Leave it out with signed links: the
+  storage can refuse a second login.
+
 ## Publishing updates via GitHub Releases
 
 `digit_installer` doesn't know anything about GitHub specifically —

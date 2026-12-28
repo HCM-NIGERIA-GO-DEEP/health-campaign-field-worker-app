@@ -1,6 +1,6 @@
 /// Describes an available update. This is the JSON shape `digit_installer`
-/// expects at [DigitInstallerConfig.manifestUrl] — hosting-agnostic (works
-/// equally against a GitHub Releases asset, a custom backend, etc).
+/// expects at [DigitInstallerConfig.manifestUrl] and from
+/// [DigitInstallerConfig.manifestLoader], wherever the releases are kept.
 class UpdateManifest {
   const UpdateManifest({
     required this.version,
@@ -26,7 +26,9 @@ class UpdateManifest {
 
   final Uri downloadUrl;
 
-  /// Expected SHA-256 of the downloaded APK, verified before install.
+  /// Expected SHA-256 of the downloaded APK, verified before install. Also a
+  /// part of the file's name, so [UpdateManifest.fromJson] reads only
+  /// letters, digits and '-'.
   final String sha256;
 
   /// Expected SHA-256 of the APK's signing certificate. When present, this is
@@ -59,11 +61,11 @@ class UpdateManifest {
     version: json['version'] as String,
     versionCode: json['versionCode'] as int,
     downloadUrl: Uri.parse(json['downloadUrl'] as String),
-    sha256: json['sha256'] as String,
+    sha256: _checksum(json['sha256'] as String),
     signingCertSha256: json['signingCertSha256'] as String?,
-    size: json['size'] as int?,
-    releaseNotes: json['releaseNotes'] as String?,
-    mandatory: json['mandatory'] as bool? ?? false,
+    size: _positiveInt(json['size']),
+    releaseNotes: _stringOrNull(json['releaseNotes']),
+    mandatory: json['mandatory'] == true,
     requiredBelowVersionCode: _positiveInt(json['requiredBelowVersionCode']),
     lockHome: json['lockHome'] == true,
     baseUrl: json['baseUrl'] as String?,
@@ -73,6 +75,14 @@ class UpdateManifest {
   /// A wrong type is "not set": a hard cast would make the whole manifest
   /// unreadable and stop every update.
   static int? _positiveInt(Object? raw) => raw is int && raw > 0 ? raw : null;
+
+  static String? _stringOrNull(Object? raw) => raw is String ? raw : null;
+
+  /// In small letters, because both download engines compare it as a text. A person who corrects the record by hand may
+  /// have capitals: PowerShell prints them.
+  static String _checksum(String raw) => RegExp(r'^[A-Za-z0-9-]+$').hasMatch(raw)
+      ? raw.toLowerCase()
+      : throw const FormatException('sha256 may hold only letters, digits and "-"');
 
   Map<String, dynamic> toJson() => {
     'version': version,

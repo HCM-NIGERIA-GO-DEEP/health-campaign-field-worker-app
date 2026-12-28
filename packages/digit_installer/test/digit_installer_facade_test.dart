@@ -438,9 +438,9 @@ void main() {
       expect(mismatchOf(states)?.field, IdentityField.tenantId);
     });
 
-    // Before the first release from the new script, the live manifest names
-    // no server; an up-to-date phone must not be told it was refused.
-    test('a manifest that is not newer reads as up to date, whatever server it names', () async {
+    // Else another server's record with a low version would read as "up to
+    // date", and end a lock.
+    test('a release for another server is refused, also when it is not newer', () async {
       final installer = DigitInstaller(
         DigitInstallerConfig(
           manifestUrl: Uri.parse('https://example.com/manifest.json'),
@@ -451,7 +451,7 @@ void main() {
       final states = <UpdateState>[];
       installer.updates.listen(states.add);
       await installer.checkForUpdate(currentVersionCode: 9, currentVersion: '9.0.0');
-      expect(states.last, isA<UpdateUpToDate>());
+      expect(mismatchOf(states)?.field, IdentityField.baseUrl);
       expect(installer.lastManifest, isNull, reason: 'only an accepted manifest can be downloaded');
     });
 

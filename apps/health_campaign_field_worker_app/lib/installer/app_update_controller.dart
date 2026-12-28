@@ -10,7 +10,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../utils/environment_config.dart';
-import 'installer_config.dart';
+import 'release_source.dart';
 import 'update_decisions.dart';
 
 export 'update_decisions.dart'
@@ -92,7 +92,6 @@ class AppUpdateController extends ChangeNotifier {
     required DigitInstaller installer,
     required PackageInfo packageInfo,
     required Future<bool> Function() isConnected,
-    required String repo,
     String? expectedBaseUrl,
     String? expectedTenantId,
     DateTime Function()? now,
@@ -105,7 +104,6 @@ class AppUpdateController extends ChangeNotifier {
         _resumeDelays = resumeDelays ?? defaultResumeDelays,
         _stopWaitingAfter = stopWaitingAfter ?? defaultStopWaitingAfter,
         _now = now ?? DateTime.now {
-    _repo = repo;
     _expectedBaseUrl = expectedBaseUrl;
     _expectedTenantId = expectedTenantId;
     _starting = _attach(installer, packageInfo);
@@ -113,15 +111,15 @@ class AppUpdateController extends ChangeNotifier {
 
   static final instance = AppUpdateController._();
 
+  /// The updater installs APKs, so it runs on Android only. Not
+  /// `defaultTargetPlatform`: that says Android in a test on a computer.
+  static bool get isSupported => Platform.isAndroid;
+
   /// SharedPreferences key of the last update found ([encodeSavedUpdate]).
   static const savedUpdateKey = 'app_update_saved';
 
   /// SharedPreferences key of the last release refused ([encodeRefusal]).
   static const refusalKey = 'app_update_refused';
-
-  /// Shortest time between two auto-sync-tick checks: ticks come several
-  /// times a minute.
-  static const tickCheckInterval = Duration(minutes: 10);
 
   /// Automatic restarts of a one-tap update's download in a row without it
   /// downloading more (Amit: "capped at a few tries").
@@ -149,10 +147,13 @@ class AppUpdateController extends ChangeNotifier {
   Future<void>? _starting;
   PackageInfo? _packageInfo;
   DigitInstaller? _installer;
-  String _repo = '';
   String? _expectedBaseUrl;
   String? _expectedTenantId;
   Future<UpdateState>? _inFlightFetch;
+
+  /// Shortest time between two auto-sync-tick checks: ticks come several
+  /// times a minute. From the release record, in memory only.
+  Duration _checkInterval = minCheckInterval;
   DateTime? _lastTickCheck;
 
   UpdateState _state = const UpdateIdle();
@@ -180,11 +181,16 @@ class AppUpdateController extends ChangeNotifier {
   /// back to installing instead of downloading again.
   bool _failedDuringInstall = false;
 
-  /// Key of the release on the card that was refused as not this app's
-  /// ([IdentityMismatch]) after download.
-  String? _refusedManifestKey;
+  /// Key of the release whose download was started last ([_download]). Null
+  /// once its reports do not count any more: another release was shown, or
+  /// this phone refused the file.
+  String? _downloadKey;
 
-  /// The last refused release and why, also kept across restarts.
+  /// That download only looks for a file already on the phone, and nothing of
+  /// the file was seen yet ([_skipDownloadIfAlreadyPresent]).
+  bool _lookingForFile = false;
+
+  /// The last refusal ([isRefusalOf]) and why, also kept across restarts.
   (String, IdentityMismatch)? _refusal;
 
   /// Whether the last [UpdateFailed] came out of a download or install the
@@ -199,7 +205,7 @@ class AppUpdateController extends ChangeNotifier {
   /// Automatic restarts since the download last got more bytes.
   int _autoResumes = 0;
 
-  /// Bytes the download had: last reported, and when it last stopped.
+  /// Bytes the download had: last reported, and the most at any stop.
   int _lastBytes = 0;
   int _bytesAtStop = 0;
 
@@ -216,6 +222,12 @@ class AppUpdateController extends ChangeNotifier {
 
   /// install() of a required update was called and has not returned.
   bool _installCalled = false;
+
+  /// An install that began under the rules of a required update has not
+  /// returned. Unlike [_installCalled] it outlives the run, and the release
+  /// can be a normal one by then: the server's answer at the tap can lift
+  /// the requirement.
+  bool _requiredInstallOpen = false;
 
   /// The worker confirmed the install on Android's screen.
   bool _confirmed = false;
@@ -357,8 +369,9 @@ class AppUpdateController extends ChangeNotifier {
   /// menu work. Tells its listeners only when the value flips.
   ValueListenable<bool> get homeLock => _homeLock;
 
-  /// Worked out each time, never stored. `_manifest` is never cleared, so a
-  /// 404 or "up to date" answer ends the lock through [UpdateIdle].
+  /// Worked out each time, never stored. `_manifest` is never cleared, so an
+  /// "up to date" answer (also a retired release) ends the lock through
+  /// [UpdateIdle].
   bool get _homeLocked {
     final manifest = _manifest;
     return manifest != null &&
@@ -384,7 +397,7 @@ class AppUpdateController extends ChangeNotifier {
     final allows = event?['enablesManualSync'];
     if (allows is bool) _lastEnablesManualSync = allows;
     // Sent with false once at the start of every auto-sync tick.
-    if (allows == false) _onSyncTick();
+    if (allows == false) unawaited(_onSyncTick());
   }
 
   /// Whether to remind [userId] that a required update waits: once per user
@@ -504,34 +517,55 @@ class AppUpdateController extends ChangeNotifier {
   Future<void> start() => _starting ??= _start();
 
   Future<void> _start() async {
-    // Nothing to check against — the card stays hidden.
-    if (!isGithubReleaseHostConfigured) return;
-
-    _repo = githubReleaseHost;
+    if (!isSupported) return;
     _expectedBaseUrl = envConfig.variables.baseUrl;
     _expectedTenantId = envConfig.variables.tenantId;
     final info = await PackageInfo.fromPlatform();
     final installer = DigitInstaller(
-      DigitInstallerConfig(
-        manifestUrl: githubManifestUrl,
-        headersBuilder: githubToken.isEmpty
-            ? null
-            : () async => {'Authorization': 'Bearer $githubToken'},
-        // The install always kills this app's process — see
-        // DigitInstallerConfig.reopenAfterInstall — so relaunch afterward
-        // instead of leaving the user on the home screen.
-        reopenAfterInstall: true,
-        // UAT and PROD builds share one package name, so only these keep
-        // a build from installing an APK made for another server.
-        expectedBaseUrl: _expectedBaseUrl,
-        expectedTenantId: _expectedTenantId,
+      installerConfigFor(
+        baseUrl: envConfig.variables.baseUrl,
+        mdmsPath: envConfig.variables.mdmsApiPath,
+        tenantId: envConfig.variables.tenantId,
+        packageName: info.packageName,
+        onCheckInterval: setCheckInterval,
       ),
     );
     await _attach(installer, info);
-    unawaited(_deleteStaleDownloads());
+    unawaited(deleteStaleDownloads());
 
     // See background_service.dart: false when a sync starts, true when done.
     FlutterBackgroundService().on('serviceRunning').listen(onServiceRunning);
+  }
+
+  /// This app updates from the server it already uses: its record in MDMS
+  /// and its file in the file service. No request sends a login.
+  @visibleForTesting
+  static DigitInstallerConfig installerConfigFor({
+    required String baseUrl,
+    required String mdmsPath,
+    required String tenantId,
+    required String packageName,
+    void Function(Object? minutes)? onCheckInterval,
+  }) {
+    final source = ReleaseSource(
+      baseUrl: baseUrl,
+      mdmsPath: mdmsPath,
+      tenantId: tenantId,
+      packageName: packageName,
+      onCheckInterval: onCheckInterval,
+    );
+    return DigitInstallerConfig(
+      manifestLoader: source.loadRecord,
+      downloadUrlResolver: source.resolveDownloadUrl,
+      // The install always kills this app's process — see
+      // DigitInstallerConfig.reopenAfterInstall — so relaunch afterward
+      // instead of leaving the user on the home screen.
+      reopenAfterInstall: true,
+      // UAT and PROD builds share one package name, so only these keep
+      // a build from installing an APK made for another server.
+      expectedBaseUrl: baseUrl,
+      expectedTenantId: tenantId,
+    );
   }
 
   Future<void> _attach(DigitInstaller installer, PackageInfo info) async {
@@ -549,7 +583,6 @@ class AppUpdateController extends ChangeNotifier {
       _refusal = decodeRefusal(prefs.getString(refusalKey));
       final saved = usableSavedUpdate(
         prefs.getString(savedUpdateKey),
-        repo: _repo,
         currentVersionCode: _currentBuild,
         expectedBaseUrl: _expectedBaseUrl,
         expectedTenantId: _expectedTenantId,
@@ -575,15 +608,20 @@ class AppUpdateController extends ChangeNotifier {
   /// was installed (the install ends this process before anything can
   /// delete it) and partial downloads of releases no longer offered. Only
   /// at start: the native download service outlives the app.
-  Future<void> _deleteStaleDownloads() async {
+  @visibleForTesting
+  Future<void> deleteStaleDownloads() async {
+    // Read before anything is awaited: a check can confirm the saved release
+    // meanwhile, and its file must stay.
+    final manifest = _manifest;
+    final keepTaskId = _fromSaved && manifest != null
+        ? DigitInstaller.taskIdFor(manifest)
+        : null;
     try {
       final support = await getApplicationSupportDirectory();
-      final manifest = _manifest;
+      await deleteOldDownloadFolder(support);
       await deleteStaleUpdateFiles(
         Directory('${support.path}${Platform.pathSeparator}digit_downloader'),
-        keepTaskId: _fromSaved && manifest != null
-            ? DigitInstaller.taskIdFor(manifest)
-            : null,
+        keepTaskId: keepTaskId,
         now: _now(),
       );
     } catch (e) {
@@ -591,16 +629,27 @@ class AppUpdateController extends ChangeNotifier {
     }
   }
 
-  void _onSyncTick() {
+  /// The `checkIntervalMinutes` of the release record that was read last, as
+  /// it stands there ([checkIntervalFrom]).
+  void setCheckInterval(Object? minutes) =>
+      _checkInterval = checkIntervalFrom(minutes);
+
+  Future<void> _onSyncTick() async {
     final now = _now();
     final last = _lastTickCheck;
+    // While Home is locked the phone must learn soon that the lock is lifted.
+    final interval = _homeLocked ? minCheckInterval : _checkInterval;
     if (last != null &&
         !now.isBefore(last) &&
-        now.difference(last) < tickCheckInterval) {
+        now.difference(last) < interval) {
       return;
     }
     _lastTickCheck = now;
-    checkForUpdate();
+    // Ticks also come without a network: such a one asked nobody, so the next
+    // one checks again.
+    if (await checkForUpdate() == UpdateOutcome.noInternet) {
+      _lastTickCheck = null;
+    }
   }
 
   /// A background check (home screen opens, auto-sync tick). Runs only
@@ -658,6 +707,8 @@ class AppUpdateController extends ChangeNotifier {
     bool Function()? mayInstallNow,
   }) async {
     const skipped = (outcome: UpdateOutcome.skipped, pending: null);
+    const becameRequired =
+        (outcome: UpdateOutcome.becameRequired, pending: null);
     // A required update blocks the app from the tap, so its run starts
     // before anything is awaited: start() can still be pending (Home rebuilt
     // while the saved file is looked for), and a form opened in that time
@@ -676,6 +727,9 @@ class AppUpdateController extends ChangeNotifier {
       if (userId == null) {
         return (outcome: UpdateOutcome.recordsWaiting, pending: null);
       }
+      // A restart that still waits was asked for before this tap. It must not
+      // download under the block of a run that ends before its count.
+      if (_resumePending) _dropRequest();
       _requiredRun = (key: manifestKey(atTap), userId: userId);
     } else {
       await start();
@@ -686,7 +740,9 @@ class AppUpdateController extends ChangeNotifier {
     if (!startsRun && (_busy || _working)) {
       return (outcome: UpdateOutcome.busy, pending: null);
     }
-    final required = isRequired(tap, _buildOrNull);
+    // A run ends as it began, also when the release was required only until
+    // the check of its own tap.
+    final required = isRequired(tap, _buildOrNull) || blocked;
     // A required update has no "anyway".
     if (required &&
         (action == UpdateAction.updateAnyway ||
@@ -700,11 +756,11 @@ class AppUpdateController extends ChangeNotifier {
       request = _request;
       _dropRequest();
       // A required update installs only under its block. A request can be
-      // left without one: a normal one-tap update whose release turned out
-      // to be required when the file was verified.
+      // left without one: a normal one-tap update whose release a check in
+      // the menu found required since.
       if (required && !blocked) {
         notifyListeners();
-        return skipped;
+        return request == null ? skipped : becameRequired;
       }
     }
     // Every step of a required update belongs to its run: once the run has
@@ -723,15 +779,27 @@ class AppUpdateController extends ChangeNotifier {
       final result = await _fetch();
       if (needsRun && !blocked) return skipped;
       final decision = recheckDecision(result, shown: tap);
+      final wasRefused = isRefused;
       await _apply(result, fromAction: true);
       if (decision != RecheckDecision.same) {
         return (outcome: outcomeOf(decision), pending: null);
       }
       if (_working) return (outcome: UpdateOutcome.busy, pending: null);
+      // The record names the wrong signing key again: nothing to download.
+      if (isRefused && !wasRefused) {
+        return (outcome: UpdateOutcome.refused, pending: null);
+      }
+      // A required update starts at a tap, with its block and a count of the
+      // records: not half-way through a normal one. The card shows it now,
+      // and the next tap starts it.
+      if (!required && requiredNow) {
+        _dropRequest();
+        return becameRequired;
+      }
       if (action != UpdateAction.continueUpdate) {
         // A tap that acts ends what was asked before (an update or Install
-        // now starts its own); one that stopped earlier (offline, a newer
-        // release) leaves a waiting restart alone.
+        // now starts its own); a normal one that stopped earlier (offline, a
+        // newer release) leaves a waiting restart alone.
         _dropRequest();
       }
       return await _perform(action, installer, pendingRecords,
@@ -752,11 +820,17 @@ class AppUpdateController extends ChangeNotifier {
   /// For a required update only under its block: after the block ended,
   /// Android's screen must not come back over records saved since.
   Future<void> openInstallConfirmation() async {
-    final manifest = _manifest;
-    if (manifest != null && isRequired(manifest, _buildOrNull) && !blocked) {
-      return;
-    }
+    if (_installLostItsBlock) return;
     await _installer?.openInstallConfirmation();
+  }
+
+  /// The install that runs needs the block of a required update, and that
+  /// block has ended.
+  bool get _installLostItsBlock {
+    final manifest = _manifest;
+    return !blocked &&
+        (_requiredInstallOpen ||
+            (manifest != null && isRequired(manifest, _buildOrNull)));
   }
 
   /// "Cancel install" while Android waits: back to "Install now".
@@ -825,7 +899,7 @@ class AppUpdateController extends ChangeNotifier {
         await (required ? _installRequired(installer) : installer.install());
         return done;
       case UpdateAction.download:
-        unawaited(installer.download());
+        unawaited(_download(installer));
         return done;
       case UpdateAction.retry:
         // The verified file can be gone (storage cleared): download it again.
@@ -834,22 +908,14 @@ class AppUpdateController extends ChangeNotifier {
               required: required);
         }
         if (required) return _startRequiredUpdate(installer, pendingRecords, userId);
-        unawaited(installer.download());
+        unawaited(_download(installer));
         return done;
       case UpdateAction.install:
         if (_state is! UpdateVerified) {
           if (required) return _startRequiredUpdate(installer, pendingRecords, userId);
           // A file already on disk is only checked, not fetched again.
-          await installer.download();
+          await _download(installer);
           if (_state is! UpdateVerified) return done;
-        }
-        // The file check above can bring the number: the copy saved on the
-        // phone had none and the server's copy has one. A required update
-        // installs only under its block, and a block starts at a tap (not
-        // here, over whatever was opened since): nothing is installed, the
-        // card says why, and the next tap starts the required update.
-        if (!required && requiredNow) {
-          return (outcome: UpdateOutcome.becameRequired, pending: null);
         }
         return _installWhenSynced(installer, pendingRecords,
             required: required);
@@ -963,7 +1029,9 @@ class AppUpdateController extends ChangeNotifier {
       _dropRequest();
       return;
     }
-    _bytesAtStop = _lastBytes;
+    // The most, not the last: a storage that begins at zero each time would
+    // get "more bytes" again and again, and never reach the limit.
+    if (_lastBytes > _bytesAtStop) _bytesAtStop = _lastBytes;
     _scheduleAutoResume();
   }
 
@@ -1023,15 +1091,16 @@ class AppUpdateController extends ChangeNotifier {
     if (stillAsked) unawaited(_download(installer));
   }
 
-  /// A download of a one-tap update. One that throws before it sends a
-  /// failure would leave the card busy: under a required update's block it
-  /// becomes a failure that ends the run. A normal update's error goes on
-  /// as before.
-  Future<void> _download(DigitInstaller installer) =>
-      installer.download().catchError((Object error, StackTrace stack) {
-        if (!blocked) Error.throwWithStackTrace(error, stack);
-        _onState(UpdateFailed(UnknownFailure(error, stack)));
-      });
+  /// Every download of this controller. It remembers for which release, so
+  /// that [_onState] knows a late report. It always ends in a state, never in
+  /// an exception. [lookingForFile]: nobody asked for it, it only finds a file
+  /// already on the phone.
+  Future<void> _download(DigitInstaller installer,
+      {bool lookingForFile = false}) {
+    _downloadKey = manifestKey(_manifest!);
+    _lookingForFile = lookingForFile;
+    return installer.download();
+  }
 
   Future<ActionResult> _installWhenSynced(
     DigitInstaller installer,
@@ -1057,6 +1126,7 @@ class AppUpdateController extends ChangeNotifier {
   Future<void> _installRequired(DigitInstaller installer) async {
     if (!blocked) return;
     _installCalled = true;
+    _requiredInstallOpen = true;
     notifyListeners();
     try {
       await installer.install();
@@ -1067,6 +1137,7 @@ class AppUpdateController extends ChangeNotifier {
       rethrow;
     } finally {
       _installCalled = false;
+      _requiredInstallOpen = false;
     }
   }
 
@@ -1075,33 +1146,33 @@ class AppUpdateController extends ChangeNotifier {
     // A download started meanwhile owns the card.
     if (_working) return;
     final shown = _shown;
-    switch (recheckDecision(result, shown: shown)) {
-      case RecheckDecision.unreachable:
+    final change = cardChangeFor(
+      recheckDecision(result, shown: shown),
+      // Home can be locked with no card: after an install this app can still
+      // run for a moment.
+      releaseShown: shown != null || _homeLocked,
+      contentChanged: shown != null &&
+          result is UpdateAvailable &&
+          !sameContent(result.manifest, shown),
+    );
+    switch (change) {
+      case CardChange.keep:
         return;
-      case RecheckDecision.same:
+      case CardChange.confirm:
         if (!_fromSaved) return;
-        final manifest = (result as UpdateAvailable).manifest;
-        _installer!.adopt(manifest);
-        _fromSaved = false;
-        notifyListeners();
-        // An action downloads by itself; a background confirmation of a
-        // file already on disk moves the card to "Install now".
-        if (!fromAction && _savedFileReady) {
-          await _skipDownloadIfAlreadyPresent(manifest);
-        }
-      case RecheckDecision.older when shown != null && !_fromSaved && !isRefused:
-        // GitHub's "latest" can lag a publish: keep a confirmed card.
-        return;
-      case RecheckDecision.newer ||
-            RecheckDecision.replaced ||
-            RecheckDecision.older:
+        await _confirm((result as UpdateAvailable).manifest,
+            fromAction: fromAction);
+      case CardChange.takeOver:
+        await _takeOver((result as UpdateAvailable).manifest,
+            fromAction: fromAction);
+      case CardChange.show:
         await _show((result as UpdateAvailable).manifest);
-      case RecheckDecision.upToDate || RecheckDecision.notFound:
+      case CardChange.close:
         _resetCard();
         _state = const UpdateIdle();
         notifyListeners();
         await _forgetSaved();
-      case RecheckDecision.refused:
+      case CardChange.refuse:
         // Not shown on the card (it is not a download the user started);
         // the side menu says why.
         _resetCard();
@@ -1111,18 +1182,59 @@ class AppUpdateController extends ChangeNotifier {
     }
   }
 
+  /// The server offers the release on the card.
+  Future<void> _confirm(UpdateManifest manifest,
+      {required bool fromAction}) async {
+    final fromSaved = _fromSaved;
+    _installer!.adopt(manifest);
+    _fromSaved = false;
+    notifyListeners();
+    // An action downloads by itself; a background confirmation of a file
+    // already on disk moves the card to "Install now".
+    if (fromSaved && !fromAction && _savedFileReady) {
+      await _skipDownloadIfAlreadyPresent(manifest);
+    }
+  }
+
+  /// The release on the card with other content: another lock, requirement,
+  /// address or text. The file, the update that was asked for and a refusal
+  /// belong to the release and stay, so this is not [_show].
+  Future<void> _takeOver(UpdateManifest manifest,
+      {required bool fromAction}) async {
+    // The signing key in the record was corrected, or is wrong again.
+    if (isRefused != isRefusalOf(manifest, _refusal?.$1)) {
+      return _show(manifest);
+    }
+    _manifest = manifest;
+    // The card reads the release from the state.
+    _state = switch (_state) {
+      UpdateAvailable() => UpdateAvailable(manifest),
+      UpdateVerified(:final filePath) => UpdateVerified(filePath, manifest),
+      final other => other,
+    };
+    // A refused release is not saved: a restart must not offer it.
+    if (!isRefused) unawaited(_save(manifest));
+    await _confirm(manifest, fromAction: fromAction);
+  }
+
   Future<void> _show(UpdateManifest manifest) async {
     _resetCard();
+    // Another release: what a download still reports is not about it. Also not
+    // when the first release comes back later.
+    if (manifestKey(manifest) != _downloadKey) _downloadKey = null;
     _manifest = manifest;
+    // Also for a refused release: the installer must never keep another
+    // release than the card, or its file would get the name of this one.
+    _installer!.adopt(manifest);
     final refusal = _refusal;
-    if (refusal != null && refusal.$1 == manifestKey(manifest)) {
-      _refusedManifestKey = refusal.$1;
+    if (refusal != null && isRefusalOf(manifest, refusal.$1)) {
       _failedWhileUpdating = true;
       _state = UpdateFailed(refusal.$2);
       notifyListeners();
+      // The release saved before is not offered any more.
+      await _forgetSaved();
       return;
     }
-    _installer!.adopt(manifest);
     _state = UpdateAvailable(manifest);
     notifyListeners();
     await _save(manifest);
@@ -1136,7 +1248,6 @@ class AppUpdateController extends ChangeNotifier {
     _savedFileReady = false;
     _failedDuringInstall = false;
     _failedWhileUpdating = false;
-    _refusedManifestKey = null;
   }
 
   Future<void> _save(UpdateManifest manifest) async {
@@ -1144,7 +1255,7 @@ class AppUpdateController extends ChangeNotifier {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(
         savedUpdateKey,
-        encodeSavedUpdate(repo: _repo, manifest: manifest),
+        encodeSavedUpdate(manifest: manifest),
       );
     } catch (e) {
       debugPrint('Could not save the update: $e');
@@ -1171,21 +1282,60 @@ class AppUpdateController extends ChangeNotifier {
     }
   }
 
-  /// States of a download or install the user started.
+  /// States of a download or install of the release on the card.
   void _onState(UpdateState state) {
+    final manifest = _manifest;
+    // A download can end long after "Stop waiting". When the card is closed
+    // by then, or shows another release, nothing of that report counts: it
+    // must not bring back an old release or its lock.
+    if (!isVisible ||
+        manifest == null ||
+        manifestKey(manifest) != _downloadKey) {
+      return;
+    }
+    if (_lookingForFile && state is! UpdateInitializing) {
+      _lookingForFile = false;
+      // No link or no answer: the worker started nothing, so there is nothing
+      // to say. "Update now" tries again.
+      if (state is UpdateFailed) {
+        _state = UpdateAvailable(manifest);
+        notifyListeners();
+        return;
+      }
+    }
+    var refusedAs = manifestKey(manifest);
+    if (state case UpdateFailed(reason: SignatureMismatch(:final expectedSha256?, :final actualSha256))
+        when actualSha256.isNotEmpty &&
+            expectedSha256 == manifest.signingCertSha256) {
+      // The file is read, and the record names another key: no download can
+      // pass, so it is a refusal like the others. Not when the record was
+      // corrected since this download started.
+      refusedAs = wrongKeyRefusal(manifest);
+      state = UpdateFailed(IdentityMismatch(
+        field: IdentityField.signingCert,
+        expected: expectedSha256,
+        actual: actualSha256,
+      ));
+    }
+    if (state is UpdateVerified) {
+      // The newest content: a check can have changed it since the download
+      // started.
+      state = UpdateVerified(state.filePath, manifest);
+      unawaited(_save(manifest));
+    }
     if (state is UpdateFailed) {
       final reason = state.reason;
-      final manifest = _manifest;
       // Refused after download (our checks) or by Android during install
       // (also a retry that fails before reporting progress).
       if (reason is IdentityMismatch &&
           (_state is UpdateVerifying ||
               _state is UpdateVerified ||
               _state is UpdateInstalling ||
-              _state is UpdateFailed) &&
-          manifest != null) {
-        _refusedManifestKey = manifestKey(manifest);
-        unawaited(_saveRefusal(_refusedManifestKey!, reason));
+              _state is UpdateFailed)) {
+        unawaited(_saveRefusal(refusedAs, reason));
+        // Final for this file: an older download of it that ends later must
+        // not offer it, or lock Home with it, again.
+        _downloadKey = null;
       }
       // Checks never come through this stream (see fetchLatest), so every
       // failure here is from a download or install the user started, even
@@ -1205,13 +1355,9 @@ class AppUpdateController extends ChangeNotifier {
         state is UpdateDownloading && state.progress.bytesReceived <= _lastBytes;
     if (state is UpdateDownloading) {
       final bytes = state.progress.bytesReceived;
-      // More than it had when it last stopped: the restarts are working.
+      // More than it had at any stop: the restarts are working.
       if (bytes > _bytesAtStop) _autoResumes = 0;
       _lastBytes = bytes;
-    }
-    if (state is UpdateVerified) {
-      _manifest = state.manifest;
-      unawaited(_save(state.manifest));
     }
     // Progress after the wait on Android's screen: the worker confirmed.
     final before = _state;
@@ -1224,12 +1370,9 @@ class AppUpdateController extends ChangeNotifier {
     notifyListeners();
     // A required update's install may wait on Android's screen only under
     // its block ("Stop waiting" or another user ended it during the copy).
-    final manifest = _manifest;
     if (state is UpdateInstalling &&
         state.waitingForUser &&
-        !blocked &&
-        manifest != null &&
-        isRequired(manifest, _buildOrNull)) {
+        _installLostItsBlock) {
       unawaited(_installer?.cancelInstall());
     }
   }
@@ -1263,7 +1406,9 @@ class AppUpdateController extends ChangeNotifier {
     final stillShown = _state is UpdateAvailable &&
         _manifest != null &&
         manifestKey(_manifest!) == manifestKey(manifest);
-    if (alreadyDownloaded && stillShown) unawaited(installer.download());
+    if (alreadyDownloaded && stillShown) {
+      unawaited(_download(installer, lookingForFile: true));
+    }
   }
 
   static Stream<bool> _deviceConnectivityChanges() =>

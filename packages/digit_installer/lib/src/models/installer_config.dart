@@ -1,17 +1,27 @@
 import 'package:digit_downloader/digit_downloader.dart'
     show BackgroundDownloadMode, CertificatePinSet, FreeSpaceRule;
+import 'package:http/http.dart' as http;
 
 import 'install_mode.dart';
 
+/// Reads the newest release and returns it in the JSON shape of
+/// [UpdateManifest], or null when no release is published.
+typedef ManifestLoader = Future<Map<String, dynamic>?> Function(http.Client client);
+
+/// Returns the address to download now for a release's `downloadUrl`.
+typedef DownloadUrlResolver = Future<Uri> Function(http.Client client, Uri downloadUrl);
+
 /// Configuration for a [DigitInstaller] instance.
 ///
-/// Deliberately host-agnostic: [manifestUrl] can point at a GitHub Releases
-/// asset, a custom backend, or anything else that serves the manifest JSON
-/// shape — hosting-specific details (repo owner/name, tokens) belong in the
-/// consuming app's own config, never hardcoded here.
+/// Deliberately host-agnostic: [manifestUrl] can point at anything that
+/// serves the manifest JSON shape, and a [manifestLoader] can read it from
+/// any other place — hosting-specific details (addresses, names, tokens)
+/// belong in the consuming app, never hardcoded here.
 class DigitInstallerConfig {
   const DigitInstallerConfig({
-    required this.manifestUrl,
+    this.manifestUrl,
+    this.manifestLoader,
+    this.downloadUrlResolver,
     this.headersBuilder,
     this.certificatePins,
     this.installMode = InstallMode.consumerConfirm,
@@ -24,7 +34,10 @@ class DigitInstallerConfig {
     this.expectedTenantId,
     this.checkTimeout = const Duration(seconds: 15),
     this.freeSpaceRule = defaultFreeSpaceRule,
-  });
+  }) : assert(
+         (manifestUrl == null) != (manifestLoader == null),
+         'Give exactly one of manifestUrl and manifestLoader',
+       );
 
   /// Two copies of the APK (the download, and Android's copy in its install
   /// session) plus 100 MB left for the app's own data.
@@ -35,15 +48,31 @@ class DigitInstallerConfig {
   /// Read only by the Android background download engine.
   final FreeSpaceRule? freeSpaceRule;
 
-  /// How long a manifest fetch may take. Without a limit, a connection
-  /// with no data (weak signal, wifi without internet) keeps the check
-  /// running for minutes. Ends in a `NetworkFailure` without a status code.
+  /// How long a manifest fetch may take, and how long [downloadUrlResolver]
+  /// may take. Without a limit, a connection with no data (weak signal, wifi
+  /// without internet) keeps the check running for minutes. Ends in a
+  /// `NetworkFailure` without a status code. It ends the waiting, not the
+  /// request: a late answer is dropped.
   final Duration checkTimeout;
 
-  final Uri manifestUrl;
+  /// Where the manifest is. Give this or [manifestLoader], never both.
+  final Uri? manifestUrl;
+
+  /// Reads the manifest instead of a GET to [manifestUrl]. An
+  /// `UpdateFailure` that it throws is shown as it is, so its text must not
+  /// hold an address that nobody may see.
+  final ManifestLoader? manifestLoader;
+
+  /// Asked at every start of a download, also when the file is already
+  /// complete, so a short-lived signed link is always a new one. Without it,
+  /// the release's own `downloadUrl` is used. A failure that it throws is
+  /// treated as in [manifestLoader].
+  final DownloadUrlResolver? downloadUrlResolver;
 
   /// Rebuilt on every request, so short-lived bearer tokens stay fresh.
-  /// Applies to both the manifest fetch and the APK download.
+  /// Applies to both the fetch from [manifestUrl] and the APK download, but
+  /// not to [manifestLoader] and [downloadUrlResolver]. Leave it out when the
+  /// download address is a signed link: the storage can refuse a second login.
   final Future<Map<String, String>> Function()? headersBuilder;
 
   final CertificatePinSet? certificatePins;

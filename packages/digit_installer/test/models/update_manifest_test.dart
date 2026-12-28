@@ -33,6 +33,17 @@ void main() {
       expect(decoded.tenantId, manifest.tenantId);
     });
 
+    test('a checksum in capitals (PowerShell prints it so) is the same checksum', () {
+      final json = {
+        'version': '1.0.0',
+        'versionCode': 1,
+        'downloadUrl': 'https://example.com/app.apk',
+        'sha256': 'ABC123DEF',
+      };
+      // Both engines compare the text with one in small letters.
+      expect(UpdateManifest.fromJson(json).sha256, 'abc123def');
+    });
+
     test('optional fields are null-safe when absent from JSON', () {
       final manifest = UpdateManifest.fromJson({
         'version': '1.0.0',
@@ -140,6 +151,36 @@ void main() {
       expect(UpdateManifest.fromJson(read(true).toJson()).lockHome, isTrue);
       expect(read(false).toJson(), isNot(contains('lockHome')));
       expect(read(null, present: false).toJson(), isNot(contains('lockHome')));
+    });
+  });
+
+  group('a wrong type in a field that a person edits', () {
+    UpdateManifest read(String field, Object? value) => UpdateManifest.fromJson({
+          'version': '1.0.0', 'versionCode': 1, 'downloadUrl': 'filestore:file-1', 'sha256': 'abc123', field: value,
+        });
+
+    test('size, releaseNotes and mandatory count as "not set"', () {
+      for (final wrong in ['12', 12.5, true, <int>[1], 0, -1]) {
+        expect(read('size', wrong).size, isNull, reason: '$wrong');
+      }
+      expect(read('size', 12).size, 12);
+      expect(read('releaseNotes', 12).releaseNotes, isNull);
+      expect(read('mandatory', 'true').mandatory, isFalse);
+      expect(read('mandatory', 1).mandatory, isFalse);
+      expect(read('mandatory', true).mandatory, isTrue);
+    });
+
+    test('a field that a check needs still makes the record unreadable', () {
+      for (final field in ['version', 'versionCode', 'downloadUrl', 'sha256', 'signingCertSha256', 'baseUrl', 'tenantId']) {
+        expect(() => read(field, <int>[1]), throwsA(isA<TypeError>()), reason: field);
+      }
+    });
+
+    test('a checksum has only letters, digits and "-"', () {
+      for (final wrong in ['', ' ', 'x/../y', r'x\y', '..', 'abc123 ', 'abc%2F', 'abc\n']) {
+        expect(() => read('sha256', wrong), throwsFormatException, reason: wrong);
+      }
+      expect(read('sha256', 'sha-116').sha256, 'sha-116'); // the tests of today use such texts
     });
   });
 }

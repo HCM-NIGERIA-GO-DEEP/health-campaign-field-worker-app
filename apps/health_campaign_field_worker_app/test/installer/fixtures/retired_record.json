@@ -1,0 +1,15 @@
+{
+  "packageName": "com.example.hcm",
+  "version": "retired",
+  "versionCode": 0,
+  "highestVersionCode": 116,
+  "downloadUrl": "filestore:5f0c1b9e-7a54-4d0b-9c55-0d8a3e6f2b11",
+  "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+  "size": 70254592,
+  "baseUrl": "https://uat.example.org/",
+  "tenantId": "ng",
+  "publishedCertSha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+  "releaseNotes": "- Faster search\n- Words like Ẹ kú iṣẹ́ show correctly",
+  "requiredBelowVersionCode": 116,
+  "checkIntervalMinutes": 10
+}

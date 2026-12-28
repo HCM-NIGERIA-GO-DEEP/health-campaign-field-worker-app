@@ -1,0 +1,13 @@
+name: app_release
+description: Publishes a release of the app to the DIGIT file service and MDMS.
+publish_to: none
+
+environment:
+  sdk: ^3.4.3
+
+dependencies:
+  crypto: ^3.0.3
+
+dev_dependencies:
+  lints: ^3.0.0
+  test: ^1.24.0
