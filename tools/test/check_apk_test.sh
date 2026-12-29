@@ -182,6 +182,16 @@ git init -q "$BASE"
 cp "$READER" "$BASE/tools/release/read_apk.sh"
 cp "$SCRIPT" "$BASE/tools/release/check_apk.sh"
 cp "$HERE/../release/read_zip.sh" "$BASE/tools/release/"
+# The list of the changes of other branches. The real one needs the network and the real tool.
+mkdir "$BASE/tools/ci"
+cat >"$BASE/tools/ci/missing_fixes.sh" <<'EOF'
+echo "temporary files: $(find "$TMPDIR" -mindepth 1 | wc -l | tr -d ' '), empty: $(find "$TMPDIR" -type f -empty | wc -l | tr -d ' '), ssh asks: $SSH_ASKPASS $SSH_ASKPASS_REQUIRE" >>"$CALLS.list"
+[[ -z "${FAKE_LIST_DOES:-}" ]] || eval "$FAKE_LIST_DOES"
+echo "${FAKE_LIST-12 new, 3 wanted and still missing. Ours: app $(git -C "$(dirname "$0")" rev-parse --short=9 HEAD), config 123456789}"
+echo "$PWD $NOISE"
+echo "$PWD $NOISE" >&2
+exit "${FAKE_LIST_CODE:-0}"
+EOF
 printf '%s\n' "$APP/assets/configs/" tools/apk-values.env build/ local.properties >"$BASE/.gitignore"
 git -C "$BASE" add -A
 git -C "$BASE" commit -qm "no list of the contents yet"
@@ -342,12 +352,24 @@ only() { # the IDs that do not pass; all others pass
   local id
   check "exit 1" test "$CODE" -eq 1
   for id in $IDS; do [[ " $* " == *" $id "* ]] || result "$id" PASS; done
+  check "does not look at other branches" test ! -e "$CALLS.list"
 }
 could_not_start() { # text
   check "exit 2" test "$CODE" -eq 2
   says "$1"
   check "no report" test ! -e "$APK.report.md"
   check "asked nothing" test ! -s "$CALLS"
+  check "does not look at other branches" test ! -e "$CALLS.list"
+}
+OTHERS="Changes of other branches"
+passed_and() { # what the line about other branches says: on the screen after the result, in the report at the end
+  local line="$OTHERS: $1. To see them: bash tools/ci/missing_fixes.sh"
+  check "exit 0" test "$CODE" -eq 0
+  check "says at the end '$1'" has "$OUT" "Report: my app.apk.report.md, next to the APK
+Now the other branches. This takes about a minute. The result above does not change.
+$line"
+  check "still passed" test "${REPORT%%$'\n'*}" = "**Passed.** demo-uat 2.2.130 (130): 9 of 9 checks."
+  check "last line of the report: '$1'" test "${REPORT##*$'\n'}" = "- $line"
 }
 
 all_good() {
@@ -372,6 +394,57 @@ all_good() {
   check "what is not checked" has "$REPORT" \
     "Not checked: other lines of .env, the Flutter version, and the config on the server. Phones use that config first."
   asked_about "$COMMIT"
+  passed_and "12 not decided yet, 3 wanted and still missing"
+  # In the background a question of ssh would stop the list, and nobody would see the question.
+  check "has no private file any more while it waits, and ssh cannot ask" \
+    test "$(cat "$CALLS.list")" = "temporary files: 1, empty: 1, ssh asks: false force"
+}
+
+other_branches() {
+  local ours=". Ours: app ${COMMIT:0:9}, config ${PIN:0:9}" text
+  start other_branches
+  apk "FAKE_LIST=0 new, 0 wanted and still missing$ours"; passed_and "0 not decided yet, 0 wanted and still missing"
+  # Without a network the numbers are too small, so that comes first.
+  apk "FAKE_LIST=162 new, 0 wanted and still missing, 1 branch not checked$ours"
+  passed_and "1 branch not checked, in the others 162 not decided yet, 0 wanted and still missing"
+  # The line that the test of the real list expects, so nobody can change only one of the two.
+  text="$(sed -nE "s/^([0-9]+ new, .* Ours: app )[^,]*,/\1${COMMIT:0:9},/p" "$HERE/../fix_ledger/test/report_test.dart")"
+  apk "FAKE_LIST=$text"; passed_and "2 branches not checked, in the others 1 not decided yet, 1 wanted and still missing"
+  for text in "" "$NOISE" "12 new$ours" "12 new, 3 wanted and still missing" "x12 new, 3 wanted and still missing$ours" \
+    "12 new, 3 wanted and still missing, $NOISE$ours" "12 new, 3 wanted and still missing. Ours: app 123456789, config ${PIN:0:9}"; do
+    apk "FAKE_LIST=$text"; passed_and "not known, the list could not be made"
+  done
+  apk FAKE_LIST_CODE=1; passed_and "not known, the list could not be made"
+  apk FAKE_LIST_CODE=2; passed_and "not known, the list could not be made"
+
+  start no_list own; rm "$R/tools/ci/missing_fixes.sh"; apk; passed_and "not known, the list could not be made"
+
+  start the_list_takes_too_long; mkdir "$T/bin"
+  printf '#!%s\necho "$*" >"%s"\nexit 124\n' "$BASH" "$T/limit" >"$T/bin/timeout"; chmod +x "$T/bin/timeout"
+  apk "PATH=$T/bin:$PATH"; passed_and "not known, it took longer than 2 minutes"
+  check "has a limit" test "$(cat "$T/limit")" = "120 bash $(cd "$R" && pwd)/tools/ci/missing_fixes.sh"
+
+  # The list is about the commit of the folder.
+  start another_commit_than_the_apk own; git -C "$R" commit -q --allow-empty -m newer; apk
+  passed_and "not known, your folder is at another commit than the APK"
+  check "does not make a list" test ! -e "$CALLS.list"
+
+  # A virus scanner can hold a file for a moment, and Windows does not remove it then.
+  start folder_is_in_use; mkdir "$T/bin"
+  printf '#!%s\n[[ "$1" != -rf || -e "%s" ]] || { : >"%s"; exit 1; }\nexec "%s" "$@"\n' \
+    "$BASH" "$T/held" "$T/held" "$(type -P rm)" >"$T/bin/rm"
+  chmod +x "$T/bin/rm"; apk "PATH=$T/bin:$PATH"; passed_and "12 not decided yet, 3 wanted and still missing"
+  check "was in use" test -e "$T/held"
+
+  # Somebody moved the report, or a second run made its own one.
+  start report_gone_meanwhile; apk "FAKE_LIST_DOES=rm '$APK.report.md'"
+  check "makes no report of one line" test ! -e "$APK.report.md"
+  check "exit 0" test "$CODE" -eq 0
+  says "$OTHERS: 12 not decided yet"; says "The report could not get this line."
+  start another_report_meanwhile; apk "FAKE_LIST_DOES=echo '**Not passed.** Failed: KEY.' >'$APK.report.md'"
+  check "exit 0" test "$CODE" -eq 0
+  check "does not touch it" test "$REPORT" = "**Not passed.** Failed: KEY."
+  says "The report could not get this line."
 }
 
 wrong_options() {
@@ -507,7 +580,7 @@ git_config_is_broken() { # each git command then says where that file is
 
 temporary_folder() {
   start relative_path; apk TMPDIR=tmp
-  check "exit 0" test "$CODE" -eq 0
+  passed_and "12 not decided yet, 3 wanted and still missing"
   # The command must not go on in the current folder: it writes private values.
   start no_temporary_folder; apk "TMPDIR=$T/none"
   could_not_start "There is no temporary folder"
@@ -929,6 +1002,43 @@ stopped_by_hand() {
   done
 }
 
+gone() { # number of a process
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$1" 2>/dev/null || return 0; sleep 0.2; done
+  return 1
+}
+stopped_during_the_list() { # the APK passed already
+  local how pid i
+  export STARTED="$ROOT/started_list"
+  trap - INT # see stopped_by_hand
+  for how in INT TERM INT_without_timeout INT_at_the_start; do
+    start "stopped_during_the_list_$how"; rm -f "$STARTED"; : >"$T/env"
+    case "$how" in
+    *without_timeout) # as on a Mac
+      echo 'command() { [[ "$*" != "-v timeout" ]] && builtin command "$@"; }' >"$T/env" ;;
+    *at_the_start) # Ctrl-C comes before the next command after the start of the list
+      echo 'set() { [[ "$*" != +m ]] || { until [[ -e "$STARTED" ]]; do sleep 0.1; done; kill -INT $$; }; builtin set "$@"; }' >"$T/env" ;;
+    esac
+    set -m
+    # The real list has programs below it, dart and git. They must end too.
+    FAKE_LIST_DOES='sleep 30 & echo "$!" >"$STARTED.part"; mv "$STARTED.part" "$STARTED"; wait' BASH_ENV="$T/env" \
+      BUILD_TOOLS="$TOOLS" bash "$R/tools/release/check_apk.sh" demo-uat "$VERSION+$NUMBER" "$APK" >"$T/out" 2>&1 &
+    pid=$!
+    set +m
+    for i in $(seq 300); do [[ ! -e "$STARTED" ]] && kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    i=$SECONDS; [[ "$how" == *at_the_start && -e "$STARTED" ]] || kill "-${how%%_*}" -- "-$pid"
+    wait "$pid"; CODE=$?
+    OUT="$(cat "$T/out")" REPORT="$(cat "$APK.report.md")"
+    check "exit 130" test "$CODE" -eq 130
+    check "at once" test $((SECONDS - i)) -lt 10
+    check "the list was running" test -s "$STARTED"
+    check "ends the programs of the list too" gone "$(cat "$STARTED")"
+    check "leaves no temporary file" test -z "$(ls -A "$TMPDIR")"
+    check "the report stays" test "${REPORT%%$'\n'*}" = "**Passed.** demo-uat 2.2.130 (130): 9 of 9 checks."
+    never_says "$OTHERS"
+  done
+}
+
 save() {
   start first_time own; local file="$R/tools/apk-values.env"
   rm "$file"; run --save new-uat "$APK"
@@ -939,7 +1049,7 @@ save() {
   check "asked nothing" test ! -s "$CALLS"
   run new-uat "$VERSION+$NUMBER" "$APK"
   check "the APK fits its own values" test "$CODE" -eq 0
-  rm "$APK.report.md"; : >"$CALLS"; cp "$file" "$T/before"
+  rm "$APK.report.md" "$CALLS.list"; : >"$CALLS"; cp "$file" "$T/before"
   run --save new-uat "$APK"; could_not_start "[new-uat] exists already. Change it by hand"
   check "changes nothing" cmp -s "$file" "$T/before"
 }
@@ -1199,11 +1309,11 @@ publisher_reads_the_report() {
 }
 
 # Each test has its own folder, so some can run side by side.
-TESTS=(all_good wrong_options no_values no_apk no_tools finds_the_sdk finds_the_apk on_windows windows_line_ends
+TESTS=(all_good other_branches wrong_options no_values no_apk no_tools finds_the_sdk finds_the_apk on_windows windows_line_ends
   byte_order_mark from_a_git_hook git_config_is_broken temporary_folder asks_nothing without_unzip
   package version key server empty_in_the_file old_update_setting firebase firebase_of_two_projects
   firebase_not_one_of_each commit contents the_list_of_this_repo uncommitted commit_on_github config config_commit_not_known
-  config_commit_without_files source_checks strange_answers report stopped_by_hand save
+  config_commit_without_files source_checks strange_answers report stopped_by_hand stopped_during_the_list save
   save_next_to_others save_what_is_there save_refused kept_out_of_git the_search_for_private_values
   reader_reads reader_values reader_stops reader_does_not_guess reader_files reader_tools reader_is_quiet reader_is_a_library env_value_as_the_app
   publisher_reads_the_report)

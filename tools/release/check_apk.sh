@@ -2,6 +2,8 @@
 # Reads one built APK and says what is in it: package, version, signing key,
 # server, Firebase project, app commit, permissions and config, and if that
 # commit is green on GitHub. It only informs. The report is next to the APK.
+# Passed? Then one more line says how many changes of other branches are not
+# decided yet. That line never changes the result.
 #   bash tools/release/check_apk.sh <state> <name>+<number> [APK]
 #   bash tools/release/check_apk.sh --save <state> <APK that phones already run>
 # Without a file name it takes the last release build. --save fills the private
@@ -53,8 +55,9 @@ case "$apk" in /* | [A-Za-z]:*) ;; *) apk="$PWD/$apk" ;; esac
 
 # The names in the temporary folder are short and have no spaces, because
 # apksigner is a .bat file on Windows.
-work=""
-trap '[[ -z "$work" ]] || rm -rf "${work:?}"' EXIT
+work="" list=""
+# The only job is the list of the other branches. Minus: with all programs below it.
+trap 'for job in $(jobs -p); do kill -- "-$job"; done; [[ -z "$work" ]] || rm -rf "${work:?}" ${list:+"$list"}' EXIT
 trap 'exit 130' INT TERM HUP
 work="$(mktemp -d)" && cd "$work" && work="$PWD" || stop "There is no temporary folder" # TMPDIR can be a relative path
 
@@ -412,4 +415,43 @@ file="${apk##*[/\\]}" file="${file//[^A-Za-z0-9 ._()+-]/_}"
 say "$outcome $rest"
 cat report >"$apk.report.md" || { say "The report could not be written next to the APK."; exit 1; }
 say "Report: $file.report.md, next to the APK"
-[[ "$passed" -eq "$CHECKS" ]]
+[[ "$passed" -eq "$CHECKS" ]] || exit 1
+
+# --- One line about the other branches ---
+
+# Many of those changes are not for us, so only people can decide. The result is
+# on the screen and in the report before this starts, and nothing here changes it.
+look_at_other_branches() { # sets text
+  local n='([0-9]+)' limit=() code first=""
+  [[ "$(git -C "$REPO" rev-parse HEAD)" == "$commit" ]] ||
+    { text="not known, your folder is at another commit than the APK"; return; }
+  ! command -v timeout || limit=(timeout 120) # a Mac has none, there only git has limits
+  # As a job: Ctrl-C does not wait for its end, and can end the programs below it
+  # too. But a question of ssh would stop a job for ever, so ssh must not ask.
+  set -m
+  SSH_ASKPASS=false SSH_ASKPASS_REQUIRE=force "${limit[@]}" bash "$REPO/tools/ci/missing_fixes.sh" >"$list" &
+  set +m
+  wait "$!"; code=$?
+  [[ "$code" -ne 124 ]] || { text="not known, it took longer than 2 minutes"; return; }
+  IFS= read -r first <"$list"
+  # Only numbers go on the screen: the other lines have titles of commits.
+  [[ "$code" -eq 0 && "$first" =~ ^$n\ new,\ $n\ wanted\ and\ still\ missing(,\ $n\ branch(es)?\ not\ checked)?\.\ Ours:\ app\ ${commit:0:9}, ]] ||
+    { text="not known, the list could not be made"; return; }
+  text="${BASH_REMATCH[1]} not decided yet, ${BASH_REMATCH[2]} wanted and still missing"
+  # Without a network the numbers are too small, so this comes first.
+  [[ -z "${BASH_REMATCH[3]}" ]] || text="${BASH_REMATCH[3]#, }, in the others $text"
+}
+
+say "Now the other branches. This takes about a minute. The result above does not change."
+report="$(cat report)"
+# The folder has private values, and nothing cleans up when a window is closed on
+# Windows. The list gets a file, because Windows keeps a folder that is in use.
+cd .. && rm -rf "${work:?}" # if not, the end of the script tries it again
+list="$(mktemp "$work.XXXXXX")"
+look_at_other_branches
+text="Changes of other branches: $text. To see them: bash tools/ci/missing_fixes.sh"
+say "$text"
+# Somebody can move the report meanwhile, or check the APK again.
+{ [[ "$(cat "$apk.report.md")" == "$report" ]] && printf -- '- %s\n' "$text" >>"$apk.report.md"; } ||
+  say "The report could not get this line."
+exit 0

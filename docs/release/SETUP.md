@@ -105,9 +105,14 @@ It checks the package, version, signing key, server, Firebase project, app commi
 source checks on GitHub are green. It takes less than a minute. The report is next to the APK and has no private values,
 so you can send it with the APK.
 
+Did the APK pass? Then the command also counts the changes of other branches that nobody decided about yet, and adds one
+line to the report. This takes about a minute and gives up after 2 minutes (not on a Mac). It never changes the result,
+because many of those changes are not for us. You can stop it with Ctrl-C, the report is there already. Does the line say
+"not known"? Your APK is still fine. To see the changes, or the reason, look at "Fixes of other branches".
+
 | Result | What to do |
 | --- | --- |
-| `Passed.` | Nothing. You can publish it, see [Publish an update](PUBLISH.md). The last line of the report says what was not checked |
+| `Passed.` | Nothing. You can publish it, see [Publish an update](PUBLISH.md). The report also says what was not checked |
 | `Not passed.` | Do not publish this APK. Look at the lines with `FAIL`, correct the problem and build again. If the only problem is `not on GitHub, push it`, you do not need a new build: push the commit to this branch or to `ci-demo/<name>`, wait for the green run, and run the command again |
 | `Not passed yet.` | A check could not run. Look at the lines with `NOT RUN`, do what they say, and run the command again. You do not need a new build |
 
