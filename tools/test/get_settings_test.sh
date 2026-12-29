@@ -37,6 +37,21 @@ C2="$(commit c2 2)"
 git -C "$WORK" checkout -q -b side
 C3="$(commit c3 3)"
 git -C "$WORK" checkout -q main
+# Each test copies this one. The groups run side by side and one of them writes to WORK.
+GITHUB="$ROOT/github.git"
+git clone -q --bare "$WORK" "$GITHUB" || exit 2
+
+# Without its "GitHub", a test would blame the script. This was red on GitHub once, on Windows.
+copy_github() {
+  local try why
+  for try in 1 2 3; do
+    why="$(git clone -q --bare "$GITHUB" "$REMOTE" 2>&1)" && return
+    echo "$NAME: try $try to copy the repo failed: $why"
+    sleep 1
+  done
+  echo "FAIL: $NAME: the test could not copy its repo: $why"
+  exit 1 # ends this group, which counts as failed
+}
 
 # A fresh app repo in a folder with a space, and its "GitHub". The app folder is
 # a git repo itself, so a git command in a wrong folder would answer for it.
@@ -44,7 +59,7 @@ start() { # test name
   NAME="$1"
   T="$(mktemp -d "$ROOT/case.XXXX")"
   REMOTE="$T/remote.git"
-  git clone -q --bare "$WORK" "$REMOTE"
+  copy_github
   APP="$T/my app"
   D="$APP/apps/health_campaign_field_worker_app/assets/configs"
   mkdir -p "$APP/tools/release" "$(dirname "$D")"
